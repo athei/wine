@@ -66,6 +66,7 @@
 #include "winioctl.h"
 #include "ddk/ntddk.h"
 #include "unix_private.h"
+#include "msync.h"
 #include "wine/condrv.h"
 #include "wine/server.h"
 #include "wine/debug.h"
@@ -977,6 +978,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         exit_code = reply->exit_code;
     }
     SERVER_END_REQ;
+    if (self && do_msync()) virtual_finish_msync_changes();
     if (self)
     {
         if (process_exiting) exit_process( exit_code );

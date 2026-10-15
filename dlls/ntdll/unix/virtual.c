@@ -4598,6 +4598,44 @@ NTSTATUS WINAPI NtSetLdtEntries( ULONG sel1, ULONG entry1_low, ULONG entry1_high
 #endif /* defined(__i386__) || defined(__x86_64__) */
 
 
+/* sleep a little, unless the end has passed */
+static BOOL sleep_before( const LARGE_INTEGER *end )
+{
+    LARGE_INTEGER now;
+
+    NtQueryPerformanceCounter( &now, NULL );
+    if (now.QuadPart >= end->QuadPart) return FALSE;
+    usleep( 100 );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           virtual_finish_msync_changes
+ *
+ * Called before the process exits, once the server has ended its other
+ * threads. If one of them was changing its count in an msync event, the server
+ * left the count to that thread, which has to finish first. The signal that
+ * ends it was put off until then, so it starts no other change. A thread that
+ * is stuck keeps the process for a second.
+ */
+void virtual_finish_msync_changes(void)
+{
+    struct thread_data *data, *self = get_thread_data();
+    LARGE_INTEGER end;
+
+    NtQueryPerformanceCounter( &end, NULL );
+    end.QuadPart += TICKSPERSEC;
+    while (pthread_mutex_trylock( &virtual_mutex )) if (!sleep_before( &end )) return;
+    LIST_FOR_EACH_ENTRY( data, &teb_list, struct thread_data, entry )
+    {
+        if (data == self) continue;
+        while (__atomic_load_n( &data->msync_changing, __ATOMIC_ACQUIRE ) && sleep_before( &end )) {}
+    }
+    pthread_mutex_unlock( &virtual_mutex );
+}
+
+
 /***********************************************************************
  *           virtual_clear_tls_index
  */

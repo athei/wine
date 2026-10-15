@@ -127,6 +127,10 @@ struct thread_data
     void        *start;             /* thread entry point */
     void        *param;             /* thread entry point parameter */
     struct list  entry;             /* entry in TEB list */
+    const struct msync_wait *msync_wait; /* wait the thread has registered with the msync server */
+    struct msync_any_wait *msync_any_wait; /* wait in which msync events may count the thread */
+    int          msync_changing;    /* the thread changes its count in an msync event */
+    int          msync_deferred;    /* signal that came meanwhile, see msync_defer_signal() */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -328,6 +332,7 @@ extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
 struct thread_data *virtual_alloc_thread_data(void);
 extern void virtual_free_thread_data( struct thread_data *data );
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
+extern void virtual_finish_msync_changes(void);
 extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );
 extern void virtual_map_user_shared_data(void);
