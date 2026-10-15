@@ -119,6 +119,7 @@ struct thread_data
     int          alert_fd;          /* inproc sync fd for user apc alerts */
     DWORD        tid;               /* thread id */
     BOOL         allow_writes;      /* ThreadAllowWrites flags */
+    BOOL         deferred_alert;    /* a wait inside the x86 emulator took an alert of the x86 code */
     BOOL         suspend;           /* suspend on startup */
     BOOL         filesys_redir;     /* WOW64_TLS_FILESYSREDIR before the TEB is created */
     pthread_t    pthread_id;        /* pthread thread id */
@@ -642,6 +643,9 @@ static inline NTSTATUS map_section( HANDLE mapping, void **ptr, SIZE_T *size, UL
 }
 
 static const ULONG cpsr_user_mask = 0xf0200000;
+/* PF, AF and DF of an ARM64EC context, in bits that are RES0 in AArch64 state
+ * (eflags_to_cpsr() in dlls/ntdll/unwind.h); never in the hardware PSTATE */
+static const ULONG cpsr_x64_only_mask = 0x0000c020;
 
 /* LDT definitions */
 
