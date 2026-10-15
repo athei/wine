@@ -20,6 +20,7 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -39,6 +40,7 @@
 # include <dlfcn.h>
 # include <mach-o/dyld.h>
 # include <mach-o/getsect.h>
+# include <spawn.h>
 #endif
 
 #include "main.h"
@@ -87,8 +89,17 @@ static void init_reserved_areas(void)
     for (i = 0; wine_main_preload_info[i].size != 0; i++)
     {
         /* Match how the preloader maps reserved areas: */
-        mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
-             MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
+                 MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0) != wine_main_preload_info[i].addr)
+        {
+            fprintf( stderr, "wine: could not reserve the address space %p-%p: %s\n",
+                     wine_main_preload_info[i].addr,
+                     (char *)wine_main_preload_info[i].addr + wine_main_preload_info[i].size,
+                     strerror( errno ));
+            /* ntdll takes every listed area for reserved, so end the list here */
+            wine_main_preload_info[i].size = 0;
+            break;
+        }
     }
 }
 
@@ -190,6 +201,93 @@ static void *try_dlopen( const char *argv0 )
 }
 
 
+#if defined(__APPLE__) && defined(__aarch64__)
+
+extern char **environ;
+
+static const char exec_marker[] = "__WINE_4K_EXEC";
+
+/* exec the loader with 4K pages and exec_marker set; returns an error on failure */
+static int exec_self_4k( char *argv[], const char **call )
+{
+    posix_spawnattr_t attr;
+    char *exe;
+    int err;
+
+    errno = 0;
+    *call = "executable path";
+    /* keep the path the loader was started with, not its resolved path inside wine.app:
+     * macOS takes the process's bundle from that path, and a loader started through a
+     * symlink in another app has to stay part of that app. Outside a bundle, the process
+     * takes its identifier from the Info.plist embedded in the loader. */
+    if (!(exe = (char *)get_self_exe()))
+        return errno ? errno : ENAMETOOLONG;  /* _NSGetExecutablePath sets no errno */
+
+    *call = "posix_spawnattr_init";
+    if (!(err = posix_spawnattr_init( &attr )))
+    {
+        if ((err = posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC )))
+            *call = "posix_spawnattr_setflags";
+        else if ((err = posix_spawnattr_set_4k_page_size_np( &attr )))
+            *call = "posix_spawnattr_set_4k_page_size_np";
+        else if (setenv( exec_marker, "1", 1 ))
+        {
+            *call = "setenv";
+            err = errno;
+        }
+        else
+        {
+            *call = "posix_spawn";
+            err = posix_spawn( NULL, exe, NULL, &attr, argv, environ );
+            unsetenv( exec_marker );
+        }
+        posix_spawnattr_destroy( &attr );
+    }
+    free( exe );
+    return err;
+}
+
+/* Windows code expects 4K pages, and on 16K pages Wine has to merge four of them into one
+ * host page. The kernel grants a process 4K pages at exec time when its binary has the
+ * cross-architecture entitlement, so re-exec the loader with them, before anything is
+ * mapped. A forked child keeps the page size; a plain exec drops it and comes back here.
+ * ntdll starts new Wine processes with 4K pages, so this exec only runs for a loader started
+ * from outside Wine, or through a plain exec such as a Unix spawn. A binary without the
+ * entitlement would be killed in that exec, with no message, so first check that the low
+ * reserved area can be mapped, which only the entitlement allows, and exit with an error
+ * saying so otherwise. __WINE_4K_EXEC marks a re-exec'd loader, so that it stops instead of
+ * exec'ing again if the page size did not change. It is removed at once, so no child
+ * inherits it. */
+static void exec_with_4k_pages( char *argv[] )
+{
+    const char *call, *reason = NULL;
+    int err = 0, reexec = getenv( exec_marker ) != NULL;
+    void *probe = (void *)0x10000;
+
+    unsetenv( exec_marker );
+    if (sysconf( _SC_PAGESIZE ) == 0x1000) return;
+
+    errno = 0;
+    if (reexec)
+    {
+        call = "exec with 4K pages";
+        reason = "the page size is still not 4K";
+    }
+    else if (mmap( probe, 0x4000, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0 ) != probe)
+    {
+        call = "mmap in the low reserved area";
+        err = errno;
+    }
+    else err = exec_self_4k( argv, &call );
+
+    fprintf( stderr, "wine: %s failed: %s\n", call, reason ? reason : strerror( err ));
+    fprintf( stderr, "wine: the loader must run from the signed wine.app "
+             "with the cross-architecture entitlement\n" );
+    exit(1);
+}
+
+#endif
+
 /**********************************************************************
  *           main
  */
@@ -197,6 +295,9 @@ int main( int argc, char *argv[] )
 {
     void *handle;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    exec_with_4k_pages( argv );
+#endif
     init_reserved_areas();
 
     if ((handle = try_dlopen( get_self_exe() )) ||
