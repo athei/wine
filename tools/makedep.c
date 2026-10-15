@@ -4248,6 +4248,11 @@ static void output_programs( struct makefile *make )
                 output( "\n" );
                 output( "\t%scp %s $@\n", cmd_prefix( "GEN" ), obj_dir_path( make, info_plist ) );
                 strarray_add( &bundle_files, strmake( "%s/Info.plist", appdir ) );
+                /* a process started through a path outside the bundle takes its
+                 * Info.plist from this section instead */
+                strarray_add( &deps, obj_dir_path( make, info_plist ));
+                strarray_add( &ldflags, strmake( "-Wl,-sectcreate,__TEXT,__info_plist,%s",
+                                                 obj_dir_path( make, info_plist )));
             }
             if (provisioning_profile)
             {

@@ -885,6 +885,7 @@ build_os
 build_vendor
 build_cpu
 build
+LOADER_INFO_PLIST
 PROVISIONING_PROFILE
 CODESIGN_IDENTITY
 system_dllpath
@@ -1910,6 +1911,7 @@ host_alias
 target_alias
 CODESIGN_IDENTITY
 PROVISIONING_PROFILE
+LOADER_INFO_PLIST
 CC
 CFLAGS
 LDFLAGS
@@ -2731,6 +2733,9 @@ Some influential environment variables:
               Code signing identity to use on ARM64 macOS
   PROVISIONING_PROFILE
               Path to a provisioning profile to use on ARM64 macOS
+  LOADER_INFO_PLIST
+              Path of the Info.plist of the loader app on ARM64 macOS; a
+              relative one is in the loader's build directory
   CC          C compiler command
   CFLAGS      C compiler flags
   LDFLAGS     linker flags, e.g. -L<lib dir> if you have libraries in a
@@ -4685,6 +4690,7 @@ if test ${with_wine64+y}
 then :
   withval=$with_wine64;
 fi
+
 
 
 
@@ -12508,6 +12514,7 @@ fi
 
 
         CODESIGN_IDENTITY=${CODESIGN_IDENTITY:-"-"}
+        LOADER_INFO_PLIST=${LOADER_INFO_PLIST:-wine_info.plist}
         if test "x$CODESIGN_IDENTITY" = x-
 then :
   as_fn_append wine_warnings "|Using ad-hoc code-signing; Wine will crash on launch on an unmodified macOS system."
@@ -24097,6 +24104,7 @@ ECHO_T = $ECHO_T
 system_dllpath = $system_dllpath
 CODESIGN_IDENTITY = $CODESIGN_IDENTITY
 PROVISIONING_PROFILE = $PROVISIONING_PROFILE
+LOADER_INFO_PLIST = $LOADER_INFO_PLIST
 build = $build
 build_cpu = $build_cpu
 build_vendor = $build_vendor
