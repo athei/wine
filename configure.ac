@@ -92,6 +92,7 @@ AC_ARG_WITH(wine64,    AS_HELP_STRING([--with-wine64=DIR],[use the 64-bit Wine i
 
 AC_ARG_VAR(CODESIGN_IDENTITY,[Code signing identity to use on ARM64 macOS])
 AC_ARG_VAR(PROVISIONING_PROFILE,[Path to a provisioning profile to use on ARM64 macOS])
+AC_ARG_VAR(LOADER_INFO_PLIST,[Path of the Info.plist of the loader app on ARM64 macOS; a relative one is in the loader's build directory])
 
 AC_CANONICAL_HOST
 AC_SUBST(srcdir)
@@ -1002,6 +1003,7 @@ case $host_os in
         AS_VAR_IF([PROVISIONING_PROFILE],[],[WINE_WARNING([No provisioning profile supplied; Wine will crash on launch on an unmodified macOS system.])])
         AC_PATH_PROG([CODESIGN],[codesign])
         CODESIGN_IDENTITY=${CODESIGN_IDENTITY:-"-"}
+        LOADER_INFO_PLIST=${LOADER_INFO_PLIST:-wine_info.plist}
         AS_VAR_IF([CODESIGN_IDENTITY],[-],[WINE_WARNING([Using ad-hoc code-signing; Wine will crash on launch on an unmodified macOS system.])])
         ;;
       x86_64)
