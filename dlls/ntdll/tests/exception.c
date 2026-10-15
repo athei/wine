@@ -7877,7 +7877,9 @@ static void test_thread_context(void)
     context.ContextFlags = CONTEXT_CONTROL;
     status = pNtGetContextThread( thread, &context );
     ok( !status, "NtGetContextThread failed %08lx\n", status );
-    ok( (orig_context.Cpsr ^ context.Cpsr) == 0xf0200000 || broken((orig_context.Cpsr ^ context.Cpsr) == 0xf620fc30),
+    /* Wine also keeps the bits that carry the x64 flags of ARM64EC contexts */
+    ok( (orig_context.Cpsr ^ context.Cpsr) == 0xf0200000 || broken((orig_context.Cpsr ^ context.Cpsr) == 0xf620fc30) ||
+        (winetest_platform_is_wine && (orig_context.Cpsr ^ context.Cpsr) == 0xf020c020),
         "unexpected cpsr modification = %lx\n", orig_context.Cpsr ^ context.Cpsr );
 
     status = pNtSetContextThread( thread, &orig_context );
