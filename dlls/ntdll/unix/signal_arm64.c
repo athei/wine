@@ -482,7 +482,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         frame->lr    = context->Lr;
         frame->sp    = context->Sp;
         frame->pc    = context->Pc;
-        frame->cpsr  = context->Cpsr & cpsr_user_mask;
+        frame->cpsr  = context->Cpsr & (cpsr_user_mask | cpsr_x64_only_mask);
         if (is_emulated_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
         else frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
     }
@@ -1219,6 +1219,38 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
 
 
 /**********************************************************************
+ *		crash_without_teb
+ *
+ * Handle a signal on a thread without a TEB, which never runs Windows code:
+ * a thread that Wine did not create, or on macOS the original main thread,
+ * which runs the Cocoa run loop. The signal can't be raised as a Windows
+ * exception there: setup_raise_exception() dereferences the missing TEB,
+ * faults again inside the handler, and the process hangs. Restore the
+ * default action instead, so the process crashes and leaves a crash report.
+ */
+static void crash_without_teb( int signal, siginfo_t *siginfo, ucontext_t *sigcontext )
+{
+    struct sigaction sig_act;
+
+    sig_act.sa_handler = SIG_DFL;
+    sig_act.sa_flags = 0;
+    sigemptyset( &sig_act.sa_mask );
+    sigaction( signal, &sig_act, NULL );
+
+    ERR( "signal %d on a thread without a TEB, pc %p, address %p\n",
+         signal, (void *)PC_sig(sigcontext), siginfo->si_addr );
+
+    /* Send the signal again instead of waiting for the instruction to fault
+     * again: another thread may make the address accessible before it runs
+     * again, and the default action would then stay installed for the whole
+     * process. The signal is blocked while its handler runs, so it is
+     * delivered as soon as the handler returns, before the interrupted code
+     * runs again. */
+    pthread_kill( pthread_self(), signal );
+}
+
+
+/**********************************************************************
  *		segv_handler
  *
  * Handler for SIGSEGV and related errors.
@@ -1242,6 +1274,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     case ESR_ELx_EC_DABT_CUR:
         if (ESR_ELx_ISS_DFSC(esr) == ESR_ELx_ISS_DFSC_ALIGN_FAULT)
         {
+            if (!data || !data->teb)
+            {
+                crash_without_teb( signal, siginfo, sigcontext );
+                return;
+            }
             rec.ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT;
             save_context( &context, sigcontext );
             setup_raise_exception( data, sigcontext, &rec, &context );
@@ -1265,7 +1302,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         leave_handler( data, sigcontext );
         return;
     }
-    if (handle_syscall_fault( data, sigcontext, &rec )) return;
+    if (data && handle_syscall_fault( data, sigcontext, &rec )) return;
+    if (!data || !data->teb)
+    {
+        crash_without_teb( signal, siginfo, sigcontext );
+        return;
+    }
 
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
@@ -1300,6 +1342,11 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         }
     }
 
+    if (!data || !data->teb)
+    {
+        crash_without_teb( signal, siginfo, sigcontext );
+        return;
+    }
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1319,6 +1366,11 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
     DWORD64 esr = 0;
 
+    if (!data || !data->teb)
+    {
+        crash_without_teb( signal, siginfo, sigcontext );
+        return;
+    }
     save_context( &context, sigcontext );
 
 #ifdef linux
@@ -1428,6 +1480,11 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionCode = EXCEPTION_FLT_INVALID_OPERATION;
         break;
     }
+    if (!data || !data->teb)
+    {
+        crash_without_teb( signal, siginfo, sigcontext );
+        return;
+    }
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1468,6 +1525,11 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                              .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
 
+    if (!data || !data->teb)
+    {
+        crash_without_teb( signal, siginfo, sigcontext );
+        return;
+    }
     save_context( &context, sigcontext );
     setup_raise_exception( data, sigcontext, &rec, &context );
 }
@@ -1483,6 +1545,13 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     ucontext_t *sigcontext = _sigcontext;
     struct thread_data *data = init_handler( sigcontext );
 
+    /* the server terminates the threads Wine created without a TEB with
+     * SIGQUIT too; they have thread data and exit below */
+    if (!data)
+    {
+        crash_without_teb( signal, siginfo, sigcontext );
+        return;
+    }
     if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
     user_mode_abort_thread( 0, get_syscall_frame( data ));
 }
@@ -1626,7 +1695,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     }
     FP_sig(sigcontext)     = frame->fp;
     LR_sig(sigcontext)     = frame->lr;
-    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & ~cpsr_user_mask) | frame->cpsr;
+    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & ~cpsr_user_mask) | (frame->cpsr & cpsr_user_mask);
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = frame->x[i];
 
 #ifdef linux
