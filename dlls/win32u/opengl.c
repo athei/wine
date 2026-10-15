@@ -1662,6 +1662,7 @@ static BOOL egldrv_context_activate( struct opengl_context *context, struct open
 
     TRACE( "context %p, draw %s, read %s\n", context, debugstr_opengl_drawable( draw ), debugstr_opengl_drawable( read ) );
 
+    if (!context->host_context) return FALSE;
     return funcs->p_eglMakeCurrent( egl->display, draw ? draw->surface : EGL_NO_SURFACE, read ? read->surface : EGL_NO_SURFACE, context->host_context );
 }
 
@@ -1980,14 +1981,23 @@ done:
     free( devices );
 }
 
-static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_driver_funcs *driver_funcs )
+static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_driver_funcs **driver_funcs )
 {
-    if (!funcs->egl_handle || !driver_funcs->p_init_egl_platform) return;
+    if (!funcs->egl_handle || !(*driver_funcs)->p_init_egl_platform) return;
 
-    driver_funcs->p_init_egl_platform( &display_egl );
+    (*driver_funcs)->p_init_egl_platform( &display_egl );
     if (!display_egl.type) display_egl.display = funcs->p_eglGetDisplay( EGL_DEFAULT_DISPLAY );
 
-    init_egl_platform( &display_egl, funcs );
+    /* Without a display that initializes, EGL has no configs and no root
+     * context, which every other OpenGL call needs. There is no OpenGL then,
+     * as without libEGL. */
+    if (!init_egl_platform( &display_egl, funcs ))
+    {
+        WARN( "Failed to initialize the EGL display, OpenGL is disabled\n" );
+        display_egl.display = NULL;
+        *driver_funcs = &nulldrv_funcs;
+        return;
+    }
     init_egl_devices( funcs );
 }
 
@@ -1999,7 +2009,7 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
     return FALSE;
 }
 
-static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_driver_funcs *driver_funcs )
+static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_driver_funcs **driver_funcs )
 {
 }
 
@@ -3711,7 +3721,7 @@ static struct opengl_funcs *opengl_funcs_init(void)
         WARN( "Failed to initialize the driver OpenGL functions, status %#x\n", status );
         return NULL;
     }
-    init_egl_platforms( &display_funcs, driver_funcs );
+    init_egl_platforms( &display_funcs, &driver_funcs );
 
     if (!(formats_count = driver_funcs->p_init_pixel_formats( &onscreen_count )) ||
         !(pixel_formats = malloc( formats_count * sizeof(*pixel_formats) )))
