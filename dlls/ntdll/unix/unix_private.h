@@ -323,6 +323,7 @@ extern NTSTATUS virtual_relocate_module( void *module );
 extern struct thread_data *virtual_alloc_first_thread_data(void);
 extern void virtual_alloc_first_teb(void);
 extern void virtual_recheck_large_address_space(void);
+extern void virtual_recheck_data_execution_prevention(void);
 extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
 struct thread_data *virtual_alloc_thread_data(void);
 extern void virtual_free_thread_data( struct thread_data *data );
