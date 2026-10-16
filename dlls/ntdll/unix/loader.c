@@ -2066,6 +2066,7 @@ static void start_main_thread(void)
     /* compatdb.so may have forced large address awareness after
      * virtual_alloc_first_teb made the first decision. */
     virtual_recheck_large_address_space();
+    virtual_recheck_data_execution_prevention();
     server_init_process_done();
 }
 

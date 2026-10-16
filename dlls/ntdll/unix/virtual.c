@@ -4257,6 +4257,23 @@ void virtual_recheck_large_address_space(void)
 
 
 /***********************************************************************
+ *           virtual_recheck_data_execution_prevention
+ *
+ * Keep no-execute permanently on if compatdb.so asked for it, as the DEP
+ * mitigation option does in virtual_alloc_first_teb(), which runs before
+ * compatdb.so. The ATL thunk option keeps the thunk emulation flag out, as
+ * Wine emulates no thunks for such a process anyway.
+ */
+void virtual_recheck_data_execution_prevention(void)
+{
+    if (get_compat_force_nx() != 1) return;
+    mitigation_options[0] |= PROCESS_CREATION_MITIGATION_POLICY_DEP_ENABLE |
+                             PROCESS_CREATION_MITIGATION_POLICY_DEP_ATL_THUNK_ENABLE;
+    set_data_execution_prevention();
+}
+
+
+/***********************************************************************
  *           virtual_alloc_first_thread_data
  */
 struct thread_data *virtual_alloc_first_thread_data(void)
