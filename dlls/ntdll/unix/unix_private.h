@@ -127,6 +127,7 @@ struct thread_data
     void        *start;             /* thread entry point */
     void        *param;             /* thread entry point parameter */
     struct list  entry;             /* entry in TEB list */
+    ULONG_PTR    breakpoint_pc;     /* instruction pointer of an x64 breakpoint backed up for the handlers */
     const struct msync_wait *msync_wait; /* wait the thread has registered with the msync server */
     struct msync_any_wait *msync_any_wait; /* wait in which msync events may count the thread */
     int          msync_changing;    /* the thread changes its count in an msync event */
