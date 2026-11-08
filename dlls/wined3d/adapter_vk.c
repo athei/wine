@@ -688,6 +688,8 @@ static void adapter_vk_uninit_3d_cs(void *object)
 
     if (device->adapter->d3d_info.feature_level >= WINED3D_FEATURE_LEVEL_11)
         wined3d_device_vk_uav_clear_state_cleanup(device_vk);
+    if (device_vk->present_resolve.image.vk_image)
+        wined3d_context_vk_destroy_image(context_vk, &device_vk->present_resolve.image);
     device->blitter->ops->blitter_destroy(device->blitter, NULL);
     device->shader_backend->shader_free_private(device, &context_vk->c);
     wined3d_device_vk_destroy_null_views(device_vk, context_vk);
