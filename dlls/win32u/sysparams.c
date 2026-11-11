@@ -2499,6 +2499,16 @@ static void monitor_get_info( struct monitor *monitor, MONITORINFO *info, UINT d
     }
 }
 
+/* display_lock must be held
+ *
+ * The raw rect of a monitor that the server keeps: where its current mode is shown, the whole
+ * display for an inactive monitor. */
+static RECT monitor_get_raw_mode_rect( struct monitor *monitor )
+{
+    if (!is_monitor_active( monitor )) return monitor_get_rect( monitor, 0, MDT_RAW_DPI );
+    return map_monitor_rect_virt_to_raw( monitor, monitor_get_rect( monitor, 0, MDT_EFFECTIVE_DPI ), 0 );
+}
+
 /* display_lock must be held */
 static void set_winstation_monitors( BOOL increment )
 {
@@ -2513,15 +2523,24 @@ static void set_winstation_monitors( BOOL increment )
     TRACE( "increment %u\n", increment );
     LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
     {
+        RECT virt = monitor_get_rect( monitor, 0, MDT_EFFECTIVE_DPI );
+        RECT raw = monitor_get_raw_mode_rect( monitor );
+        RECT raw_display = monitor_get_rect( monitor, 0, MDT_RAW_DPI );
+
         if (is_monitor_primary( monitor )) info->flags |= MONITOR_FLAG_PRIMARY;
         if (!is_monitor_active( monitor )) info->flags |= MONITOR_FLAG_INACTIVE;
         if (monitor->is_clone) info->flags |= MONITOR_FLAG_CLONE;
         info->dpi = monitor_get_dpi( monitor, &x, &y );
         info->scale = min_ratio( x, y );
-        info->virt = wine_server_rectangle( monitor_get_rect( monitor, 0, MDT_EFFECTIVE_DPI ) );
-        info->raw = wine_server_rectangle( monitor_get_rect( monitor, 0, MDT_RAW_DPI ) );
-        TRACE( "  flags %#x virt %s dpi %u raw %s scale %s\n", info->flags, wine_dbgstr_rect( (RECT *)&info->virt ),
-               info->dpi, wine_dbgstr_rect( (RECT *)&info->raw ), debugstr_ratio( info->scale ) );
+        info->virt = wine_server_rectangle( virt );
+        /* the server maps between raw and virtual coordinates by scaling one rect onto the
+         * other, so raw is where the current mode is shown, not the whole physical display;
+         * it looks up the monitor of a raw point in the whole display, as get_monitor_from_rect() */
+        info->raw = wine_server_rectangle( raw );
+        info->raw_display = wine_server_rectangle( raw_display );
+        TRACE( "  flags %#x virt %s dpi %u raw %s raw_display %s scale %s\n", info->flags,
+               wine_dbgstr_rect( (RECT *)&info->virt ), info->dpi, wine_dbgstr_rect( (RECT *)&info->raw ),
+               wine_dbgstr_rect( (RECT *)&info->raw_display ), debugstr_ratio( info->scale ) );
         info++;
     }
 
@@ -3208,6 +3227,31 @@ RECT map_rect_raw_to_virt( RECT rect, UINT dpi_to )
 
     if (!lock_display_devices( FALSE )) return rect;
     if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, 0, MDT_RAW_DPI )))
+        rect = map_monitor_rect_raw_to_virt( monitor, rect, dpi_to );
+    unlock_display_devices();
+
+    return rect;
+}
+
+/* map the cursor clip from MDT_RAW_DPI to MDT_DEFAULT coordinates */
+RECT map_clip_rect_raw_to_virt( RECT rect, UINT dpi_to )
+{
+    RECT pos = {rect.left, rect.top, rect.left, rect.top}, raw_union = {0}, monitor_rect;
+    struct monitor *monitor;
+
+    if (!lock_display_devices( FALSE )) return rect;
+
+    /* a clip that covers the server's raw rects of all monitors, as a cleared clip does, is the
+     * virtual screen; mapped through a single monitor it would not be, with several monitors */
+    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
+    {
+        if (!is_monitor_active( monitor ) || monitor->is_clone) continue;
+        monitor_rect = monitor_get_raw_mode_rect( monitor );
+        union_rect( &raw_union, &raw_union, &monitor_rect );
+    }
+
+    if (EqualRect( &rect, &raw_union )) rect = monitors_get_union_rect( dpi_to, MDT_DEFAULT );
+    else if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, 0, MDT_RAW_DPI )))
         rect = map_monitor_rect_raw_to_virt( monitor, rect, dpi_to );
     unlock_display_devices();
 

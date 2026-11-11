@@ -629,7 +629,7 @@ static BOOL get_clip_cursor( RECT *rect, UINT dpi, MONITOR_DPI_TYPE type )
     while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
         *rect = wine_server_get_rect( desktop_shm->cursor.clip );
 
-    if (!status && type == MDT_EFFECTIVE_DPI) *rect = map_rect_raw_to_virt( *rect, dpi );
+    if (!status && type == MDT_EFFECTIVE_DPI) *rect = map_clip_rect_raw_to_virt( *rect, dpi );
     return !status;
 }
 

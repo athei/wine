@@ -924,7 +924,8 @@ struct directory_entry
 
 struct monitor_info
 {
-    struct rectangle raw;     /* host / physical position of the monitor rect */
+    struct rectangle raw;     /* host / physical rect the current mode is shown on */
+    struct rectangle raw_display; /* host / physical rect of the whole display */
     struct rectangle virt;    /* client / virtual position of the monitor rect */
     unsigned int     flags;   /* MONITOR_FLAG_* flags for the monitor */
     unsigned int     dpi;     /* effective DPI for the monitor */

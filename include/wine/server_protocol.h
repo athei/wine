@@ -909,6 +909,7 @@ struct directory_entry
 struct monitor_info
 {
     struct rectangle raw;
+    struct rectangle raw_display;
     struct rectangle virt;
     unsigned int     flags;
     unsigned int     dpi;
@@ -7240,6 +7241,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 996
+#define SERVER_PROTOCOL_VERSION 997
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
