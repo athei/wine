@@ -138,6 +138,7 @@ enum macdrv_window_messages
     WM_MACDRV_RELEASE_REMOTE_LAYER,
     WM_MACDRV_INACTIVE_WINDOW_COMMAND,
     WM_MACDRV_REATTACH_CLIENT_VIEWS,
+    WM_MACDRV_UPDATE_REMOTE_LAYERS,
 };
 
 struct macdrv_thread_data
@@ -263,6 +264,12 @@ struct macdrv_win_data
     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
     CFMutableArrayRef   d3dmetal_client_surfaces; /* client surfaces created through macdrv_functions */
     struct client_overlay client_overlay;
+    unsigned int       *window_layers;          /* context ids of the layers other processes render into this toplevel */
+    unsigned int        window_layer_count;
+    struct remote_layer *remote_layers;         /* layers other processes render into this child window */
+    unsigned int        remote_layer_count;
+    unsigned int        remote_layer_serial;    /* see place_remote_layers */
+    HWND                foreign_toplevel;       /* toplevel of another process this child window is in, see notify_foreign_toplevel */
 };
 
 struct macdrv_client_surface
@@ -273,6 +280,11 @@ struct macdrv_client_surface
     RECT                    view_rect;          /* frame of cocoa_view, guarded by the window data lock */
     unsigned int            present_count;      /* number of presents, see macdrv_client_surface_present */
     bool                    presented;          /* has presented a frame */
+    bool                    remote;             /* metal_swapchain is of create_remote_swapchain */
+    bool                    foreign;            /* hwnd is a window of another process */
+    bool                    foreign_shown;      /* see show_foreign_client_view, guarded by the window data lock */
+    HWND                    foreign_toplevel;   /* toplevel that shows the view while foreign_shown */
+    struct list             foreign_entry;      /* in foreign_client_surfaces while foreign_shown */
     bool                    hidden;             /* see update_client_view_hidden, guarded by the window data lock */
     unsigned int            hidden_serial;      /* see update_client_view_hidden, guarded by the window data lock */
 };
