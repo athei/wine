@@ -138,6 +138,7 @@ enum macdrv_window_messages
     WM_MACDRV_RELEASE_REMOTE_LAYER,
     WM_MACDRV_INACTIVE_WINDOW_COMMAND,
     WM_MACDRV_REATTACH_CLIENT_VIEWS,
+    WM_MACDRV_UPDATE_REMOTE_LAYERS,
 };
 
 struct macdrv_thread_data
@@ -263,6 +264,10 @@ struct macdrv_win_data
     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
     CFMutableArrayRef   d3dmetal_client_surfaces; /* client surfaces created through macdrv_functions */
     struct client_overlay client_overlay;
+    struct remote_layer *remote_layers;         /* layers other processes render into this child window */
+    unsigned int        remote_layer_count;
+    unsigned int        remote_layer_serial;    /* see place_remote_layers */
+    HWND                foreign_toplevel;       /* toplevel of another process this child window is in, see notify_foreign_toplevel */
 };
 
 struct macdrv_client_surface
@@ -273,6 +278,7 @@ struct macdrv_client_surface
     RECT                    view_rect;          /* frame of cocoa_view, guarded by the window data lock */
     unsigned int            present_count;      /* number of presents, see macdrv_client_surface_present */
     bool                    presented;          /* has presented a frame */
+    bool                    remote;             /* metal_swapchain is of create_remote_swapchain */
     bool                    hidden;             /* see update_client_view_hidden, guarded by the window data lock */
     unsigned int            hidden_serial;      /* see update_client_view_hidden, guarded by the window data lock */
 };
