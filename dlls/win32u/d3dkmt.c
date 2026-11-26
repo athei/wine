@@ -1085,6 +1085,15 @@ NTSTATUS WINAPI NtGdiDdDDIQueryVideoMemoryInfo( D3DKMT_QUERYVIDEOMEMORYINFO *des
 }
 
 /******************************************************************************
+ *           NtGdiDdDDISetProcessSchedulingPriorityClass    (win32u.@)
+ */
+NTSTATUS WINAPI NtGdiDdDDISetProcessSchedulingPriorityClass( HANDLE process, D3DKMT_SCHEDULINGPRIORITYCLASS priority )
+{
+    FIXME( "(%p, %u): stub\n", process, priority );
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+/******************************************************************************
  *           NtGdiDdDDISetQueuedLimit    (win32u.@)
  */
 NTSTATUS WINAPI NtGdiDdDDISetQueuedLimit( D3DKMT_SETQUEUEDLIMIT *desc )
