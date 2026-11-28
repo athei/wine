@@ -670,6 +670,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->exit_code       = STILL_ACTIVE;
     process->running_threads = 0;
     process->user_threads    = 0;
+    process->ending_threads  = 0;
     process->priority        = PROCESS_PRIOCLASS_NORMAL;
     process->base_priority   = 8;
     process->disable_boost   = 0;
@@ -941,10 +942,11 @@ static void terminate_process( struct process *process, struct thread *skip, int
 restart:
     LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
     {
+        if (thread->state == ENDING) continue;  /* it keeps its exit code */
         if (exit_code) thread->exit_code = exit_code;
         if (thread == skip) continue;
-        if (thread->state == TERMINATED) continue;
-        kill_thread( thread, 1 );
+        if (thread->state != RUNNING) continue;
+        end_thread( thread );
         goto restart;
     }
     release_object( process );

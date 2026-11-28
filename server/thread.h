@@ -36,6 +36,7 @@ struct completion_wait;
 enum run_state
 {
     RUNNING,    /* running normally */
+    ENDING,     /* terminated, but its client has not ended yet */
     TERMINATED  /* terminated */
 };
 
@@ -110,6 +111,7 @@ struct thread
     data_size_t            desc_len;      /* thread description length in bytes */
     WCHAR                 *desc;          /* thread description string */
     struct completion_wait *completion_wait; /* completion port wait object the thread is associated with */
+    struct timeout_user   *end_timeout;   /* limit for the client of an ending thread */
 };
 
 extern struct thread *current;
@@ -133,6 +135,7 @@ extern int wake_thread_queue_entry( struct wait_queue_entry *entry );
 extern int add_queue( struct object *obj, struct wait_queue_entry *entry );
 extern void remove_queue( struct object *obj, struct wait_queue_entry *entry );
 extern void kill_thread( struct thread *thread, int violent_death );
+extern void end_thread( struct thread *thread );
 extern void wake_up( struct object *obj, int max );
 extern int thread_queue_apc( struct process *process, struct thread *thread, struct object *owner, const union apc_call *call_data );
 extern void thread_cancel_apc( struct thread *thread, struct object *owner, enum apc_type type );

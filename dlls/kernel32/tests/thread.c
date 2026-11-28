@@ -648,6 +648,65 @@ static VOID test_TerminateThread(void)
   ok(CloseHandle(thread)!=0,"Error Closing thread handle\n");
 }
 
+static HANDLE terminate_started, terminate_never;
+
+static DWORD WINAPI terminate_proc(void *arg)
+{
+    volatile unsigned int count = 0;
+
+    SetEvent(terminate_started);
+    switch ((ULONG_PTR)arg)
+    {
+    case 0: for (;;) count++;
+    case 1: WaitForSingleObjectEx(terminate_never, INFINITE, TRUE); break;
+    case 2: WaitForSingleObjectEx(terminate_never, INFINITE, FALSE); break;
+    }
+    return 0;
+}
+
+/* a terminated thread ends, wherever it runs */
+static void test_TerminateThread_states(void)
+{
+    static const char *names[] = { "busy loop", "alertable wait", "wait" };
+    ULONG terminated;
+    NTSTATUS status;
+    DWORD ret, code;
+    HANDLE thread;
+    unsigned int i;
+
+    terminate_started = CreateEventA(NULL, FALSE, FALSE, NULL);
+    terminate_never = CreateEventA(NULL, TRUE, FALSE, NULL);
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        winetest_push_context("%s", names[i]);
+        thread = CreateThread(NULL, 0, terminate_proc, (void *)(ULONG_PTR)i, 0, NULL);
+        ok(thread != NULL, "CreateThread failed, error %lu\n", GetLastError());
+        ret = WaitForSingleObject(terminate_started, 5000);
+        ok(ret == WAIT_OBJECT_0, "the thread did not start, ret %#lx\n", ret);
+        Sleep(50); /* let it reach its loop or wait */
+        ok(TerminateThread(thread, 0x1234 + i), "TerminateThread failed, error %lu\n", GetLastError());
+        ret = WaitForSingleObject(thread, 5000);
+        ok(ret == WAIT_OBJECT_0, "the thread did not end, ret %#lx\n", ret);
+        ok(GetExitCodeThread(thread, &code), "GetExitCodeThread failed, error %lu\n", GetLastError());
+        ok(code == 0x1234 + i, "got exit code %#lx\n", code);
+        if (pNtQueryInformationThread)
+        {
+            terminated = 0xdeadbeef;
+            status = pNtQueryInformationThread(thread, ThreadIsTerminated, &terminated, sizeof(terminated), NULL);
+            ok(!status, "NtQueryInformationThread failed, status %#lx\n", status);
+            ok(terminated == 1, "got terminated %lu\n", terminated);
+        }
+        SetLastError(0xdeadbeef);
+        ret = SuspendThread(thread);
+        ok(ret == ~0u, "SuspendThread returned %lu\n", ret);
+        ok(GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError());
+        CloseHandle(thread);
+        winetest_pop_context();
+    }
+    CloseHandle(terminate_never);
+    CloseHandle(terminate_started);
+}
+
 /* Check if CreateThread obeys the specified stack size.  This code does
    not work properly, and is currently disabled
 */
@@ -2915,6 +2974,7 @@ START_TEST(thread)
    test_CreateThread_suspended();
    test_SuspendThread();
    test_TerminateThread();
+   test_TerminateThread_states();
    test_CreateThread_stack();
    test_thread_priority();
    test_GetCurrentThreadStackLimits();
