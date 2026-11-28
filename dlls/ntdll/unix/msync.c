@@ -597,7 +597,9 @@ static inline BOOL count_waiter( struct msync_any_wait *any, int i, uint64_t *st
         __atomic_signal_fence( __ATOMIC_SEQ_CST );
         any->data->msync_any_wait = any;
     }
-    if (!any->counts) return TRUE;  /* wait without */
+    /* Wait without. A thread that was killed runs on until its unix call returns,
+     * and its tid, with the records, may be another thread's by then. */
+    if (!any->counts || any->data->aborted) return TRUE;
 
     defer_signals( any );
     __atomic_store_n( &any->counts[i], count_changing( any, i ), __ATOMIC_SEQ_CST );
