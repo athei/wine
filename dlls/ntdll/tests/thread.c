@@ -43,6 +43,7 @@ static NTSTATUS  (WINAPI *pNtQueueApcThreadEx)(HANDLE handle, HANDLE reserve_han
 static NTSTATUS  (WINAPI *pNtQueueApcThreadEx2)(HANDLE handle, HANDLE reserve_handle, ULONG flags, PNTAPCFUNC func,
                                                 ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3);
 static NTSTATUS  (WINAPI *pRtlWow64GetProcessMachines)(HANDLE, WORD*, WORD*);
+static LONGLONG  (WINAPI *pRtlGetSystemTimePrecise)(void);
 
 #ifdef __x86_64__
 static NTSTATUS (WINAPI *pNtAllocateVirtualMemoryEx)(HANDLE, PVOID *, SIZE_T *, ULONG, ULONG,
@@ -65,6 +66,7 @@ static void init_function_pointers(void)
     GET_FUNC( NtQueueApcThreadEx2 );
     GET_FUNC( NtResumeProcess );
     GET_FUNC( RtlWow64GetProcessMachines );
+    GET_FUNC( RtlGetSystemTimePrecise );
     GET_FUNC( _errno );
 
 #ifdef __x86_64__
@@ -329,6 +331,128 @@ static void test_NtTerminateProcess(void)
     }
 }
 
+/* the number of exceptions the child raised and the code of the first one */
+static LONG *exit_exceptions;
+
+static LONG CALLBACK exit_exception_handler( EXCEPTION_POINTERS *ptrs )
+{
+    InterlockedCompareExchange( &exit_exceptions[1], ptrs->ExceptionRecord->ExceptionCode, 0 );
+    InterlockedIncrement( &exit_exceptions[0] );
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static DWORD WINAPI exit_in_call_proc( void *arg )
+{
+    LONG *started = arg;
+
+    InterlockedIncrement( started );
+    for (;;) pRtlGetSystemTimePrecise();
+    return 0;
+}
+
+static void exit_in_call_subprocess( const char *mode, const char *name )
+{
+    LONG started = 0;
+    HANDLE mapping;
+    unsigned int i;
+
+    if (!(mapping = OpenFileMappingA( FILE_MAP_WRITE, FALSE, name ))) ExitProcess( 1 );
+    if (!(exit_exceptions = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 ))) ExitProcess( 2 );
+    AddVectoredExceptionHandler( TRUE, exit_exception_handler );
+    for (i = 0; i < 8; i++)
+    {
+        HANDLE thread = CreateThread( NULL, 0, exit_in_call_proc, &started, 0, NULL );
+        if (!thread) ExitProcess( 3 );
+        CloseHandle( thread );
+    }
+    while (InterlockedCompareExchange( &started, 0, 0 ) < 8) Sleep( 1 );
+
+    if (!strcmp( mode, "exit" )) ExitProcess( 0x55 );
+    TerminateProcess( GetCurrentProcess(), 0x55 );
+}
+
+/* The process ends while its other threads are inside a short call into the
+ * system, here the unix call of RtlGetSystemTimePrecise() on Wine. */
+static void test_exit_in_call(void)
+{
+    static const struct
+    {
+        const char *mode;
+        unsigned int runs;
+    }
+    tests[] =
+    {
+        { "exit", 200 },
+        { "terminate", 100 },
+    };
+    char cmdline[MAX_PATH + 64], name[64], **argv;
+    unsigned int i, j, failed, excepted;
+    DWORD code, failed_code, first_exception;
+    HANDLE mapping;
+    LONG *shared;
+    BOOL res, hung = FALSE;
+
+    if (!pRtlGetSystemTimePrecise)
+    {
+        win_skip( "RtlGetSystemTimePrecise is not available\n" );
+        return;
+    }
+
+    winetest_get_mainargs( &argv );
+    sprintf( name, "winetest_exit_in_call_%lu", GetCurrentProcessId() );
+    mapping = CreateFileMappingA( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, name );
+    ok( mapping != NULL, "CreateFileMappingA failed, error %lu\n", GetLastError() );
+    shared = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 );
+    ok( shared != NULL, "MapViewOfFile failed, error %lu\n", GetLastError() );
+    if (!shared) return;
+
+    /* one child that does not end fails the test, the others are not run */
+    for (i = 0; i < ARRAY_SIZE(tests) && !hung; i++)
+    {
+        failed = excepted = 0;
+        failed_code = first_exception = 0;
+        for (j = 0; j < tests[i].runs && !hung; j++)
+        {
+            STARTUPINFOA si = { sizeof(si) };
+            PROCESS_INFORMATION pi;
+            DWORD ret;
+
+            shared[0] = shared[1] = 0;
+            sprintf( cmdline, "%s %s exit_in_call %s %s", argv[0], argv[1], tests[i].mode, name );
+            res = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+            ok( res, "CreateProcessA failed, error %lu\n", GetLastError() );
+            if (!res) break;
+            ret = WaitForSingleObject( pi.hProcess, 10000 );
+            ok( !ret, "%s: run %u did not end, ret %#lx\n", tests[i].mode, j, ret );
+            if (ret)
+            {
+                TerminateProcess( pi.hProcess, 1 );
+                WaitForSingleObject( pi.hProcess, 1000 );
+                hung = TRUE;
+            }
+            GetExitCodeProcess( pi.hProcess, &code );
+            if (code != 0x55)
+            {
+                failed++;
+                failed_code = code;
+            }
+            if (shared[0])
+            {
+                if (!excepted++) first_exception = shared[1];
+            }
+            CloseHandle( pi.hProcess );
+            CloseHandle( pi.hThread );
+        }
+        ok( !failed, "%s: %u of %u runs ended with another exit code, last %#lx\n",
+            tests[i].mode, failed, j, failed_code );
+        ok( !excepted, "%s: %u of %u runs raised an exception, first code %#lx\n",
+            tests[i].mode, excepted, j, first_exception );
+    }
+
+    UnmapViewOfFile( shared );
+    CloseHandle( mapping );
+}
+
 static void CALLBACK test_thread_bypass_process_freeze_proc(void *param)
 {
     pNtSuspendProcess(NtCurrentProcess());
@@ -570,6 +694,128 @@ static void test_arm64_skip_loader_init(void)
     CloseHandle( thread );
 }
 
+#ifdef __aarch64__
+
+static NTSTATUS (WINAPI *p__wine_unix_spawnvp)( char * const argv[], int wait );
+
+struct unix_call
+{
+    char **argv;
+    LONG returned;  /* the unix call returned into unix_call_proc() */
+};
+
+static DWORD WINAPI unix_call_proc( void *arg )
+{
+    struct unix_call *call = arg;
+
+    p__wine_unix_spawnvp( call->argv, TRUE );
+    InterlockedExchange( &call->returned, 1 );
+    return 0;
+}
+
+/* start a thread that waits inside a unix call until the hold file is gone */
+static HANDLE start_unix_call( struct unix_call *call, const WCHAR *hold, const WCHAR *started )
+{
+    HANDLE thread, file;
+    unsigned int i;
+
+    file = CreateFileW( hold, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    ok( file != INVALID_HANDLE_VALUE, "CreateFileW failed, error %lu\n", GetLastError() );
+    CloseHandle( file );
+    DeleteFileW( started );
+    thread = CreateThread( NULL, 0, unix_call_proc, call, 0, NULL );
+    ok( thread != NULL, "CreateThread failed, error %lu\n", GetLastError() );
+    for (i = 0; i < 500 && GetFileAttributesW( started ) == INVALID_FILE_ATTRIBUTES; i++) Sleep( 10 );
+    ok( GetFileAttributesW( started ) != INVALID_FILE_ATTRIBUTES, "the unix call did not start\n" );
+    return thread;
+}
+
+/* A thread killed while it runs the host code of a unix call ends when the
+ * call returns, as a thread killed in kernel mode on Windows ends when it
+ * returns to user mode. Its object is signaled only then, or after a second
+ * when the call does not return. */
+static void test_terminate_in_unix_call(void)
+{
+    WCHAR temp[MAX_PATH], hold[MAX_PATH], started[MAX_PATH];
+    char script[3 * MAX_PATH + 128], *unix_hold, *unix_started;
+    char *argv[] = { (char *)"/bin/sh", (char *)"-c", script, NULL };
+    struct unix_call call1 = { argv }, call2 = { argv };
+    char * (CDECL *pwine_get_unix_file_name)( const WCHAR * );
+    DWORD ret, code, start, elapsed;
+    ULONG terminated;
+    NTSTATUS status;
+    HANDLE thread;
+
+    p__wine_unix_spawnvp = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" );
+    pwine_get_unix_file_name = (void *)GetProcAddress( GetModuleHandleA( "kernel32.dll" ),
+                                                       "wine_get_unix_file_name" );
+    if (!p__wine_unix_spawnvp || !pwine_get_unix_file_name)
+    {
+        win_skip( "no unix calls\n" );
+        return;
+    }
+
+    GetTempPathW( ARRAY_SIZE(temp), temp );
+    GetTempFileNameW( temp, L"uch", 0, hold );
+    GetTempFileNameW( temp, L"ucs", 0, started );
+    unix_hold = pwine_get_unix_file_name( hold );
+    unix_started = pwine_get_unix_file_name( started );
+    ok( unix_hold && unix_started, "wine_get_unix_file_name failed\n" );
+    if (!unix_hold || !unix_started) return;
+    /* the shell keeps the call for 10 seconds at most */
+    sprintf( script, "touch '%s'; i=0; while [ -e '%s' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done",
+             unix_started, unix_hold );
+
+    /* the call returns after the kill */
+    thread = start_unix_call( &call1, hold, started );
+    start = GetTickCount();
+    ok( TerminateThread( thread, 0xdead ), "TerminateThread failed, error %lu\n", GetLastError() );
+    ret = WaitForSingleObject( thread, 200 );
+    ok( ret == WAIT_TIMEOUT, "the thread was signaled inside its unix call, ret %#lx\n", ret );
+    ok( GetExitCodeThread( thread, &code ), "GetExitCodeThread failed, error %lu\n", GetLastError() );
+    ok( code == STILL_ACTIVE, "got exit code %#lx\n", code );
+    terminated = 0;
+    status = NtQueryInformationThread( thread, ThreadIsTerminated, &terminated, sizeof(terminated), NULL );
+    ok( !status, "NtQueryInformationThread failed, status %#lx\n", status );
+    ok( terminated == 1, "got terminated %lu\n", terminated );
+    ret = SuspendThread( thread );
+    ok( ret == ~0u, "SuspendThread returned %lu\n", ret );
+    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
+    DeleteFileW( hold );
+    ret = WaitForSingleObject( thread, 5000 );
+    elapsed = GetTickCount() - start;
+    ok( ret == WAIT_OBJECT_0, "the thread did not end after its unix call returned, ret %#lx\n", ret );
+    ok( elapsed < 800, "the thread was signaled after %lu ms, not when its call returned\n", elapsed );
+    ok( GetExitCodeThread( thread, &code ), "GetExitCodeThread failed, error %lu\n", GetLastError() );
+    ok( code == 0xdead, "got exit code %#lx\n", code );
+    /* the shell polls every 50 ms */
+    Sleep( 300 );
+    ok( !call1.returned, "the killed thread returned from its unix call\n" );
+    CloseHandle( thread );
+
+    /* the call does not return within the limit */
+    thread = start_unix_call( &call2, hold, started );
+    ok( TerminateThread( thread, 0xbeef ), "TerminateThread failed, error %lu\n", GetLastError() );
+    start = GetTickCount();
+    ret = WaitForSingleObject( thread, 5000 );
+    elapsed = GetTickCount() - start;
+    ok( ret == WAIT_OBJECT_0, "the thread was not signaled after the limit, ret %#lx\n", ret );
+    ok( elapsed >= 800 && elapsed < 3000, "the thread was signaled after %lu ms\n", elapsed );
+    ok( GetExitCodeThread( thread, &code ), "GetExitCodeThread failed, error %lu\n", GetLastError() );
+    ok( code == 0xbeef, "got exit code %#lx\n", code );
+    /* the call returns and the thread then ends */
+    DeleteFileW( hold );
+    Sleep( 300 );
+    ok( !call2.returned, "the killed thread returned from its unix call\n" );
+    CloseHandle( thread );
+
+    DeleteFileW( started );
+    HeapFree( GetProcessHeap(), 0, unix_hold );
+    HeapFree( GetProcessHeap(), 0, unix_started );
+}
+
+#endif
+
 START_TEST(thread)
 {
     char **argv;
@@ -603,13 +849,22 @@ START_TEST(thread)
         terminate_subprocess( atoi( argv[3] ));
         return;
     }
+    if (argc > 4 && !strcmp( argv[2], "exit_in_call" ))
+    {
+        exit_in_call_subprocess( argv[3], argv[4] );
+        return;
+    }
 
     test_dbg_hidden_thread_creation();
     test_unique_teb();
     test_errno();
     test_NtCreateUserProcess();
     test_NtTerminateProcess();
+    test_exit_in_call();
     test_thread_bypass_process_freeze();
     test_NtQueueApcThreadEx();
     test_skip_thread_attach();
+#ifdef __aarch64__
+    test_terminate_in_unix_call();
+#endif
 }
