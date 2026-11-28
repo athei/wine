@@ -133,6 +133,8 @@ struct thread_data
     struct msync_any_wait *msync_any_wait; /* wait in which msync events may count the thread */
     int          msync_changing;    /* the thread changes its count in an msync event */
     int          msync_deferred;    /* signal that came meanwhile, see msync_defer_signal() */
+    void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
+    BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
