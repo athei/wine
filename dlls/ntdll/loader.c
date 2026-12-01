@@ -4522,6 +4522,14 @@ void loader_init( CONTEXT *context, void **entry )
     {
 #ifdef _WIN64
         if (NtCurrentTeb()->WowTebOffset && !((ULONG_PTR)*entry >> 32)) init_wow64( context );
+        /* init_wow64() does not return, so this is a thread with a 64-bit entry
+         * point; the 64-bit side of a wow64 process never ran its process
+         * attach, and has no kernel32 to attach the thread to */
+        if (NtCurrentTeb()->WowTebOffset)
+        {
+            RtlLeaveCriticalSection( &loader_section );
+            return;
+        }
 #endif
 #ifdef __arm64ec__
         arm64ec_thread_init();
