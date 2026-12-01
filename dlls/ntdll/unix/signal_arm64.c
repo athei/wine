@@ -331,7 +331,8 @@ static inline struct thread_data *init_handler( ucontext_t *sigcontext )
 static inline void leave_handler( struct thread_data *data, ucontext_t *sigcontext )
 {
 #ifdef __APPLE__
-    if (!is_inside_signal_stack( data, (void *)SP_sig(sigcontext )) &&
+    /* a thread without thread data, such as the main thread on macOS, never runs PE code */
+    if (data && !is_inside_signal_stack( data, (void *)SP_sig(sigcontext )) &&
         !is_inside_syscall( data, SP_sig(sigcontext )))
     {
         os_set_custom_x18_abi_enabled( true );
