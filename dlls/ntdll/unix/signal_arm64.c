@@ -352,6 +352,22 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
 
 
 /***********************************************************************
+ *           leave_handler_to_pe
+ *
+ * Leave a signal handler that redirected the context to PE code, also from
+ * host code inside a syscall, where leave_handler() would keep the x18 ABI
+ * off and the kernel would not preserve x18.
+ */
+static inline void leave_handler_to_pe( ucontext_t *sigcontext )
+{
+#ifdef __APPLE__
+    os_set_custom_x18_abi_enabled( true );
+    sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link & ~0x1);
+#endif
+}
+
+
+/***********************************************************************
  *           save_context
  *
  * Set the register values from a sigcontext.
@@ -885,7 +901,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     SP_sig(sigcontext) = (ULONG_PTR)stack;
     PC_sig(sigcontext) = (ULONG_PTR)pKiUserExceptionDispatcher;
     REGn_sig(18, sigcontext) = (ULONG_PTR)data->teb;
-    leave_handler( data, sigcontext );
+    leave_handler_to_pe( sigcontext );
 }
 
 
@@ -1033,10 +1049,19 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "mov x20, x0\n\t"              /* user_sp */
                    "mov x21, x3\n\t"              /* func */
                    "mov sp, x1\n\t"
+#ifdef __APPLE__
+                   /* trace_usercall() calls into the system libraries */
+                   "mov x0, xzr\n\t"
+                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
+#endif
                    "ldr x1, [x20]\n\t"            /* args */
                    "ldp w2, w0, [x20, #8]\n\t"    /* len, id */
                    "str x0, [x29, #0xc0]\n\t"     /* id */
                    "bl " __ASM_NAME("trace_usercall") "\n\t"
+#ifdef __APPLE__
+                   "mov x0, #1\n\t"
+                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
+#endif
                    "mov x18, x19\n\t"             /* teb */
                    "mov x0, x20\n\t"              /* user_sp */
                    "mov x3, x21\n\t"
