@@ -1,6 +1,9 @@
 MODULE    = vcruntime140.dll
 IMPORTLIB = vcruntime140
 
+VER_FILEDESCRIPTION_STR = "Wine runtime library"
+VER_PRODUCTVERSION      = 14,51,36247,0
+
 SOURCES = \
 	init_thread.c \
 	misc.c \
