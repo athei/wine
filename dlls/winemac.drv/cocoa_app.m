@@ -793,12 +793,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
             if (anyFullscreen)
             {
-                if ([self areDisplaysCaptured] || CGCaptureAllDisplays() == CGDisplayNoErr)
+                if (displaysCapturedForFullscreen || CGCaptureAllDisplays() == CGDisplayNoErr)
                     displaysCapturedForFullscreen = TRUE;
             }
-            else if (displaysCapturedForFullscreen)
+            /* Releasing the displays also restores the user's modes, so while
+               a mode is changed the capture stays until the mode is restored. */
+            else if (displaysCapturedForFullscreen && ![originalDisplayModes count])
             {
-                if ([originalDisplayModes count] || CGReleaseAllDisplays() == CGDisplayNoErr)
+                if (CGReleaseAllDisplays() == CGDisplayNoErr)
                     displaysCapturedForFullscreen = FALSE;
             }
         }
@@ -925,9 +927,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
             if ([originalDisplayModes count] == 1) // If this is the last changed display, do a blanket reset
             {
                 CGRestorePermanentDisplayConfiguration();
-                if (!displaysCapturedForFullscreen)
-                    CGReleaseAllDisplays();
                 [originalDisplayModes removeAllObjects];
+                /* Release a capture that only the changed mode kept. */
+                [self updateFullscreenWindows];
                 ret = TRUE;
             }
             else // ... otherwise, try to restore just the one display
@@ -993,51 +995,43 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
             [self transformProcessToForeground:YES];
 
-            BOOL active = [NSApp isActive];
-
-            if ([originalDisplayModes count] || displaysCapturedForFullscreen ||
-                !active || CGCaptureAllDisplays() == CGDisplayNoErr)
+            /* The mode is changed without capturing the displays.  While the
+               displays are captured, macOS neither switches applications on
+               Command-Tab nor passes the key to the application, so the user
+               could not leave.  The modes are given back when the application
+               is deactivated (applicationDidResignActive:). */
+            if ([NSApp isActive])
             {
-                if (active)
-                {
-                    // If we get here, we have the displays captured.  If we don't
-                    // know the original mode of the display, the current mode must
-                    // be the original.  We should re-query the current mode since
-                    // another process could have changed it between when we last
-                    // checked and when we captured the displays.
-                    if (!originalMode)
-                        originalMode = currentMode = CGDisplayCopyDisplayMode(displayID);
+                // If we don't know the original mode of the display, the current
+                // mode must be the original.  We should re-query the current mode
+                // since another process could have changed it since we last
+                // checked.
+                if (!originalMode)
+                    originalMode = currentMode = CGDisplayCopyDisplayMode(displayID);
 
-                    if (originalMode)
+                if (originalMode)
+                {
+                    for (id modeObject in modes)
                     {
-                        for (id modeObject in modes)
+                        mode = (CGDisplayModeRef)modeObject;
+                        if (CGDisplaySetDisplayMode(displayID, mode, NULL) == CGDisplayNoErr)
                         {
-                            mode = (CGDisplayModeRef)modeObject;
-                            if (CGDisplaySetDisplayMode(displayID, mode, NULL) == CGDisplayNoErr)
-                            {
-                                ret = TRUE;
-                                break;
-                            }
+                            ret = TRUE;
+                            break;
                         }
                     }
-                    if (ret && !(currentMode && [self mode:mode matchesMode:currentMode]))
-                        [originalDisplayModes setObject:(id)originalMode forKey:displayIDKey];
-                    else if (![originalDisplayModes count])
-                    {
-                        CGRestorePermanentDisplayConfiguration();
-                        if (!displaysCapturedForFullscreen)
-                            CGReleaseAllDisplays();
-                    }
+                }
+                if (ret && !(currentMode && [self mode:mode matchesMode:currentMode]))
+                    [originalDisplayModes setObject:(id)originalMode forKey:displayIDKey];
 
-                    if (currentMode)
-                        CGDisplayModeRelease(currentMode);
-                }
-                else
-                {
-                    [latentDisplayModes setObject:(id)mode forKey:displayIDKey];
-                    [self reportLatentMode:mode forDisplay:displayIDKey];
-                    ret = TRUE;
-                }
+                if (currentMode)
+                    CGDisplayModeRelease(currentMode);
+            }
+            else
+            {
+                [latentDisplayModes setObject:(id)mode forKey:displayIDKey];
+                [self reportLatentMode:mode forDisplay:displayIDKey];
+                ret = TRUE;
             }
         }
 
@@ -1049,7 +1043,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (BOOL) areDisplaysCaptured
     {
-        return ([originalDisplayModes count] > 0 || displaysCapturedForFullscreen);
+        return displaysCapturedForFullscreen;
     }
 
     /* A fully transparent cursor, set instead of [NSCursor hide].
@@ -1333,7 +1327,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     /* Release captured displays and restore the system's display modes,
        remembering ours to set again when the application is next activated.
-       Return whether any display was captured. */
+       Return whether any display was captured or had its mode changed. */
     - (BOOL) releaseCapturedDisplays
     {
         NSNumber* displayID;
@@ -1349,7 +1343,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
 
         CGRestorePermanentDisplayConfiguration();
-        CGReleaseAllDisplays();
+        if (displaysCapturedForFullscreen)
+            CGReleaseAllDisplays();
         [originalDisplayModes removeAllObjects];
         displaysCapturedForFullscreen = FALSE;
         return TRUE;
@@ -2623,6 +2618,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void)applicationDidResignActive:(NSNotification *)notification
     {
+        /* The user's display modes belong to the application that is active
+           now.  applicationDidBecomeActive: sets ours again. */
+        [self releaseCapturedDisplays];
+
         if (!temporarilyIgnoreResignEventsForDialog)
             [self reportAppDeactivated];
 
