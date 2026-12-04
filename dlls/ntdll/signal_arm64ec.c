@@ -2164,6 +2164,19 @@ static void __attribute__((naked)) arm64x_check_call(void)
          /* not a special sequence, call the exit thunk */
          ".Lexit:\n\t"
          "mov x9, x11\n\t"
+         /* An exit thunk is ARM64EC code. The linker passes the image base for
+          * a caller without one, such as the compiler's own calls of memcpy,
+          * memmove and memset; use a thunk for four register arguments then. */
+         "ldr x16, [x18, #0x60]\n\t"        /* peb */
+         "lsr x17, x10, #18\n\t"            /* thunk / page_size / 64 */
+         "ldr x16, [x16, #0x368]\n\t"       /* peb->EcCodeBitMap */
+         "lsr x11, x10, #12\n\t"            /* thunk / page_size */
+         "ldr x16, [x16, x17, lsl #3]\n\t"
+         "lsr x16, x16, x11\n\t"
+         "tbnz x16, #0, .Lthunk\n\t"
+         "adrp x10, $iexit_thunk$cdecl$i8$i8i8i8i8\n\t"
+         "add x10, x10, :lo12:$iexit_thunk$cdecl$i8$i8i8i8i8\n"
+         ".Lthunk:\n\t"
          "mov x11, x10\n\t"
          ".Ldone:\n\t"
          "ret\n"
