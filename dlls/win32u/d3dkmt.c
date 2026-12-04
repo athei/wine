@@ -785,7 +785,8 @@ NTSTATUS WINAPI NtGdiDdDDIEscape( const D3DKMT_ESCAPE *desc )
         if (desc->PrivateDriverDataSize != sizeof(*rect)) return STATUS_INVALID_PARAMETER;
 
         TRACE( "hwnd %p, rect %s\n", hwnd, wine_dbgstr_rect( rect ) );
-        if (!(win = get_win_ptr( hwnd ))) return STATUS_INVALID_PARAMETER;
+        if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP)
+            return STATUS_INVALID_PARAMETER;
         win->present_rect = map_dpi_rect( *rect, get_thread_dpi(), dpi );
         release_win_ptr( win );
 
