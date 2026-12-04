@@ -6735,12 +6735,28 @@ skip_tests:
     DestroyWindow( hwnd );
 }
 
+static void test_escape_process( const char *arg )
+{
+    D3DKMT_ESCAPE escape = {0};
+    RECT rect = {0};
+
+    escape.Type = D3DKMT_ESCAPE_SET_PRESENT_RECT_WINE;
+    escape.PrivateDriverDataSize = sizeof(rect);
+    escape.pPrivateDriverData = (void *)&rect;
+    escape.hContext = strtoul( arg, NULL, 10 );
+    ok( IsWindow( ULongToHandle( escape.hContext ) ), "got hwnd %#x\n", escape.hContext );
+    ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( &escape ) );
+}
+
 static void test_escape(void)
 {
     D3DKMT_ESCAPE escape = {0};
     RECT rect = {0};
     char desc[128];
     int fd;
+    char buffer[64];
+    NTSTATUS status;
+    HWND hwnd;
 
     todo_wine ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( &escape ) );
 
@@ -6752,6 +6768,21 @@ static void test_escape(void)
     escape.PrivateDriverDataSize = sizeof(rect);
     escape.pPrivateDriverData = (void *)&rect;
     escape.hContext = 0x1eadbeed;
+    ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( &escape ) );
+
+    hwnd = CreateWindowW( L"static", NULL, WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL );
+    ok( hwnd != NULL, "CreateWindowW failed, error %lu\n", GetLastError() );
+    escape.hContext = HandleToULong( hwnd );
+    status = D3DKMTEscape( &escape );
+    ok( status == STATUS_SUCCESS || broken(status == STATUS_INVALID_PARAMETER) /* Windows */,
+        "got %#lx\n", status );
+
+    /* a window of another process */
+    sprintf( buffer, "test_escape %lu", HandleToULong( hwnd ) );
+    run_in_process( buffer );
+    DestroyWindow( hwnd );
+
+    escape.hContext = HandleToULong( GetDesktopWindow() );
     ok_nt( STATUS_INVALID_PARAMETER, D3DKMTEscape( &escape ) );
 
     escape.Type = D3DKMT_ESCAPE_GET_FD_DESC_WINE;
@@ -6778,6 +6809,8 @@ START_TEST( d3dkmt )
     argc = winetest_get_mainargs( &argv );
     if (argc > 3 && !strcmp( argv[2], "test_D3DKMTCreateSynchronizationObject" ))
         return test_D3DKMTCreateSynchronizationObject_process( argv[3] );
+    if (argc > 3 && !strcmp( argv[2], "test_escape" ))
+        return test_escape_process( argv[3] );
 
     test_D3DKMTOpenAdapterFromGdiDisplayName();
     test_D3DKMTOpenAdapterFromHdc();
