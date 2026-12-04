@@ -444,6 +444,23 @@ static void test_GetMenuItemRect(void)
     ok(ret, "GetMenuBarInfo failed\n");
     ok(!IsRectEmpty(&info.rcBar), "got %s\n", wine_dbgstr_rect(&info.rcBar));
 
+    /* the recomputed layout measures owner-drawn items */
+    invalidate_menu_bar(hwnd, popup_hmenu);
+    ret = AppendMenuA(hmenu, MF_OWNERDRAW, 0, NULL);
+    ok(ret, "AppendMenu failed with error %ld\n", GetLastError());
+    ret = GetMenuItemRect(hwnd, hmenu, 1, &item_rect);
+    ok(ret, "GetMenuItemRect failed\n");
+    ok(!IsRectEmpty(&item_rect), "got %s\n", wine_dbgstr_rect(&item_rect));
+
+    invalidate_menu_bar(hwnd, popup_hmenu);
+    ret = AppendMenuA(hmenu, MF_OWNERDRAW, 0, NULL);
+    ok(ret, "AppendMenu failed with error %ld\n", GetLastError());
+    item = MenuItemFromPoint(hwnd, hmenu, *(POINT *)&item_rect);
+    ok(item == 1, "MenuItemFromPoint returned %d\n", item);
+    ret = GetMenuBarInfo(hwnd, OBJID_MENU, 1, &info);
+    ok(ret, "GetMenuBarInfo failed\n");
+    ok(!IsRectEmpty(&info.rcBar), "got %s\n", wine_dbgstr_rect(&info.rcBar));
+
     /* misc other menu functions that don't recompute the menu layout */
     invalidate_menu_bar(hwnd, popup_hmenu);
 
