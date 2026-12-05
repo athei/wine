@@ -1143,6 +1143,14 @@ BOOL macdrv_ActivateKeyboardLayout(HKL hkl, UINT flags)
     }
     pthread_mutex_unlock(&layout_list_mutex);
 
+    /* An HKL that no input source has, such as that of a Windows IME, is
+       accepted as the other drivers accept it, and the input source stays. */
+    if (&layout->entry == &layout_list)
+    {
+        TRACE("no input source for %p, keeping the current one\n", hkl);
+        ret = TRUE;
+    }
+
     if (!ret) return FALSE;
 
 done:

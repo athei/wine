@@ -317,6 +317,14 @@ struct opengl_driver_funcs
     BOOL (*p_cleanup_thread)(void);
     BOOL broken_sharing;
     BOOL context_format;
+    /* the window surfaces have the window's physical size, so win32u renders a window
+     * that is DPI virtualized when its drawable is created at its virtual size and scales
+     * it to the surface */
+    BOOL scale_virtualized_windows;
+    /* the window surfaces of a window of another process show in that window, so win32u
+     * presents a framebuffer surface to its target instead of through a swapchain of the
+     * window's process */
+    BOOL present_remote_windows;
 };
 
 #endif /* WINE_UNIX_LIB */
