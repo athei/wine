@@ -1986,9 +1986,9 @@ NTSTATUS wow64_process_detach( void *args )
 
 NTSTATUS wow64_thread_detach( void *args )
 {
-    TEB *teb = args;
+    TEB *teb = get_teb64( (ULONG_PTR)args );
     if (use_client_pointer( teb )) free_client_pointer_ranges( teb, GL_CLIENT_POINTER_RELEASE_ALL_MESA );
-    return thread_detach( args );
+    return thread_detach( teb );
 }
 
 NTSTATUS wow64_set_root_context( void *args )
