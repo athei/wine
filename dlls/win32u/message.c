@@ -2214,8 +2214,9 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
         return call_current_hook( h_extra->handle, HC_ACTION, wparam, h_extra->lparam );
     }
     case WM_WINE_CLIPCURSOR:
-        /* non-hardware message, posted on display mode change to trigger fullscreen
-           clipping or to the desktop window to forcefully release the cursor grabs */
+        /* non-hardware message, posted on display mode change or on a button press sent
+           from another thread to trigger fullscreen clipping, or to the desktop window to
+           forcefully release the cursor grabs */
         if (wparam & SET_CURSOR_FSCLIP) return clip_fullscreen_window( hwnd, FALSE );
         return process_wine_clipcursor( hwnd, wparam, lparam );
     case WM_WINE_SETCURSOR:
@@ -3952,8 +3953,15 @@ NTSTATUS server_send_hardware_message( HWND hwnd, UINT flags, const INPUT *input
     info.timeout  = 0;
     info.params   = NULL;
 
-    if (input->type == INPUT_MOUSE && (input->mi.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN)))
-        clip_fullscreen_window( hwnd, FALSE );
+    if (hwnd && input->type == INPUT_MOUSE && (input->mi.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN)))
+    {
+        /* clip_fullscreen_window uses the clipping state of the window thread, and takes
+         * the display lock, which is held while the user driver changes the display mode.
+         * When the input comes from another thread, such as the macOS main thread that the
+         * driver waits for, let the window thread do it. */
+        if (get_window_thread( hwnd, NULL ) == GetCurrentThreadId()) clip_fullscreen_window( hwnd, FALSE );
+        else NtUserPostMessage( hwnd, WM_WINE_CLIPCURSOR, SET_CURSOR_FSCLIP, 0 );
+    }
 
     SERVER_START_REQ( send_hardware_message )
     {
