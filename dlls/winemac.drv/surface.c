@@ -116,6 +116,36 @@ static void update_shape(vImage_Buffer *shape_mask, const BITMAPINFO *shape_info
 }
 
 /***********************************************************************
+ *              shape_covers_rect
+ *
+ * Whether a shape bitmap (1 bpp, top-down, the most significant bit for
+ * the lowest x) has every pixel of a rect set, the rect clipped to the
+ * bitmap.  Stops at the first pixel that is not.
+ */
+static bool shape_covers_rect(const BITMAPINFO *info, const BYTE *bits, const RECT *rect)
+{
+    UINT stride = info->bmiHeader.biSizeImage / abs(info->bmiHeader.biHeight);
+    RECT bounds = {0, 0, info->bmiHeader.biWidth, abs(info->bmiHeader.biHeight)}, clipped;
+    int x, y;
+
+    if (!intersect_rect(&clipped, rect, &bounds)) return false;
+
+    for (y = clipped.top; y < clipped.bottom; y++)
+    {
+        const BYTE *row = bits + y * stride;
+
+        for (x = clipped.left; x < clipped.right && (x & 7); x++)
+            if (!(row[x / 8] & (0x80 >> (x & 7)))) return false;
+        for (; x + 8 <= clipped.right; x += 8)
+            if (row[x / 8] != 0xff) return false;
+        for (; x < clipped.right; x++)
+            if (!(row[x / 8] & (0x80 >> (x & 7)))) return false;
+    }
+    return true;
+}
+
+
+/***********************************************************************
  *              macdrv_surface_flush
  */
 static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
@@ -126,6 +156,8 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     IOSurfaceRef io_surface = surface->back_buffer;
     bool use_alpha = !!window_surface->alpha_mask;
     struct macdrv_win_data *data;
+    RECT surface_rect = *rect, dirty_rect = *dirty, view_rect = {0};
+    BOOL have_view_rect = FALSE;
     vImage_Buffer src = {
         .data = (void *)color_bits,
         .height = IOSurfaceGetHeight(io_surface),
@@ -169,16 +201,35 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
 
     surface->back_buffer = surface->front_buffer;
     surface->front_buffer = io_surface;
-    macdrv_window_set_io_surface(surface->window, io_surface, cgrect_from_rect(*rect), cgrect_from_rect(*dirty));
 
-    if (shape_changed) macdrv_window_shape_changed(surface->window, !!shape_bits);
-
-    /* The window may have been previously drawn with client_surface, for example, when the window
-     * had been a target for a D3D swapchain. Hide the client_view so that it doesn't occlude the
-     * content in the window_surface. Keep it shown while DXMT or mtld3d still present through it:
-     * they show it again only on their next present, so the window would flash. */
     if ((data = get_win_data(window_surface->hwnd)))
     {
+        have_view_rect = TRUE;
+        /* The surface starts at the visible rect, which win32u widens for a
+           full-screen window that keeps its aspect ratio; place it on the
+           window rect instead, inside the black bars. */
+        if (get_fullscreen_content_rect(&data->rects, &view_rect))
+            OffsetRect(&surface_rect, view_rect.left, view_rect.top);
+        else
+            SetRect(&view_rect, 0, 0, data->rects.visible.right - data->rects.visible.left,
+                    data->rects.visible.bottom - data->rects.visible.top);
+        /* the part of the surface that shows in the view, in surface coordinates */
+        OffsetRect(&view_rect, -surface_rect.left, -surface_rect.top);
+    }
+    OffsetRect(&dirty_rect, surface_rect.left, surface_rect.top);
+
+    macdrv_window_set_io_surface(surface->window, io_surface, cgrect_from_rect(surface_rect), cgrect_from_rect(dirty_rect));
+
+    if (data)
+    {
+        /* a shape change below brings the shape, which ends a pending region */
+        if (shape_changed) data->shape_pending = FALSE;
+        else set_shape_pending(data, FALSE);
+
+        /* The window may have been previously drawn with client_surface, for example, when the window
+         * had been a target for a D3D swapchain. Hide the client_view so that it doesn't occlude the
+         * content in the window_surface. Keep it shown while DXMT or mtld3d still present through it:
+         * they show it again only on their next present, so the window would flash. */
         if (is_d3dmetal_client_view_presenting(data))
             TRACE("keeping client view %p of %p shown\n", data->client_view, window_surface->hwnd);
         else if (data->client_view)
@@ -189,6 +240,10 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
         }
         release_win_data(data);
     }
+
+    if (shape_changed)
+        macdrv_window_shape_changed(surface->window, !!shape_bits,
+                                    shape_bits && have_view_rect && shape_covers_rect(shape_info, shape_bits, &view_rect));
 
     return TRUE;
 }

@@ -433,11 +433,12 @@ static const OSType WineHotKeySignature = 'Wine';
 
 
 /***********************************************************************
- *              OnMainThread
+ *              run_on_main_thread
  *
- * Run a block on the main thread synchronously.
+ * Run a block on the main thread synchronously, handling the queries of
+ * this thread's event queue while waiting if handle_queries is set.
  */
-void OnMainThread(dispatch_block_t block)
+static void run_on_main_thread(dispatch_block_t block, BOOL handle_queries)
 {
 @autoreleasepool
 {
@@ -445,6 +446,20 @@ void OnMainThread(dispatch_block_t block)
     WineEventQueue* queue = threadDict[WineEventQueueThreadDictionaryKey];
     dispatch_semaphore_t semaphore = NULL;
     __block BOOL finished;
+
+    /* The main thread runs the requests itself, so it would wait forever
+       for this one.  -[WineContentView viewWillDraw] gets here through
+       macdrv_update_opengl_context(). */
+    if ([NSThread isMainThread])
+    {
+        block();
+        return;
+    }
+
+    /* Wait without handling queries.  The pending ones stay queued, and
+       so do the bytes signaling them, for the next event processing. */
+    if (!handle_queries)
+        queue = nil;
 
     if (!queue)
     {
@@ -454,14 +469,21 @@ void OnMainThread(dispatch_block_t block)
 
     finished = FALSE;
     OnMainThreadAsync(^{
-        block();
-        finished = TRUE;
-        if (queue)
-            [queue signalEventAvailable];
-        else
+        /* Wake the caller even if the block raises an exception. */
+        @try
         {
-            dispatch_semaphore_signal(semaphore);
-            dispatch_release(semaphore);
+            block();
+        }
+        @finally
+        {
+            finished = TRUE;
+            if (queue)
+                [queue signalEventAvailable];
+            else
+            {
+                dispatch_semaphore_signal(semaphore);
+                dispatch_release(semaphore);
+            }
         }
     });
 
@@ -491,6 +513,33 @@ void OnMainThread(dispatch_block_t block)
         dispatch_release(semaphore);
     }
 }
+}
+
+
+/***********************************************************************
+ *              OnMainThread
+ *
+ * Run a block on the main thread synchronously.
+ */
+void OnMainThread(dispatch_block_t block)
+{
+    run_on_main_thread(block, TRUE);
+}
+
+
+/***********************************************************************
+ *              OnMainThreadWithoutQueries
+ *
+ * Like OnMainThread(), but leave this thread's queries queued instead of
+ * handling them while waiting.  Query handlers call back into win32u and
+ * into window procedures, so they must not run while the thread holds a
+ * lock that they may need, such as win32u's display lock.  A query left
+ * queued times out on the main thread and is handled later by the
+ * thread's normal event processing.
+ */
+void OnMainThreadWithoutQueries(dispatch_block_t block)
+{
+    run_on_main_thread(block, FALSE);
 }
 
 
@@ -599,6 +648,28 @@ macdrv_event* macdrv_retain_event(macdrv_event *event)
 }
 
 /***********************************************************************
+ *              release_window
+ *
+ * Drop the reference an event or a query holds on its window.  A window
+ * and its views may only be destroyed on the main thread, so a release
+ * that can be the last one is handed to the main thread.  While the
+ * window is not closing, the reference taken when it was created still
+ * exists and the release here cannot be the last; once it is closing,
+ * that reference is gone or about to go, and a Wine thread's release of
+ * an event posted after the close, or of a query in flight during the
+ * close, could otherwise dealloc the window on that thread.
+ */
+static void release_window(WineWindow* window)
+{
+    if (window && window.closing && ![NSThread isMainThread])
+        OnMainThreadAsync(^{
+            [window release];
+        });
+    else
+        [window release];
+}
+
+/***********************************************************************
  *              macdrv_release_event
  *
  * Decrements the reference count of an event.  If the count falls to
@@ -623,7 +694,7 @@ void macdrv_release_event(macdrv_event *event)
                 break;
         }
 
-        [event->window release];
+        release_window(event->window);
         free(event);
     }
 }
@@ -671,7 +742,7 @@ void macdrv_release_query(macdrv_query *query)
                     CFRelease(query->pasteboard_data.type);
                 break;
         }
-        [query->window release];
+        release_window(query->window);
         free(query);
     }
 }
@@ -711,7 +782,7 @@ void macdrv_set_query_done(macdrv_query *query)
 int macdrv_register_hot_key(WineEventQueue *queue, unsigned int vkey, unsigned int mod_flags,
                             unsigned int keycode, unsigned int modifiers)
 {
-    __block int ret;
+    __block int ret = MACDRV_HOTKEY_FAILURE;
 
     OnMainThread(^{
         ret = [queue registerHotKey:keycode modifiers:modifiers vkey:vkey modFlags:mod_flags];
