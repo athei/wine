@@ -174,6 +174,27 @@ static DECLSPEC_NORETURN void server_protocol_perror( const char *err )
 }
 
 
+static BOOL main_thread_ended;
+
+static inline BOOL is_ended_main_thread(void)
+{
+    return is_macos_main_thread() && main_thread_ended;
+}
+
+/***********************************************************************
+ *           server_ended_thread
+ *
+ * The server closed the pipes of the current thread or woke it as killed.
+ * The macOS main thread keeps running, and its server calls fail from now on.
+ */
+static unsigned int server_ended_thread( int status )
+{
+    if (!is_macos_main_thread()) abort_thread( status );
+    main_thread_ended = TRUE;
+    return STATUS_THREAD_IS_TERMINATING;
+}
+
+
 /***********************************************************************
  *           send_request
  *
@@ -232,7 +253,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         }
     }
 
-    if (errno == EPIPE) abort_thread(0);
+    if (errno == EPIPE) return server_ended_thread( 0 );
     if (errno == EFAULT) return STATUS_ACCESS_VIOLATION;
     server_protocol_perror( "write" );
 }
@@ -243,7 +264,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
  *
  * Read data from the reply buffer; helper for wait_reply.
  */
-static void read_reply_data( int reply_fd, void *buffer, size_t size )
+static unsigned int read_reply_data( int reply_fd, void *buffer, size_t size )
 {
     int ret;
 
@@ -251,7 +272,7 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
     {
         if ((ret = read( reply_fd, buffer, size )) > 0)
         {
-            if (!(size -= ret)) return;
+            if (!(size -= ret)) return STATUS_SUCCESS;
             buffer = (char *)buffer + ret;
             continue;
         }
@@ -261,7 +282,7 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
         server_protocol_perror("read");
     }
     /* the server closed the connection; time to die... */
-    abort_thread(0);
+    return server_ended_thread( 0 );
 }
 
 
@@ -272,9 +293,12 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
  */
 static inline unsigned int wait_reply( int reply_fd, struct __server_request_info *req )
 {
-    read_reply_data( reply_fd, &req->u.reply, sizeof(req->u.reply) );
-    if (req->u.reply.reply_header.reply_size)
-        read_reply_data( reply_fd, req->reply_data, req->u.reply.reply_header.reply_size );
+    unsigned int ret;
+
+    if ((ret = read_reply_data( reply_fd, &req->u.reply, sizeof(req->u.reply) ))) return ret;
+    if (req->u.reply.reply_header.reply_size &&
+        (ret = read_reply_data( reply_fd, req->reply_data, req->u.reply.reply_header.reply_size )))
+        return ret;
     return req->u.reply.reply_header.error;
 }
 
@@ -286,10 +310,13 @@ unsigned int server_call_unlocked( void *req_ptr )
 {
     struct thread_data *data = get_thread_data();
     struct __server_request_info * const req = req_ptr;
-    unsigned int ret;
+    unsigned int ret = STATUS_THREAD_IS_TERMINATING;
 
-    if ((ret = send_request( data->request_fd, req ))) return ret;
-    return wait_reply( data->reply_fd, req );
+    if (!is_ended_main_thread() && !(ret = send_request( data->request_fd, req )))
+        ret = wait_reply( data->reply_fd, req );
+    /* the reply overlays the request, and callers read it after a failure */
+    if (is_ended_main_thread()) memset( &req->u.reply, 0, sizeof(req->u.reply) );
+    return ret;
 }
 
 
@@ -360,7 +387,7 @@ static int wait_select_reply( int wait_fd[2], void *cookie )
         ret = read( wait_fd[0], &reply, sizeof(reply) );
         if (ret == sizeof(reply))
         {
-            if (!reply.cookie) abort_thread( reply.signaled );  /* thread got killed */
+            if (!reply.cookie) return server_ended_thread( reply.signaled );  /* thread got killed */
             if (wine_server_get_ptr(reply.cookie) == cookie) return reply.signaled;
             /* we stole another reply, wait for the real one */
             signaled = wait_select_reply( wait_fd, cookie );
@@ -780,7 +807,8 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
                 size = offsetof( union select_op, signal_and_wait.signal );
         }
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
-        if (signaled) break;
+        /* no wakeup comes for a select that never reached the server */
+        if (signaled || is_ended_main_thread()) break;
 
         ret = wait_select_reply( data->wait_fd, &cookie );
     }

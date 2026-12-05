@@ -1147,6 +1147,15 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
     close( data->wait_fd[1] );
     close( data->reply_fd );
     close( data->request_fd );
+    /* if it exits, libdispatch runs the main queue on its worker threads,
+     * which have no thread data */
+    if (is_macos_main_thread())
+    {
+        sigset_t set;
+
+        sigfillset( &set );
+        for (;;) sigsuspend( &set );
+    }
     pthread_exit( UIntToPtr(status) );
 }
 
@@ -1554,7 +1563,7 @@ void abort_thread( int status )
     if (data->aborted) pthread_exit_wrapper( status );
     /* also for the last thread: other processes may share the objects */
     msync_abort_thread( data );
-    if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+    if (!is_macos_main_thread() && InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
     /* An uninterrupted section blocks the signal that kills the thread, but
      * the server also closes the pipes of a thread it kills, without waiting
      * for a request in flight, and the server call of the section then ends

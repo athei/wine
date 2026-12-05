@@ -144,6 +144,23 @@ static inline struct thread_data *get_thread_data(void)
     return pthread_getspecific( thread_data_key );
 }
 
+/* On macOS the process main thread runs the Cocoa run loop as a system
+ * thread without a TEB, which nb_threads does not count. It has to outlive
+ * its end on the server side: the main queue and the main run loop stay with
+ * it, and other threads wait for blocks they give it. A thread with a TEB
+ * there, as start_main_thread() runs when the run loop returns, is a thread
+ * like any other. */
+static inline BOOL is_macos_main_thread(void)
+{
+#ifdef __APPLE__
+    struct thread_data *data;
+
+    return pthread_main_np() && (data = get_thread_data()) && !data->teb;
+#else
+    return FALSE;
+#endif
+}
+
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
 struct teb_data
 {
