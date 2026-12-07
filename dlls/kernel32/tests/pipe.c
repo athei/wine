@@ -4146,6 +4146,46 @@ static void test_GetOverlappedResultEx(void)
     CloseHandle(server);
 }
 
+static void test_unaligned_overlapped(void)
+{
+    static char storage[128];
+    char *base = (char *)(((ULONG_PTR)storage + 63) & ~(ULONG_PTR)63);
+    HANDLE client, server;
+    unsigned int offset;
+    OVERLAPPED *ovl;
+    char buf[4];
+    DWORD result;
+    BOOL ret;
+
+    /* A program may keep an OVERLAPPED at any address. The read is pending
+     * when the client writes, so its IOSB is filled when it completes. */
+    for (offset = 0; offset < 16; offset++)
+    {
+        winetest_push_context("offset %u", offset);
+        ovl = (OVERLAPPED *)(base + offset);
+        create_overlapped_pipe(PIPE_TYPE_BYTE, &client, &server);
+
+        memset(buf, 0, sizeof(buf));
+        overlapped_read_async(server, buf, sizeof(buf), ovl);
+        overlapped_write_sync(client, "abcd", 4);
+        test_overlapped_result(server, ovl, 4, FALSE);
+        ok(!ovl->Internal, "got Internal %#Ix\n", ovl->Internal);
+        ok(!memcmp(buf, "abcd", 4), "got %.4s\n", buf);
+
+        if (pGetOverlappedResultEx)
+        {
+            result = 0xdeadbeef;
+            ret = pGetOverlappedResultEx(server, ovl, &result, 0, FALSE);
+            ok(ret, "GetOverlappedResultEx failed: %lu\n", GetLastError());
+            ok(result == 4, "got %lu bytes\n", result);
+        }
+
+        CloseHandle(client);
+        CloseHandle(server);
+        winetest_pop_context();
+    }
+}
+
 static void child_process_exit_process_async(DWORD parent_pid, HANDLE parent_pipe)
 {
     OVERLAPPED overlapped = {0};
@@ -4450,6 +4490,7 @@ START_TEST(pipe)
     test_nowait(PIPE_TYPE_BYTE);
     test_nowait(PIPE_TYPE_MESSAGE);
     test_GetOverlappedResultEx();
+    test_unaligned_overlapped();
     test_exit_process_async();
     test_CancelSynchronousIo();
     test_GetNamedPipeClientComputerName();
