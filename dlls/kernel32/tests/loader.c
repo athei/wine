@@ -2451,7 +2451,7 @@ static void test_import_resolution(void)
         nt.OptionalHeader.SizeOfImage = 2 * page_size;
         nt.OptionalHeader.SizeOfHeaders = nt.OptionalHeader.FileAlignment;
         nt.OptionalHeader.DllCharacteristics = IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
-        if (test < 6) nt.OptionalHeader.DllCharacteristics |= IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+        if (test != 6) nt.OptionalHeader.DllCharacteristics |= IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
         nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
         memset( nt.OptionalHeader.DataDirectory, 0, sizeof(nt.OptionalHeader.DataDirectory) );
         nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = sizeof(data.descr);
@@ -2549,6 +2549,7 @@ static void test_import_resolution(void)
                 DWORD load_flags = LDR_DONT_RESOLVE_REFS;
 
                 pRtlInitUnicodeString( &name, dll_name );
+                mod = NULL;
                 status = pLdrLoadDll( NULL, &load_flags, &name, &mod );
                 ok( !status, "got %#lx.\n", status );
             }
