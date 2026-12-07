@@ -758,16 +758,14 @@ LRESULT drag_drop_call( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, void 
         return KeUserModeCallback( NtUserDragDropLeave, 0, 0, &ret_ptr, &ret_len );
     case WINE_DRAG_DROP_DRAG:
     {
-        RECT rect = {GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam), GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam)};
+        POINT pt = {GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam)};
         struct drag_drop_drag_params params =
         {
             .hwnd = hwnd,
             .effect = lparam,
         };
 
-        rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
-        params.point.x = rect.left;
-        params.point.y = rect.top;
+        params.point = map_point_raw_to_virt( pt, get_thread_dpi() );
 
         if (KeUserModeCallback( NtUserDragDropDrag, &params, sizeof(params), &ret_ptr, &ret_len ) || ret_len != sizeof(DWORD))
             return DROPEFFECT_NONE;
@@ -785,7 +783,6 @@ LRESULT drag_drop_call( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, void 
     {
         struct drag_drop_post_params *params;
         const DROPFILES *drop = (DROPFILES *)lparam;
-        RECT rect = {drop->pt.x, drop->pt.y, drop->pt.x, drop->pt.y};
         UINT drop_size = wparam, size;
         NTSTATUS status;
 
@@ -795,9 +792,7 @@ LRESULT drag_drop_call( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, void 
         params->drop_size = drop_size;
         memcpy( &params->drop, drop, drop_size );
 
-        rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
-        params->drop.pt.x = rect.left;
-        params->drop.pt.y = rect.top;
+        params->drop.pt = map_point_raw_to_virt( drop->pt, get_thread_dpi() );
 
         status = KeUserModeCallback( NtUserDragDropPost, params, size, &ret_ptr, &ret_len );
         free( params );

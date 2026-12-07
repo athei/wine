@@ -2368,6 +2368,46 @@ static UINT monitor_get_dpi( struct monitor *monitor, struct ratio *scale_x, str
 }
 
 /* display_lock must be held */
+static void source_get_centers( struct source *source, double physical[2], double current[2] )
+{
+    DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
+
+    source_get_current_settings( source, &current_mode );
+    physical[0] = source->physical.dmPosition.x + source->physical.dmPelsWidth / 2.0;
+    physical[1] = source->physical.dmPosition.y + source->physical.dmPelsHeight / 2.0;
+    current[0] = current_mode.dmPosition.x + current_mode.dmPelsWidth / 2.0;
+    current[1] = current_mode.dmPosition.y + current_mode.dmPelsHeight / 2.0;
+}
+
+/* display_lock must be held
+ *
+ * Map coordinate i (0 for x, 1 for y) from virtual coordinates at dpi_from to raw coordinates,
+ * without rounding. The division comes after the products, so that a result on a whole or half
+ * raw pixel is exact. */
+static double source_map_virt_to_raw( struct source *source, int i, double coord, UINT dpi, UINT dpi_from )
+{
+    double physical[2], current[2];
+    UINT num, den;
+
+    source_get_centers( source, physical, current );
+    source_virt_to_raw_ratio( source, &num, &den );
+    return (coord * dpi - current[i] * dpi_from) * num / ((double)den * dpi_from) + physical[i];
+}
+
+/* display_lock must be held
+ *
+ * The inverse of source_map_virt_to_raw(), to virtual coordinates at dpi_to. */
+static double source_map_raw_to_virt( struct source *source, int i, double coord, UINT dpi, UINT dpi_to )
+{
+    double physical[2], current[2];
+    UINT num, den;
+
+    source_get_centers( source, physical, current );
+    source_virt_to_raw_ratio( source, &num, &den );
+    return ((coord - physical[i]) * den + current[i] * num) * dpi_to / ((double)num * dpi);
+}
+
+/* display_lock must be held */
 static RECT map_monitor_rect_raw_to_virt( struct monitor *monitor, RECT rect, UINT dpi_to )
 {
     struct ratio x, y;
@@ -2449,6 +2489,71 @@ static RECT map_monitor_rect_virt_to_raw( struct monitor *monitor, RECT rect, UI
 
     /* if the monitor has no source or is detached, its scale is dpi:1 */
     return map_dpi_rect( rect, dpi_from, dpi );
+}
+
+/* display_lock must be held
+ *
+ * A raw point maps to the virtual pixel that contains the centre of the raw pixel. A centre on
+ * the edge between two virtual pixels maps to the left or upper one, since that edge rounds up
+ * to raw coordinates: a raw pixel then maps inside a virtual rect exactly when it is inside the
+ * raw rect that map_monitor_rect_virt_to_raw() gives. */
+static POINT map_monitor_point_raw_to_virt( struct monitor *monitor, POINT pt, UINT dpi_to )
+{
+    struct ratio x, y;
+    struct source *source = monitor->source;
+    UINT dpi = monitor_get_dpi( monitor, &x, &y );
+
+    if (!dpi_to) dpi_to = dpi;
+
+    if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+    {
+        double coords[2] = {pt.x, pt.y};
+
+        for (int i = 0; i < ARRAY_SIZE(coords); i++)
+        {
+            coords[i] = ceil( source_map_raw_to_virt( source, i, coords[i] + 0.5, dpi, dpi_to ) ) - 1;
+            coords[i] = min( INT_MAX, max( INT_MIN, (INT64)coords[i] ));
+        }
+
+        pt.x = coords[0];
+        pt.y = coords[1];
+        return pt;
+    }
+
+    /* if the monitor has no source or is detached, its scale is dpi:1 */
+    return map_dpi_point( pt, dpi, dpi_to );
+}
+
+/* display_lock must be held
+ *
+ * A virtual point maps to the raw pixel at its left and top edges, the first raw pixel whose
+ * centre maps to it, as above, so that it maps back to the same point when a raw pixel is not
+ * larger than a virtual one. */
+static POINT map_monitor_point_virt_to_raw( struct monitor *monitor, POINT pt, UINT dpi_from )
+{
+    struct ratio x, y;
+    struct source *source = monitor->source;
+    UINT dpi = monitor_get_dpi( monitor, &x, &y );
+
+    if (!dpi_from) dpi_from = dpi;
+
+    if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+    {
+        double coords[2] = {pt.x, pt.y};
+
+        for (int i = 0; i < ARRAY_SIZE(coords); i++)
+        {
+            coords[i] = floor( source_map_virt_to_raw( source, i, coords[i], dpi, dpi_from ) + 0.5 );
+            coords[i] = min( INT_MAX, max( INT_MIN, (INT64)coords[i] ));
+        }
+
+        pt.x = coords[0];
+        pt.y = coords[1];
+        return pt;
+    }
+
+    /* if the monitor has no source or is detached, its scale is dpi:1 */
+    return map_dpi_point( pt, dpi_from, dpi );
 }
 
 /* display_lock must be held */
@@ -3232,6 +3337,34 @@ RECT map_rect_virt_to_raw( RECT rect, UINT dpi_from )
     unlock_display_devices();
 
     return rect;
+}
+
+/* map a point from MDT_RAW_DPI to MDT_DEFAULT coordinates */
+POINT map_point_raw_to_virt( POINT pt, UINT dpi_to )
+{
+    RECT pos = {pt.x, pt.y, pt.x, pt.y};
+    struct monitor *monitor;
+
+    if (!lock_display_devices( FALSE )) return pt;
+    if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, 0, MDT_RAW_DPI )))
+        pt = map_monitor_point_raw_to_virt( monitor, pt, dpi_to );
+    unlock_display_devices();
+
+    return pt;
+}
+
+/* map a point from MDT_DEFAULT to MDT_RAW_DPI coordinates */
+POINT map_point_virt_to_raw( POINT pt, UINT dpi_from )
+{
+    RECT pos = {pt.x, pt.y, pt.x, pt.y};
+    struct monitor *monitor;
+
+    if (!lock_display_devices( FALSE )) return pt;
+    if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, dpi_from, MDT_DEFAULT )))
+        pt = map_monitor_point_virt_to_raw( monitor, pt, dpi_from );
+    unlock_display_devices();
+
+    return pt;
 }
 
 /* map (absolute) window rects from MDT_DEFAULT to MDT_RAW_DPI coordinates */
