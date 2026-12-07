@@ -3358,9 +3358,11 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetOverlappedResult( HANDLE file, LPOVERLAPPED ove
 
     TRACE( "(%p %p %p %d)\n", file, overlapped, result, wait );
 
-    /* Paired with the write-release in set_async_iosb() in ntdll; see the
-     * latter for details. */
-    status = ReadAcquire( (LONG *)&overlapped->Internal );
+    /* Paired with the release fence in set_async_iosb() in ntdll; see the
+     * latter for details. A plain load and a fence, since the OVERLAPPED may
+     * be at any address. */
+    status = ReadNoFence( (LONG *)&overlapped->Internal );
+    __atomic_thread_fence( __ATOMIC_ACQUIRE );
     if (status == STATUS_PENDING)
     {
         if (!wait)
@@ -3402,9 +3404,11 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetOverlappedResultEx( HANDLE file, OVERLAPPED *ov
     compat_mode = (ULONG_PTR)file & 1;
     if (compat_mode || !timeout)
     {
-        /* Paired with the write-release in set_async_iosb() in ntdll; see the
-         * latter for details. */
-        status = ReadAcquire( (LONG *)&overlapped->Internal );
+        /* Paired with the release fence in set_async_iosb() in ntdll; see the
+         * latter for details. A plain load and a fence, since the OVERLAPPED
+         * may be at any address. */
+        status = ReadNoFence( (LONG *)&overlapped->Internal );
+        __atomic_thread_fence( __ATOMIC_ACQUIRE );
     }
 
     if (timeout && status == STATUS_PENDING)
