@@ -2407,7 +2407,11 @@ static double source_map_raw_to_virt( struct source *source, int i, double coord
     return ((coord - physical[i]) * den + current[i] * num) * dpi_to / ((double)num * dpi);
 }
 
-/* display_lock must be held */
+/* display_lock must be held
+ *
+ * A raw rect edge rounds to the nearest virtual edge, half down, so that a rect that
+ * map_monitor_rect_virt_to_raw() rounded half up maps back to itself when a raw pixel is not
+ * larger than a virtual one. */
 static RECT map_monitor_rect_raw_to_virt( struct monitor *monitor, RECT rect, UINT dpi_to )
 {
     struct ratio x, y;
@@ -2418,26 +2422,11 @@ static RECT map_monitor_rect_raw_to_virt( struct monitor *monitor, RECT rect, UI
 
     if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
     {
-        double points[4] = {rect.left, rect.top, rect.right, rect.bottom}, from[2], to[2];
-        DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)}, physical_mode;
-        UINT num, den;
-
-        source_get_current_settings( source, &current_mode );
-        physical_mode = source->physical;
-
-        source_virt_to_raw_ratio( source, &den, &num );
-        from[0] = physical_mode.dmPosition.x + physical_mode.dmPelsWidth / 2.0;
-        from[1] = physical_mode.dmPosition.y + physical_mode.dmPelsHeight / 2.0;
-        to[0] = current_mode.dmPosition.x + current_mode.dmPelsWidth / 2.0;
-        to[1] = current_mode.dmPosition.y + current_mode.dmPelsHeight / 2.0;
+        double points[4] = {rect.left, rect.top, rect.right, rect.bottom};
 
         for (int i = 0; i < ARRAY_SIZE(points); i++)
         {
-            points[i] -= from[i & 1];
-            points[i] *= (double)num / den;
-            points[i] += to[i & 1];
-            points[i] *= (double)dpi_to / dpi;
-            points[i] = roundf( points[i] );
+            points[i] = ceil( source_map_raw_to_virt( source, i & 1, points[i], dpi, dpi_to ) - 0.5 );
             points[i] = min( INT_MAX, max( INT_MIN, (INT64)points[i] ));
         }
 
@@ -2449,7 +2438,10 @@ static RECT map_monitor_rect_raw_to_virt( struct monitor *monitor, RECT rect, UI
     return map_dpi_rect( rect, dpi, dpi_to );
 }
 
-/* display_lock must be held */
+/* display_lock must be held
+ *
+ * A virtual rect edge rounds to the nearest raw edge, half up wherever it is, so that a rect
+ * keeps its size on either side of zero and map_monitor_rect_raw_to_virt() maps it back. */
 static RECT map_monitor_rect_virt_to_raw( struct monitor *monitor, RECT rect, UINT dpi_from )
 {
     struct ratio x, y;
@@ -2460,26 +2452,11 @@ static RECT map_monitor_rect_virt_to_raw( struct monitor *monitor, RECT rect, UI
 
     if (source && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
     {
-        double points[4] = {rect.left, rect.top, rect.right, rect.bottom}, from[2], to[2];
-        DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)}, physical_mode;
-        UINT num, den;
-
-        source_get_current_settings( source, &current_mode );
-        physical_mode = source->physical;
-
-        source_virt_to_raw_ratio( source, &num, &den );
-        from[0] = current_mode.dmPosition.x + current_mode.dmPelsWidth / 2.0;
-        from[1] = current_mode.dmPosition.y + current_mode.dmPelsHeight / 2.0;
-        to[0] = physical_mode.dmPosition.x + physical_mode.dmPelsWidth / 2.0;
-        to[1] = physical_mode.dmPosition.y + physical_mode.dmPelsHeight / 2.0;
+        double points[4] = {rect.left, rect.top, rect.right, rect.bottom};
 
         for (int i = 0; i < ARRAY_SIZE(points); i++)
         {
-            points[i] *= (double)dpi / dpi_from;
-            points[i] -= from[i & 1];
-            points[i] *= (double)num / den;
-            points[i] += to[i & 1];
-            points[i] = roundf( points[i] );
+            points[i] = floor( source_map_virt_to_raw( source, i & 1, points[i], dpi, dpi_from ) + 0.5 );
             points[i] = min( INT_MAX, max( INT_MIN, (INT64)points[i] ));
         }
 
