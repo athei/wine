@@ -4019,9 +4019,11 @@ BOOL WINAPI WSAGetOverlappedResult( SOCKET s, LPWSAOVERLAPPED lpOverlapped,
         return FALSE;
     }
 
-    /* Paired with the write-release in set_async_iosb() in ntdll; see the
-     * latter for details. */
-    status = ReadAcquire( (LONG *)&lpOverlapped->Internal );
+    /* Paired with the release fence in set_async_iosb() in ntdll; see the
+     * latter for details. A plain load and a fence, since the OVERLAPPED may
+     * be at any address. */
+    status = ReadNoFence( (LONG *)&lpOverlapped->Internal );
+    __atomic_thread_fence( __ATOMIC_ACQUIRE );
     if (status == STATUS_PENDING)
     {
         if (!fWait)
