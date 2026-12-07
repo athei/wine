@@ -968,7 +968,6 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
 {
     DWORD msgpos;
     POINT pos;
-    RECT rect;
 
     TRACE( "hwnd %p WM_SYSCOMMAND %lx %lx\n", hwnd, (long)wparam, lparam );
 
@@ -981,10 +980,7 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
     pos.x = (short)LOWORD( msgpos );
     pos.y = (short)HIWORD( msgpos );
     NtUserLogicalToPerMonitorDPIPhysicalPoint( hwnd, &pos );
-    SetRect( &rect, pos.x, pos.y, pos.x, pos.y );
-    rect = map_rect_virt_to_raw( rect, 0 );
-    pos.x = rect.left;
-    pos.y = rect.top;
+    pos = map_point_virt_to_raw( pos, 0 );
 
     if (!user_driver->pSysCommand( hwnd, wparam, lparam, &pos ))
         return 0;
