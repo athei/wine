@@ -570,24 +570,31 @@ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR
      * ===========================       ===========================
      * write buffer
      * write Information
-     * WriteRelease(Status) <--------.
+     * release fence
+     * write Status <----------------.
      *                               |
-     *                               |
-     *                (paired with)  `-> ReadAcquire(Status)
+     *                (paired with)  `-> read Status
+     *                                   acquire fence
      *                                   read Information
+     *
+     * The program may keep the IOSB at any address, and an unaligned
+     * store-release can fault on ARM64 (on Apple CPUs when it spans a
+     * 16-byte boundary), so the release is a fence before a plain store.
      */
 
     if (in_wow64_call())
     {
         IO_STATUS_BLOCK32 *io = wine_server_get_ptr( iosb );
         io->Information = info;
-        WriteRelease( &io->Status, status );
+        __atomic_thread_fence( __ATOMIC_RELEASE );
+        WriteNoFence( &io->Status, status );
     }
     else
     {
         IO_STATUS_BLOCK *io = wine_server_get_ptr( iosb );
         io->Information = info;
-        WriteRelease( &io->Status, status );
+        __atomic_thread_fence( __ATOMIC_RELEASE );
+        WriteNoFence( &io->Status, status );
     }
 }
 
