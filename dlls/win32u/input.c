@@ -2227,7 +2227,7 @@ done:
     if (hwnd)
     {
         if (hwnd == NtUserGetForegroundWindow()) user_driver->pActivateWindow( hwnd, previous );
-        clip_fullscreen_window( hwnd, FALSE );
+        clip_fullscreen_window( hwnd, FALSE, FALSE );
     }
     return TRUE;
 }
@@ -2799,11 +2799,11 @@ static BOOL is_fullscreen( const MONITORINFO *info, const RECT *rect )
  *
  * Turn on clipping if the active window is fullscreen.
  */
-BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
+BOOL clip_fullscreen_window( HWND hwnd, BOOL reset, BOOL mode_changed )
 {
     struct user_thread_info *thread_info = get_user_thread_info();
     MONITORINFO monitor_info = {.cbSize = sizeof(MONITORINFO)};
-    RECT monitor_rect, window_rect, virtual_rect;
+    RECT monitor_rect, window_rect, virtual_rect, clip_rect;
     DWORD style;
     UINT ctx;
     BOOL ret;
@@ -2827,8 +2827,22 @@ BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
 
     if (!ret || !is_fullscreen( &monitor_info, &window_rect )) return FALSE;
     if (is_captured_by_system()) return FALSE;
-    if (NtGetTickCount() - thread_info->clipping_reset < 1000) return FALSE;
-    if (!reset && clipping_cursor && thread_info->clipping_cursor) return FALSE;  /* already clipping */
+    /* A display mode change clears the clip, then posts its request. Neither the reset of
+     * the desktop resize, which can reach this thread first, nor a clip of the previous mode
+     * may stop it; a reset still queued is merged into the notification of the new clip.
+     * The cleared clip is the union of the monitors' raw rects, so a clip that does not
+     * contain the monitor's raw rect was set by the application since, and stays. */
+    if (mode_changed)
+    {
+        if (!get_clip_cursor( &clip_rect, 0, MDT_RAW_DPI )) return FALSE;
+        intersect_rect( &clip_rect, &clip_rect, &monitor_rect );
+        if (!EqualRect( &clip_rect, &monitor_rect )) return FALSE;
+    }
+    else
+    {
+        if (NtGetTickCount() - thread_info->clipping_reset < 1000) return FALSE;
+        if (!reset && clipping_cursor && thread_info->clipping_cursor) return FALSE;  /* already clipping */
+    }
 
     if (!grab_fullscreen)
     {
@@ -2875,7 +2889,7 @@ BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
     if (empty && !(flags & SET_CURSOR_FSCLIP))
     {
         /* check if we should switch to fullscreen clipping */
-        if (clip_fullscreen_window( hwnd, TRUE )) return TRUE;
+        if (clip_fullscreen_window( hwnd, TRUE, FALSE )) return TRUE;
         return user_driver->pClipCursor( NULL, FALSE );
     }
 

@@ -2216,8 +2216,8 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     case WM_WINE_CLIPCURSOR:
         /* non-hardware message, posted on display mode change or on a button press sent
            from another thread to trigger fullscreen clipping, or to the desktop window to
-           forcefully release the cursor grabs */
-        if (wparam & SET_CURSOR_FSCLIP) return clip_fullscreen_window( hwnd, FALSE );
+           forcefully release the cursor grabs; lparam is set on a display mode change */
+        if (wparam & SET_CURSOR_FSCLIP) return clip_fullscreen_window( hwnd, FALSE, lparam );
         return process_wine_clipcursor( hwnd, wparam, lparam );
     case WM_WINE_SETCURSOR:
         FIXME( "Unexpected non-hardware WM_WINE_SETCURSOR message\n" );
@@ -3959,7 +3959,8 @@ NTSTATUS server_send_hardware_message( HWND hwnd, UINT flags, const INPUT *input
          * the display lock, which is held while the user driver changes the display mode.
          * When the input comes from another thread, such as the macOS main thread that the
          * driver waits for, let the window thread do it. */
-        if (get_window_thread( hwnd, NULL ) == GetCurrentThreadId()) clip_fullscreen_window( hwnd, FALSE );
+        if (get_window_thread( hwnd, NULL ) == GetCurrentThreadId())
+            clip_fullscreen_window( hwnd, FALSE, FALSE );
         else NtUserPostMessage( hwnd, WM_WINE_CLIPCURSOR, SET_CURSOR_FSCLIP, 0 );
     }
 
