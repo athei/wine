@@ -809,16 +809,16 @@ UINT WINAPI NtUserSendInput( UINT count, INPUT *inputs, int size )
  */
 BOOL WINAPI NtUserSetCursorPos( INT x, INT y )
 {
-    RECT rect = {x, y, x, y};
+    POINT pt = {x, y};
     BOOL ret;
     INT prev_x, prev_y, new_x, new_y;
 
-    rect = map_rect_virt_to_raw( rect, get_thread_dpi() );
+    pt = map_point_virt_to_raw( pt, get_thread_dpi() );
     SERVER_START_REQ( set_cursor )
     {
         req->flags = SET_CURSOR_POS;
-        req->x     = rect.left;
-        req->y     = rect.top;
+        req->x     = pt.x;
+        req->y     = pt.y;
         if ((ret = !wine_server_call( req )))
         {
             prev_x = reply->prev_x;
@@ -842,7 +842,6 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
     BOOL ret = TRUE;
     DWORD last_change = 0;
     NTSTATUS status;
-    RECT rect;
 
     if (!pt) return FALSE;
 
@@ -858,9 +857,7 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
     if (NtGetTickCount() - last_change > 100) ret = user_driver->pGetCursorPos( pt );
     if (!ret) return FALSE;
 
-    SetRect( &rect, pt->x, pt->y, pt->x, pt->y );
-    rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
-    *pt = *(POINT *)&rect.left;
+    *pt = map_point_raw_to_virt( *pt, get_thread_dpi() );
     return ret;
 }
 
