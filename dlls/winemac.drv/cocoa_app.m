@@ -2957,7 +2957,31 @@ int macdrv_clip_cursor(CGRect r)
         CGRect rect = r;
 
         if (!CGRectIsInfinite(rect))
+        {
+            CGFloat left, top, right, bottom;
+
             rect = cgrect_mac_from_win(rect);
+
+            /* In retina mode an odd pixel edge becomes a half-point edge, and a
+               confinement rect takes effect rounded outward to whole points,
+               which lets the cursor one pixel past the clip.  Round it inward,
+               keeping at least the point around its centre. */
+            left = ceil(CGRectGetMinX(rect));
+            top = ceil(CGRectGetMinY(rect));
+            right = floor(CGRectGetMaxX(rect));
+            bottom = floor(CGRectGetMaxY(rect));
+            if (right <= left)
+            {
+                left = floor(CGRectGetMidX(rect));
+                right = left + 1;
+            }
+            if (bottom <= top)
+            {
+                top = floor(CGRectGetMidY(rect));
+                bottom = top + 1;
+            }
+            rect = CGRectMake(left, top, right - left, bottom - top);
+        }
 
         if (!CGRectIsInfinite(rect))
         {
