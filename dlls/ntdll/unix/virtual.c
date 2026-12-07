@@ -753,16 +753,36 @@ static struct builtin_module *get_builtin_module( void *module )
 
 /***********************************************************************
  *           release_builtin_module
+ *
+ * Return the module once its last reference is gone; the caller frees it with
+ * free_builtin_module() after leaving virtual_mutex.
  */
-static void release_builtin_module( void *module )
+static struct builtin_module *release_builtin_module( void *module )
 {
     struct builtin_module *builtin = get_builtin_module( module );
 
-    if (!builtin) return;
-    if (--builtin->refcount) return;
+    if (!builtin) return NULL;
+    if (--builtin->refcount) return NULL;
     list_remove( &builtin->entry );
+    return builtin;
+}
+
+
+/***********************************************************************
+ *           free_builtin_module
+ *
+ * dlclose() waits for the dynamic loader's lock, which another thread can hold while it is
+ * suspended inside a dlopen(), so it is called outside of virtual_mutex. The server signals stay
+ * blocked, so that the thread is not suspended or killed while it holds that lock.
+ */
+static void free_builtin_module( struct builtin_module *builtin )
+{
+    sigset_t sigset;
+
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
     if (builtin->handle) dlclose( builtin->handle );
     if (builtin->unix_handle) dlclose( builtin->unix_handle );
+    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
     free( builtin->unix_path );
     free( builtin );
 }
@@ -801,6 +821,10 @@ static NTSTATUS get_unixlib_funcs( void *so_handle, BOOL wow, const void **funcs
 
 /***********************************************************************
  *           load_builtin_unixlib
+ *
+ * dlopen() and dlsym() wait for the dynamic loader's lock, which another thread can hold while
+ * it is suspended inside a dlopen(), so they are called outside of virtual_mutex. The server
+ * signals stay blocked, so that the thread is not suspended or killed while it holds that lock.
  */
 static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs )
 {
@@ -808,19 +832,42 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
     sigset_t sigset;
     NTSTATUS status = STATUS_DLL_NOT_FOUND;
     struct builtin_module *builtin;
+    char *path = NULL;
+    void *handle;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if ((builtin = get_builtin_module( module )))
+    if ((builtin = get_builtin_module( module )) && builtin->unix_path) path = strdup( builtin->unix_path );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!path) return status;
+
+    /* a second dlopen() of a loaded library only takes another reference to it */
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+    if ((handle = dlopen( path, RTLD_NOW ))) status = get_unixlib_funcs( handle, wow, funcs, &entry );
+    else WARN_(module)( "failed to load %s: %s\n", debugstr_a(path), dlerror() );
+    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+    if (!handle)
     {
-        if (builtin->unix_path && !builtin->unix_handle)
-        {
-            builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
-            if (!builtin->unix_handle)
-                WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
-        }
-        if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs, &entry );
+        free( path );
+        return status;
+    }
+
+    /* another builtin can have been mapped at the same address meanwhile */
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!(builtin = get_builtin_module( module )) || !builtin->unix_path || strcmp( builtin->unix_path, path ))
+        status = STATUS_DLL_NOT_FOUND;
+    else if (!builtin->unix_handle)
+    {
+        builtin->unix_handle = handle;
+        handle = NULL;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    free( path );
+    if (handle)
+    {
+        pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+        dlclose( handle );
+        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+    }
     if (!status && entry) status = entry();
     return status;
 }
@@ -6834,6 +6881,7 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
  */
 static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
 {
+    struct builtin_module *released = NULL;
     struct file_view *view;
     unsigned int status = STATUS_NOT_MAPPED_VIEW;
     sigset_t sigset;
@@ -6882,13 +6930,14 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     SERVER_END_REQ;
     if (!status)
     {
-        if (view->protect & SEC_IMAGE) release_builtin_module( view->base );
+        if (view->protect & SEC_IMAGE) released = release_builtin_module( view->base );
         if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
         else delete_view( view );
     }
     else FIXME( "failed to unmap %p %x\n", view->base, status );
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (released) free_builtin_module( released );
     return status;
 }
 
