@@ -733,6 +733,28 @@ static int load_data_dir( void *dir, size_t dir_size, size_t va, size_t size, si
     return 0;
 }
 
+/* check that the base relocation directory lies in the file data of a section and starts with a valid block */
+static int check_reloc_dir( const IMAGE_DATA_DIRECTORY *dir, size_t align_mask, int unix_fd,
+                            IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+{
+    IMAGE_BASE_RELOCATION rel;
+    size_t map_size, file_size, offset;
+    off_t file_start;
+    unsigned int i;
+
+    for (i = 0; i < nb_sec; i++)
+    {
+        if (dir->VirtualAddress < sec[i].VirtualAddress) continue;
+        get_section_sizes( &sec[i], align_mask, &map_size, &file_start, &file_size );
+        offset = dir->VirtualAddress - sec[i].VirtualAddress;
+        if (offset >= map_size) continue;
+        if (!sec[i].PointerToRawData || offset >= file_size || dir->Size > file_size - offset) return 0;
+        if (pread( unix_fd, &rel, sizeof(rel), file_start + offset ) != sizeof(rel)) return 0;
+        return rel.SizeOfBlock >= sizeof(rel) && rel.SizeOfBlock <= dir->Size;
+    }
+    return 0;
+}
+
 /* load EXPORT_DIRECTORY.Name from its section */
 static int load_export_name( char **ret_buf, IMAGE_DATA_DIRECTORY *data, size_t align_mask,
                              int unix_fd, IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
@@ -1042,6 +1064,12 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
         mapping->image.header_map_size = min( mapping->image.header_map_size, sec[i].VirtualAddress );
         if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) mapping->image.contains_code = 1;
     }
+
+    /* an exe whose relocations cannot be applied stays at its base */
+    if ((mapping->image.image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated) &&
+        !(mapping->image.image_charact & IMAGE_FILE_DLL) && rel_dir &&
+        !check_reloc_dir( rel_dir, align_mask, unix_fd, sec, nt.FileHeader.NumberOfSections ))
+        mapping->image.image_flags &= ~IMAGE_FLAGS_ImageDynamicallyRelocated;
 
     if (mapping->image.wine_builtin || mapping->image.wine_fakedll)
     {
