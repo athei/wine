@@ -812,6 +812,9 @@
    backward compatibility; new code need not use it. */
 #undef STDC_HEADERS
 
+/* Define to the path of the installed tree inside wine.app */
+#undef WINE_APP_TREE_DIR
+
 /* Define if xattr functions take additional arguments (macOS) */
 #undef XATTR_ADDITIONAL_OPTIONS
 

@@ -607,7 +607,13 @@ static void init_paths(void)
         bin_dir = build_relative_path( dll_dir, LIBDIR "/wine", BINDIR );
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
 #if defined(__APPLE__) && defined(__aarch64__)
-        wineloader = build_path( ntdll_dir, "wine.app/Contents/MacOS/wine" );
+        {
+            char *app_dir = remove_tail( dll_dir, "/" WINE_APP_TREE_DIR "/lib/wine" );
+
+            if (!app_dir) fatal_error( "%s is not inside wine.app/%s\n", ntdll_dir, WINE_APP_TREE_DIR );
+            wineloader = build_path( app_dir, "Contents/MacOS/wine" );
+            free( app_dir );
+        }
 #else
         wineloader = build_path( ntdll_dir, "wine" );
 #endif
