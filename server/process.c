@@ -570,7 +570,9 @@ static void process_sigkill( void *private )
     int signal = 0;
 
     process->sigkill_delay *= 2;
-    if (process->sigkill_delay >= TICKS_PER_SEC / 2)
+    /* a process that closed its socket is in exit(), whose handlers on macOS
+     * wait for system daemons, CoreAnalytics' for up to 300 ms */
+    if (process->sigkill_delay >= (process->msg_fd ? TICKS_PER_SEC / 2 : TICKS_PER_SEC))
         signal = SIGKILL;
 
     if (!kill( process->unix_pid, signal ) && !signal)
