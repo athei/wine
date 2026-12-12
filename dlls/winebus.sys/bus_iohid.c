@@ -178,6 +178,9 @@ static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
 
 static void iohid_device_destroy(struct unix_device *iface)
 {
+    struct iohid_device *impl = impl_from_unix_device(iface);
+
+    CFRelease(impl->device);
 }
 
 static NTSTATUS iohid_device_start(struct unix_device *iface)
@@ -452,7 +455,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
 
     if (!(impl = raw_device_create(&iohid_device_vtbl, sizeof(struct iohid_device)))) return;
     list_add_tail(&device_list, &impl->unix_device.entry);
-    impl->device = IOHIDDevice;
+    impl->device = (IOHIDDeviceRef)CFRetain(IOHIDDevice);
     impl->buffer = NULL;
 
     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
