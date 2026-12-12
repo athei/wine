@@ -1272,6 +1272,11 @@ void manage_desktop( WCHAR *arg )
 
     if (hwnd)
     {
+        /* A wineserver that outlives its desktop keeps the display layout in its registry,
+         * and the host display may have changed while no desktop process was there to see it.
+         * A new virtual desktop has just been refreshed by CreateDesktopW. */
+        if (using_root) NtUserCallNoParam( NtUserCallNoParam_DisplayModeChanged );
+
         /* create the HWND_MESSAGE parent */
         CreateWindowExW( 0, L"Message", NULL, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                          0, 0, 100, 100, 0, 0, 0, NULL );
