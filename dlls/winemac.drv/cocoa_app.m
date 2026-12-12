@@ -836,6 +836,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
         macdrv_release_event(event);
     }
 
+    static double display_mode_refresh_rate(CGDisplayModeRef mode)
+    {
+        double refresh = CGDisplayModeGetRefreshRate(mode);
+        return refresh ? refresh : 60;
+    }
+
     // We can compare two modes directly using CFEqual, but that may require that
     // they are identical to a level that we don't need.  In particular, when the
     // OS switches between the integrated and discrete GPUs, the set of display
@@ -863,19 +869,31 @@ static NSString* WineLocalizedString(unsigned int stringID)
                          kDisplayModeInterlacedFlag | kDisplayModeTelevisionFlag))
             return FALSE;
 
-        refresh1 = CGDisplayModeGetRefreshRate(mode1);
-        if (refresh1 == 0) refresh1 = 60;
-        refresh2 = CGDisplayModeGetRefreshRate(mode2);
-        if (refresh2 == 0) refresh2 = 60;
+        refresh1 = display_mode_refresh_rate(mode1);
+        refresh2 = display_mode_refresh_rate(mode2);
         if (fabs(refresh1 - refresh2) > 0.1) return FALSE;
 
         return TRUE;
     }
 
+    // CoreGraphics lists modes whose rates are under 0.1 Hz apart, such as
+    // 59.94 and 60 Hz, as separate modes, and the driver lists them to
+    // Windows as 59 and 60 Hz.  The match above takes such a pair for one
+    // mode; this tells them apart.  One rate of a pair is 1000/1001 of the
+    // other, at least 0.023 Hz below it from 24 Hz up.
+    - (BOOL) mode:(CGDisplayModeRef)mode1 isMode:(CGDisplayModeRef)mode2
+    {
+        return [self mode:mode1 matchesMode:mode2] &&
+               fabs(display_mode_refresh_rate(mode1) - display_mode_refresh_rate(mode2)) < 0.01;
+    }
+
+    // The matching modes, the ones with the closest rate first, so that the
+    // mode itself is set before another one within 0.1 Hz of it.
     - (NSArray*)modesMatchingMode:(CGDisplayModeRef)mode forDisplay:(CGDirectDisplayID)displayID
     {
         NSMutableArray* ret = [NSMutableArray array];
         NSDictionary* options = @{ (NSString*)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+        double refresh = display_mode_refresh_rate(mode);
 
         NSArray *modes = [(NSArray*)CGDisplayCopyAllDisplayModes(displayID, (CFDictionaryRef)options) autorelease];
         for (id candidateModeObject in modes)
@@ -884,6 +902,13 @@ static NSString* WineLocalizedString(unsigned int stringID)
             if ([self mode:candidateMode matchesMode:mode])
                 [ret addObject:candidateModeObject];
         }
+        [ret sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(id obj1, id obj2){
+            double distance1 = fabs(display_mode_refresh_rate((CGDisplayModeRef)obj1) - refresh);
+            double distance2 = fabs(display_mode_refresh_rate((CGDisplayModeRef)obj2) - refresh);
+            if (distance1 < distance2) return NSOrderedAscending;
+            if (distance1 > distance2) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
         return ret;
     }
 
@@ -922,7 +947,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         originalMode = (CGDisplayModeRef)originalDisplayModes[displayIDKey];
 
-        if (originalMode && [self mode:mode matchesMode:originalMode])
+        if (originalMode && [self mode:mode isMode:originalMode])
         {
             if ([originalDisplayModes count] == 1) // If this is the last changed display, do a blanket reset
             {
@@ -958,7 +983,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             if (!currentMode) // Invalid display ID
                 return FALSE;
 
-            if ([self mode:mode matchesMode:currentMode]) // Already there!
+            if ([self mode:mode isMode:currentMode]) // Already there!
             {
                 /* The mode is set once the application is active again.  Until
                    then, Windows is told it is the current one. */
@@ -977,7 +1002,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             if (latentMode && ![NSApp isActive])
             {
                 CGDisplayModeRef realMode = CGDisplayCopyDisplayMode(displayID);
-                BOOL isRealMode = realMode && [self mode:mode matchesMode:realMode];
+                BOOL isRealMode = realMode && [self mode:mode isMode:realMode];
 
                 CGDisplayModeRelease(realMode);
                 if (isRealMode)
@@ -1021,7 +1046,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                         }
                     }
                 }
-                if (ret && !(currentMode && [self mode:mode matchesMode:currentMode]))
+                if (ret && !(currentMode && [self mode:mode isMode:currentMode]))
                     [originalDisplayModes setObject:(id)originalMode forKey:displayIDKey];
 
                 if (currentMode)
