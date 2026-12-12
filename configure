@@ -12431,6 +12431,9 @@ case $host_os in
       aarch64)
         wine_use_preloader=no
         WINELOADER_PROGRAMS="wine.app"
+
+printf '%s\n' "#define WINE_APP_TREE_DIR \"Contents/SharedSupport/wine\"" >>confdefs.h
+
         as_fn_append WINELOADER_LDFLAGS " -Wl,-segalign,0x4000,-pagezero_size,0x200000000"
         as_fn_append WINELOADER_LDFLAGS " -Wl,-no_fixup_chains"
         { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether the compiler supports -Wl,-x86_64_layout_emulation" >&5
