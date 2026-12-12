@@ -46,6 +46,7 @@ NTSYSAPI const WCHAR *ntdll_get_build_dir(void);
 NTSYSAPI const WCHAR *ntdll_get_data_dir(void);
 NTSYSAPI int ntdll_get_compat_dpi_awareness(void);  /* CW Hack 24067 */
 NTSYSAPI int ntdll_get_compat_gcmouse(void);
+NTSYSAPI int ntdll_get_compat_emulate_modeset(void);
 NTSYSAPI int ntdll_get_compat_opengl(void);
 NTSYSAPI int ntdll_get_compat_capture(void);
 
