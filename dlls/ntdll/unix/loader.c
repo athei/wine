@@ -386,6 +386,30 @@ int ntdll_get_compat_gcmouse(void)
     return compat_gcmouse;
 }
 
+/* Whether win32u keeps display mode changes virtual (EmulateModeset), chosen by
+ * compatdb.so: -1 unset, 0 off, 1 on. Unset leaves it to the registry. */
+static int compat_emulate_modeset = -1;
+
+/***********************************************************************
+ *           set_compat_emulate_modeset  (ntdll.so)
+ *
+ * Called by compatdb.so.
+ */
+DECLSPEC_EXPORT void set_compat_emulate_modeset( int value )
+{
+    compat_emulate_modeset = value;
+}
+
+/***********************************************************************
+ *           ntdll_get_compat_emulate_modeset  (ntdll.so)
+ *
+ * Read by win32u.
+ */
+int ntdll_get_compat_emulate_modeset(void)
+{
+    return compat_emulate_modeset;
+}
+
 /* Whether no-execute stays permanently on in a 32-bit process, chosen by
  * compatdb.so: -1 unset, 0 off, 1 on. Only 1 changes anything. */
 static int compat_force_nx = -1;
