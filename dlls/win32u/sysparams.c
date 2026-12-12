@@ -6337,6 +6337,14 @@ void sysparams_init(void)
 
 #undef IS_OPTION_TRUE
 
+    /* a compatdb.so rule wins over the registry */
+    switch (ntdll_get_compat_emulate_modeset())
+    {
+    case 1: emulate_modeset = TRUE; break;
+    case 0: emulate_modeset = FALSE; break;
+    default: break;
+    }
+
     /* CW Hack 24067: a compatdb.so rule is applied first, so it wins over
      * the AppCompatFlags layer below and over the manifest */
     switch (ntdll_get_compat_dpi_awareness())
