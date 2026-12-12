@@ -4247,8 +4247,38 @@ static void output_programs( struct makefile *make )
         if (strendswith( name, ".app" ))  /* create a macOS app bundle */
         {
             struct strarray bundle_files = empty_strarray;
+            struct strarray frameworks = get_expanded_file_local_var( make, name, "FRAMEWORKS" );
             char *appdir = strmake( "%s/Contents", name );
             char *info_plist = get_expanded_make_variable( make, get_file_local_var( name, "INFO_PLIST" ));
+
+            /* dylibs in Contents/Frameworks that the executable links */
+            STRARRAY_FOR_EACH( framework, &frameworks )
+            {
+                struct strarray fw_objs = get_expanded_file_local_var( make, framework, "OBJS" );
+                struct strarray fw_ldflags = get_expanded_file_local_var( make, framework, "LDFLAGS" );
+                struct strarray fw_codesign_flags = get_expanded_file_local_var( make, framework, "CODESIGN_FLAGS" );
+                char *file = strmake( "%s/Frameworks/%s", appdir, framework );
+
+                output( "%s:", obj_dir_path( make, file ) );
+                output_filenames_obj_dir( make, fw_objs );
+                output( "\n" );
+                output( "\t%s$(CC) -o $@ -dynamiclib -install_name @executable_path/../Frameworks/%s",
+                        cmd_prefix( "CCLD" ), framework );
+                output_filenames_obj_dir( make, fw_objs );
+                output_filenames( fw_ldflags );
+                output_filename( "$(LDFLAGS)" );
+                output( "\n" );
+                if (codesign && fw_codesign_flags.count)
+                {
+                    output( "\t%s%s", cmd_prefix( "GEN" ), codesign );
+                    output_filenames( fw_codesign_flags );
+                    output_filename( "$@" );
+                    output( "\n" );
+                }
+                strarray_add( &make->all_targets[arch], file );
+                strarray_add( &objs, file );
+                install_program( make, name, arch, file, strmake( "%s/%s/Frameworks", install_dir, appdir ));
+            }
 
             if (info_plist)
             {
