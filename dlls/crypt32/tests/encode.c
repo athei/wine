@@ -588,6 +588,18 @@ static const BYTE bin37[] = {
     0x18,0x04, '2','1','4','5'};
 static const BYTE bin38[] = {
     0x18,0x08, '2','1','4','5','0','6','0','6'};
+static const BYTE generalized_fraction1[] = {
+    0x18,0x11,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','5','Z'};
+static const BYTE generalized_fraction2[] = {
+    0x18,0x12,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','1','2','Z'};
+static const BYTE generalized_fraction3[] = {
+    0x18,0x13,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','1','2','3','Z'};
+static const BYTE generalized_fraction4[] = {
+    0x18,0x15,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','4','5','6','7','8','Z'};
+static const BYTE generalized_fraction2_offset[] = {
+    0x18,0x16,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','2','5','+','0','1','0','0'};
+static const BYTE generalized_no_fraction_digit[] = {
+    0x18,0x10,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','Z'};
 
 static void test_decodeFiletime(DWORD dwEncoding)
 {
@@ -604,6 +616,11 @@ static void test_decodeFiletime(DWORD dwEncoding)
      { { 2045, 6, 1, 6, 15, 10, 0, 0 },   bin32 },
      { { 2045, 6, 1, 6, 17, 10, 0, 0 },   bin33 },
      { { 2045, 6, 1, 6, 15, 10, 0, 0 },   bin34 },
+     { { 1945, 6, 1, 6, 16, 10, 0, 500 }, generalized_fraction1 },
+     { { 1945, 6, 1, 6, 16, 10, 0, 120 }, generalized_fraction2 },
+     { { 1945, 6, 1, 6, 16, 10, 0, 123 }, generalized_fraction3 },
+     { { 1945, 6, 1, 6, 16, 10, 0, 456 }, generalized_fraction4 },
+     { { 1945, 6, 1, 6, 17, 10, 0, 250 }, generalized_fraction2_offset },
     };
     /* An oddball case that succeeds in Windows, but doesn't seem correct
      { { 2145, 6, 1, 2, 11, 31, 0, 0 },   "\x18" "\x13" "21450606161000-9999" },
@@ -616,6 +633,7 @@ static void test_decodeFiletime(DWORD dwEncoding)
      bin36,
      bin37,
      bin38,
+     generalized_no_fraction_digit,
     };
     DWORD i, size;
     FILETIME ft1 = { 0 }, ft2 = { 0 };
