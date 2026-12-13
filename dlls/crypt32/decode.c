@@ -5055,14 +5055,25 @@ static BOOL CRYPT_AsnDecodeGeneralizedTime(const BYTE *pbEncoded,
                     if (ret && len > 0 && (*pbEncoded == '.' ||
                      *pbEncoded == ','))
                     {
-                        BYTE digits;
+                        WORD scale = 100;
 
                         pbEncoded++;
                         len--;
-                        /* workaround macro weirdness */
-                        digits = min(len, 3);
-                        CRYPT_TIME_GET_DIGITS(pbEncoded, len, digits,
-                         sysTime.wMilliseconds);
+                        if (!len || !isdigit(*pbEncoded))
+                        {
+                            SetLastError(CRYPT_E_ASN1_CORRUPT);
+                            ret = FALSE;
+                        }
+                        /* DER drops trailing zeros, so the fraction can have
+                         * any number of digits. Digits past the third are
+                         * below a millisecond and are skipped.
+                         */
+                        for (; ret && len > 0 && isdigit(*pbEncoded);
+                         pbEncoded++, len--)
+                        {
+                            sysTime.wMilliseconds += (*pbEncoded - '0') * scale;
+                            scale /= 10;
+                        }
                     }
                     if (ret)
                         ret = CRYPT_AsnDecodeTimeZone(pbEncoded, len,
