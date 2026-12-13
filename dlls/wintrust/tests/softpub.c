@@ -2292,6 +2292,121 @@ static void test_multiple_signatures(void)
     DeleteFileW(pathW);
 }
 
+/* WinVerifyTrust of data with the Authenticode policy, state closed again. */
+static LONG verify_file(WINTRUST_DATA *data)
+{
+    static GUID WVTPolicyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    LONG status, close_status;
+
+    data->dwStateAction = WTD_STATEACTION_VERIFY;
+    status = WinVerifyTrust(NULL, &WVTPolicyGUID, data);
+    data->dwStateAction = WTD_STATEACTION_CLOSE;
+    close_status = WinVerifyTrust(NULL, &WVTPolicyGUID, data);
+    ok(close_status == S_OK, "Got %#lx.\n", close_status);
+    return status;
+}
+
+/* A CTL that lists hash as the signature hash of a disallowed certificate,
+ * as Microsoft's disallowedcert.stl does. Free it with free. */
+static BYTE *encode_disallowed_list(const CRYPT_HASH_BLOB *hash, DWORD *size)
+{
+    static char disallowed_list[] = szOID_DISALLOWED_LIST;
+    static char signature_hash[] = szOID_CERT_SIGNATURE_HASH_PROP_ID;
+    char *usage[] = { disallowed_list };
+    CMSG_SIGNED_ENCODE_INFO signed_info = { sizeof(signed_info) };
+    CTL_ENTRY entry = { { hash->cbData, hash->pbData } };
+    CTL_INFO info = { 0 };
+    BYTE *encoded;
+    BOOL ret;
+
+    info.dwVersion = CTL_V1;
+    info.SubjectUsage.cUsageIdentifier = 1;
+    info.SubjectUsage.rgpszUsageIdentifier = usage;
+    GetSystemTimeAsFileTime(&info.ThisUpdate);
+    info.SubjectAlgorithm.pszObjId = signature_hash;
+    info.cCTLEntry = 1;
+    info.rgCTLEntry = &entry;
+    *size = 0;
+    ret = CryptMsgEncodeAndSignCTL(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &info, &signed_info, 0,
+                                   NULL, size);
+    ok(ret, "CryptMsgEncodeAndSignCTL failed: %#lx.\n", GetLastError());
+    if (!ret) return NULL;
+    encoded = malloc(*size);
+    ret = CryptMsgEncodeAndSignCTL(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &info, &signed_info, 0,
+                                   encoded, size);
+    ok(ret, "CryptMsgEncodeAndSignCTL failed: %#lx.\n", GetLastError());
+    if (ret) return encoded;
+    free(encoded);
+    return NULL;
+}
+
+/* Adds leaf, or the CTL in encoded when it is not NULL, to the current user's
+ * Disallowed store, or removes it again. The store is closed each time, which
+ * writes the change to the registry. */
+static void change_disallowed(PCCERT_CONTEXT leaf, const BYTE *encoded, DWORD size, BOOL add)
+{
+    PCCERT_CONTEXT cert;
+    PCCTL_CONTEXT ctl = NULL;
+    HCERTSTORE store;
+    BOOL ret = FALSE;
+
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"Disallowed");
+    ok(!!store, "Failed, err %#lx.\n", GetLastError());
+    if (!store) return;
+    if (add && encoded)
+        ret = CertAddEncodedCTLToStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, encoded, size,
+                                       CERT_STORE_ADD_ALWAYS, NULL);
+    else if (add)
+        ret = CertAddCertificateContextToStore(store, leaf, CERT_STORE_ADD_NEW, NULL);
+    else if (encoded)
+    {
+        while ((ctl = CertEnumCTLsInStore(store, ctl)))
+        {
+            if (ctl->cbCtlEncoded != size || memcmp(ctl->pbCtlEncoded, encoded, size)) continue;
+            ret = CertDeleteCTLFromStore(ctl);
+            break;
+        }
+    }
+    else if ((cert = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, leaf, NULL)))
+        ret = CertDeleteCertificateFromStore(cert);
+    ok(ret, "Failed, err %#lx.\n", GetLastError());
+    CertCloseStore(store, 0);
+}
+
+/* A signer whose certificate is in the Disallowed store, or whose signature
+ * hash a CTL there lists, is not trusted even though its root is. */
+static void test_disallowed_signer(WINTRUST_DATA *data, PCCERT_CONTEXT leaf)
+{
+    CRYPT_HASH_BLOB hash;
+    BYTE buf[64], *encoded;
+    LONG status;
+    DWORD size;
+    BOOL ret;
+
+    change_disallowed(leaf, NULL, 0, TRUE);
+    status = verify_file(data);
+    ok(status == TRUST_E_SUBJECT_NOT_TRUSTED || status == TRUST_E_EXPLICIT_DISTRUST,
+       "Got %#lx.\n", status);
+    change_disallowed(leaf, NULL, 0, FALSE);
+
+    hash.pbData = buf;
+    hash.cbData = sizeof(buf);
+    ret = CertGetCertificateContextProperty(leaf, CERT_SIGNATURE_HASH_PROP_ID, buf, &hash.cbData);
+    ok(ret && hash.cbData == 32, "Failed, err %#lx, size %lu.\n", GetLastError(), hash.cbData);
+    if (ret && (encoded = encode_disallowed_list(&hash, &size)))
+    {
+        change_disallowed(leaf, encoded, size, TRUE);
+        status = verify_file(data);
+        ok(status == TRUST_E_SUBJECT_NOT_TRUSTED || status == TRUST_E_EXPLICIT_DISTRUST,
+           "Got %#lx.\n", status);
+        change_disallowed(leaf, encoded, size, FALSE);
+        free(encoded);
+    }
+
+    status = verify_file(data);
+    ok(status == S_OK, "Got %#lx.\n", status);
+}
+
 static void test_rfc3161_timestamp(void)
 {
     static GUID WVTPolicyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
@@ -2299,7 +2414,7 @@ static void test_rfc3161_timestamp(void)
     WINTRUST_FILE_INFO file_info = { sizeof(file_info) };
     WINTRUST_DATA data = { sizeof(data) };
     PCCERT_CHAIN_CONTEXT chain;
-    PCCERT_CONTEXT root = NULL, found;
+    PCCERT_CONTEXT root = NULL, leaf = NULL, found;
     CRYPT_PROVIDER_DATA *prov;
     FILETIME expected, *time;
     WCHAR pathW[MAX_PATH];
@@ -2336,7 +2451,10 @@ static void test_rfc3161_timestamp(void)
         chain = prov->pasSigners[0].pChainContext;
         ok(chain && chain->cChain == 1 && chain->rgpChain[0]->cElement == 2, "Got chain %p.\n", chain);
         if (chain && chain->cChain == 1 && chain->rgpChain[0]->cElement == 2)
+        {
+            leaf = CertDuplicateCertificateContext(chain->rgpChain[0]->rgpElement[0]->pCertContext);
             root = CertDuplicateCertificateContext(chain->rgpChain[0]->rgpElement[1]->pCertContext);
+        }
     }
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     status = WinVerifyTrust(NULL, &WVTPolicyGUID, &data);
@@ -2375,6 +2493,8 @@ static void test_rfc3161_timestamp(void)
         status = WinVerifyTrust(NULL, &WVTPolicyGUID, &data);
         ok(status == S_OK, "Got %#lx.\n", status);
 
+        test_disallowed_signer(&data, leaf);
+
         store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root");
         found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, root, NULL);
         ok(!!found, "Root not found.\n");
@@ -2384,6 +2504,7 @@ static void test_rfc3161_timestamp(void)
     if (store)
         CertCloseStore(store, 0);
     CertFreeCertificateContext(root);
+    CertFreeCertificateContext(leaf);
     DeleteFileW(pathW);
 }
 

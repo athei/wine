@@ -1308,6 +1308,49 @@ end:
     return !err ? S_OK : S_FALSE;
 }
 
+/* Whether the Disallowed store holds cert, or a CTL such as Microsoft's
+ * disallowedcert.stl that lists its signature hash. The signature hash has the
+ * size of the certificate's own hash algorithm, 32 bytes for SHA-256. */
+static BOOL WINTRUST_IsDisallowed(HCERTSTORE disallowed, PCCERT_CONTEXT cert)
+{
+    CRYPT_HASH_BLOB hash = { 0 };
+    PCCERT_CONTEXT found;
+    PCCTL_CONTEXT ctl = NULL;
+    BOOL ret = FALSE;
+    DWORD i;
+
+    if (!CertGetCertificateContextProperty(cert, CERT_SIGNATURE_HASH_PROP_ID,
+     NULL, &hash.cbData) || !(hash.pbData = malloc(hash.cbData)) ||
+     !CertGetCertificateContextProperty(cert, CERT_SIGNATURE_HASH_PROP_ID,
+     hash.pbData, &hash.cbData))
+    {
+        free(hash.pbData);
+        return FALSE;
+    }
+    if ((found = CertFindCertificateInStore(disallowed, X509_ASN_ENCODING, 0,
+     CERT_FIND_SIGNATURE_HASH, &hash, NULL)))
+    {
+        CertFreeCertificateContext(found);
+        ret = TRUE;
+    }
+    while (!ret && (ctl = CertEnumCTLsInStore(disallowed, ctl)))
+    {
+        const CTL_INFO *info = ctl->pCtlInfo;
+
+        if (!info->SubjectAlgorithm.pszObjId ||
+         strcmp(info->SubjectAlgorithm.pszObjId, szOID_CERT_SIGNATURE_HASH_PROP_ID))
+            continue;
+        for (i = 0; !ret && i < info->cCTLEntry; i++)
+            ret = info->rgCTLEntry[i].SubjectIdentifier.cbData == hash.cbData &&
+             !memcmp(info->rgCTLEntry[i].SubjectIdentifier.pbData, hash.pbData,
+             hash.cbData);
+    }
+    if (ctl)
+        CertFreeCTLContext(ctl);
+    free(hash.pbData);
+    return ret;
+}
+
 HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
 {
     BOOL ret;
@@ -1332,42 +1375,27 @@ HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
         ret = TRUE;
         for (i = 0; ret && i < data->csSigners; i++)
         {
-            PCCERT_CONTEXT cert = data->pasSigners[i].pasCertChain[0].pCert;
-            CRYPT_HASH_BLOB hash = { 0 };
+            HCERTSTORE disallowed = CertOpenStore(CERT_STORE_PROV_SYSTEM_W,
+             X509_ASN_ENCODING, 0, CERT_SYSTEM_STORE_CURRENT_USER,
+             L"Disallowed");
 
-            /* First make sure cert isn't disallowed. The signature hash has
-             * the size of the certificate's own hash algorithm, 32 bytes for
-             * SHA-256.
-             */
-            if (CertGetCertificateContextProperty(cert,
-             CERT_SIGNATURE_HASH_PROP_ID, NULL, &hash.cbData) &&
-             (hash.pbData = malloc(hash.cbData)) &&
-             CertGetCertificateContextProperty(cert,
-             CERT_SIGNATURE_HASH_PROP_ID, hash.pbData, &hash.cbData))
+            /* First make sure no certificate of the chain is disallowed. */
+            if (disallowed)
             {
-                static const WCHAR disallowedW[] =
-                 { 'D','i','s','a','l','l','o','w','e','d',0 };
-                HCERTSTORE disallowed = CertOpenStore(CERT_STORE_PROV_SYSTEM_W,
-                 X509_ASN_ENCODING, 0, CERT_SYSTEM_STORE_CURRENT_USER,
-                 disallowedW);
+                DWORD j;
 
-                if (disallowed)
+                for (j = 0; ret && j < data->pasSigners[i].csCertChain; j++)
                 {
-                    PCCERT_CONTEXT found = CertFindCertificateInStore(
-                     disallowed, X509_ASN_ENCODING, 0, CERT_FIND_SIGNATURE_HASH,
-                     &hash, NULL);
-
-                    if (found)
+                    if (WINTRUST_IsDisallowed(disallowed,
+                     data->pasSigners[i].pasCertChain[j].pCert))
                     {
                         /* Disallowed!  Can't verify it. */
                         policyStatus.dwError = TRUST_E_SUBJECT_NOT_TRUSTED;
                         ret = FALSE;
-                        CertFreeCertificateContext(found);
                     }
-                    CertCloseStore(disallowed, 0);
                 }
+                CertCloseStore(disallowed, 0);
             }
-            free(hash.pbData);
             if (ret)
             {
                 CERT_CHAIN_POLICY_PARA policyPara = { sizeof(policyPara), 0 };
