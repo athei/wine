@@ -5634,11 +5634,241 @@ static void test_chain_engine_cache_update(void)
     CertFreeCertificateContext(cert);
 }
 
+static void set_usage_prop(PCCERT_CONTEXT cert, DWORD id, CERT_ENHKEY_USAGE *usage)
+{
+    CRYPT_DATA_BLOB blob;
+    BOOL ret;
+
+    if (!usage)
+    {
+        ret = CertSetCertificateContextProperty(cert, id, 0, NULL);
+        ok(ret, "%lu: CertSetCertificateContextProperty failed: %08lx\n", id, GetLastError());
+        return;
+    }
+    ret = CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, usage,
+                              CRYPT_ENCODE_ALLOC_FLAG, NULL, &blob.pbData, &blob.cbData);
+    ok(ret, "CryptEncodeObjectEx failed: %08lx\n", GetLastError());
+    ret = CertSetCertificateContextProperty(cert, id, 0, &blob);
+    ok(ret, "%lu: CertSetCertificateContextProperty failed: %08lx\n", id, GetLastError());
+    LocalFree(blob.pbData);
+}
+
+static void set_time_prop(PCCERT_CONTEXT cert, DWORD id, FILETIME *time)
+{
+    CRYPT_DATA_BLOB blob = { sizeof(*time), (BYTE *)time };
+    BOOL ret;
+
+    ret = CertSetCertificateContextProperty(cert, id, 0, time ? &blob : NULL);
+    ok(ret, "%lu: CertSetCertificateContextProperty failed: %08lx\n", id, GetLastError());
+}
+
+/* The error status of the chain of chain0_1 at time from an engine that
+ * trusts only chain0_0, its issuer, in root, with count usages requested. A
+ * new engine each time keeps the properties of root from being cached. */
+static DWORD root_program_chain_status_at(HCERTSTORE root, PCCERT_CONTEXT leaf, FILETIME *time,
+                                          DWORD type, DWORD count, char **usages)
+{
+    CERT_CHAIN_ENGINE_CONFIG config = { sizeof(config) };
+    CERT_CHAIN_PARA para = { sizeof(para) };
+    PCCERT_CHAIN_CONTEXT chain;
+    HCERTCHAINENGINE engine;
+    DWORD status;
+    BOOL ret;
+
+    config.hExclusiveRoot = root;
+    ret = CertCreateCertificateChainEngine(&config, &engine);
+    ok(ret, "CertCreateCertificateChainEngine failed: %08lx\n", GetLastError());
+    if (!ret) return ~0u;
+    para.RequestedUsage.dwType = type;
+    para.RequestedUsage.Usage.cUsageIdentifier = count;
+    para.RequestedUsage.Usage.rgpszUsageIdentifier = usages;
+    ret = CertGetCertificateChain(engine, leaf, time, NULL, &para, 0, NULL, &chain);
+    ok(ret, "CertGetCertificateChain failed: %08lx\n", GetLastError());
+    if (!ret)
+    {
+        CertFreeCertificateChainEngine(engine);
+        return ~0u;
+    }
+    ok(chain->cChain == 1 && chain->rgpChain[0]->cElement == 2, "unexpected chain\n");
+    status = chain->TrustStatus.dwErrorStatus;
+    CertFreeCertificateChain(chain);
+    CertFreeCertificateChainEngine(engine);
+    return status;
+}
+
+/* The same in October 2007. */
+static DWORD root_program_chain_status(HCERTSTORE root, PCCERT_CONTEXT leaf, DWORD type,
+                                       DWORD count, char **usages)
+{
+    FILETIME time;
+
+    SystemTimeToFileTime(&oct2007, &time);
+    return root_program_chain_status_at(root, leaf, &time, type, count, usages);
+}
+
+/* time moved by days. */
+static FILETIME filetime_add_days(FILETIME time, int days)
+{
+    ULARGE_INTEGER t = { .u = { time.dwLowDateTime, time.dwHighDateTime } };
+
+    t.QuadPart += (LONGLONG)days * 24 * 60 * 60 * 10000000;
+    time.dwLowDateTime = t.u.LowPart;
+    time.dwHighDateTime = t.u.HighPart;
+    return time;
+}
+
+/* The disable time (CERT_DISALLOWED_FILETIME_PROP_ID, alone or with the
+ * usages in CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID) and the NotBefore time
+ * (CERT_NOT_BEFORE_FILETIME_PROP_ID) of a root are compared with the chain's
+ * time, which WinVerifyTrust sets to the time of a signature's timestamp: a
+ * signature timestamped before them still verifies. */
+static void test_root_program_property_times(HCERTSTORE root, PCCERT_CONTEXT root_cert,
+                                             PCCERT_CONTEXT leaf)
+{
+    static char oid_server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
+    char *server_auth[] = { oid_server_auth };
+    CERT_ENHKEY_USAGE server_auth_usage = { 1, server_auth };
+    FILETIME date, before, after;
+    DWORD status;
+
+    SystemTimeToFileTime(&oct2007, &date);
+    before = filetime_add_days(date, -1);
+    after = filetime_add_days(date, 1);
+
+    set_time_prop(root_cert, CERT_DISALLOWED_FILETIME_PROP_ID, &date);
+    status = root_program_chain_status_at(root, leaf, &before, USAGE_MATCH_TYPE_AND, 0, NULL);
+    ok(!(status & CERT_TRUST_IS_UNTRUSTED_ROOT), "got %08lx\n", status);
+    status = root_program_chain_status_at(root, leaf, &after, USAGE_MATCH_TYPE_AND, 0, NULL);
+    ok(status & CERT_TRUST_IS_UNTRUSTED_ROOT, "got %08lx\n", status);
+
+    set_usage_prop(root_cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, &server_auth_usage);
+    status = root_program_chain_status_at(root, leaf, &before, USAGE_MATCH_TYPE_AND, 1, server_auth);
+    ok(!(status & (CERT_TRUST_IS_NOT_VALID_FOR_USAGE | CERT_TRUST_IS_UNTRUSTED_ROOT)),
+       "got %08lx\n", status);
+    status = root_program_chain_status_at(root, leaf, &after, USAGE_MATCH_TYPE_AND, 1, server_auth);
+    ok(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE, "got %08lx\n", status);
+    ok(!(status & CERT_TRUST_IS_UNTRUSTED_ROOT), "got %08lx\n", status);
+    set_usage_prop(root_cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, NULL);
+    set_time_prop(root_cert, CERT_DISALLOWED_FILETIME_PROP_ID, NULL);
+
+    /* chain0_1 was issued before the date, which is no reason to fail it. */
+    set_time_prop(root_cert, CERT_NOT_BEFORE_FILETIME_PROP_ID, &date);
+    status = root_program_chain_status_at(root, leaf, &after, USAGE_MATCH_TYPE_AND, 1, server_auth);
+    ok(!(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE), "got %08lx\n", status);
+    /* Issued after the date, at a time before the date. */
+    date = filetime_add_days(leaf->pCertInfo->NotBefore, -1);
+    before = filetime_add_days(date, -1);
+    set_time_prop(root_cert, CERT_NOT_BEFORE_FILETIME_PROP_ID, &date);
+    if (CompareFileTime(&before, &date) < 0)
+    {
+        status = root_program_chain_status_at(root, leaf, &before, USAGE_MATCH_TYPE_AND, 1, server_auth);
+        ok(!(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE), "got %08lx\n", status);
+    }
+    status = root_program_chain_status_at(root, leaf, &after, USAGE_MATCH_TYPE_AND, 1, server_auth);
+    ok(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE, "got %08lx\n", status);
+    set_time_prop(root_cert, CERT_NOT_BEFORE_FILETIME_PROP_ID, NULL);
+}
+
+/* The properties that Microsoft's root list sets on a root hold the chains
+ * through it to the usages it is trusted for: CERT_ENHKEY_USAGE_PROP_ID, and
+ * the time it is disabled, or stops trusting the certificates it issues, for
+ * all usages or those listed. */
+static void test_root_program_properties(void)
+{
+    static char oid_server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
+    static char oid_code_signing[] = szOID_PKIX_KP_CODE_SIGNING;
+    char *server_auth[] = { oid_server_auth }, *code_signing[] = { oid_code_signing };
+    char *both[] = { oid_server_auth, oid_code_signing };
+    CERT_ENHKEY_USAGE server_auth_usage = { 1, server_auth };
+    CERT_ENHKEY_USAGE code_signing_usage = { 1, code_signing };
+    /* chain0_1 starts in 1601, after the first of these. */
+    FILETIME past = { 0, 0 }, future = { 0xffffffff, 0x7fffffff };
+    PCCERT_CONTEXT root_cert, leaf;
+    HCERTSTORE root;
+    DWORD status;
+    BOOL ret;
+
+    root = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    ret = CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, chain0_0, sizeof(chain0_0),
+                                           CERT_STORE_ADD_ALWAYS, &root_cert);
+    ok(ret, "CertAddEncodedCertificateToStore failed: %08lx\n", GetLastError());
+    leaf = CertCreateCertificateContext(X509_ASN_ENCODING, chain0_1, sizeof(chain0_1));
+
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 0, NULL);
+    if (status & CERT_TRUST_IS_UNTRUSTED_ROOT)
+    {
+        win_skip("hExclusiveRoot is not supported\n");
+        CertFreeCertificateContext(leaf);
+        CertFreeCertificateContext(root_cert);
+        CertCloseStore(root, 0);
+        return;
+    }
+    ok(!(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE), "got %08lx\n", status);
+
+    /* Trusted for code signing only. */
+    set_usage_prop(root_cert, CERT_ENHKEY_USAGE_PROP_ID, &code_signing_usage);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 0, NULL);
+    ok(!(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE), "got %08lx\n", status);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, server_auth);
+    ok(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE, "got %08lx\n", status);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, code_signing);
+    ok(!(status & (CERT_TRUST_IS_NOT_VALID_FOR_USAGE | CERT_TRUST_IS_UNTRUSTED_ROOT)),
+       "got %08lx\n", status);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 2, both);
+    ok(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE, "got %08lx\n", status);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_OR, 2, both);
+    ok(!(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE), "got %08lx\n", status);
+    set_usage_prop(root_cert, CERT_ENHKEY_USAGE_PROP_ID, NULL);
+
+    /* No longer trusted for server authentication, at once or from a time on. */
+    set_usage_prop(root_cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, &server_auth_usage);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, server_auth);
+    ok(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE, "got %08lx\n", status);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, code_signing);
+    ok(!(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE), "got %08lx\n", status);
+    set_time_prop(root_cert, CERT_DISALLOWED_FILETIME_PROP_ID, &future);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, server_auth);
+    ok(!(status & (CERT_TRUST_IS_NOT_VALID_FOR_USAGE | CERT_TRUST_IS_UNTRUSTED_ROOT)),
+       "got %08lx\n", status);
+    set_usage_prop(root_cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, NULL);
+
+    /* Disabled for all usages from a time on. */
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 0, NULL);
+    ok(!(status & CERT_TRUST_IS_UNTRUSTED_ROOT), "got %08lx\n", status);
+    set_time_prop(root_cert, CERT_DISALLOWED_FILETIME_PROP_ID, &past);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 0, NULL);
+    ok(status & CERT_TRUST_IS_UNTRUSTED_ROOT, "got %08lx\n", status);
+    set_time_prop(root_cert, CERT_DISALLOWED_FILETIME_PROP_ID, NULL);
+
+    /* Certificates issued after a time are not trusted for server
+     * authentication, or for any usage. */
+    set_time_prop(root_cert, CERT_NOT_BEFORE_FILETIME_PROP_ID, &past);
+    set_usage_prop(root_cert, CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID, &server_auth_usage);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, server_auth);
+    ok(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE, "got %08lx\n", status);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, code_signing);
+    ok(!(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE), "got %08lx\n", status);
+    set_usage_prop(root_cert, CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID, NULL);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, code_signing);
+    ok(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE, "got %08lx\n", status);
+    set_time_prop(root_cert, CERT_NOT_BEFORE_FILETIME_PROP_ID, &future);
+    status = root_program_chain_status(root, leaf, USAGE_MATCH_TYPE_AND, 1, code_signing);
+    ok(!(status & CERT_TRUST_IS_NOT_VALID_FOR_USAGE), "got %08lx\n", status);
+    set_time_prop(root_cert, CERT_NOT_BEFORE_FILETIME_PROP_ID, NULL);
+
+    test_root_program_property_times(root, root_cert, leaf);
+
+    CertFreeCertificateContext(leaf);
+    CertFreeCertificateContext(root_cert);
+    CertCloseStore(root, 0);
+}
+
 START_TEST(chain)
 {
     testCreateCertChainEngine();
     testVerifyCertChainPolicy();
     testGetCertChain();
+    test_root_program_properties();
     test_CERT_CHAIN_PARA_cbSize();
     test_VerifyCertChainPolicy_flags();
     if (winetest_interactive)
