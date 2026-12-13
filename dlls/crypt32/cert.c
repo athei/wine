@@ -818,6 +818,10 @@ static BOOL CertContext_SetProperty(cert_t *cert, DWORD dwPropId,
         case CERT_CROSS_CERT_DIST_POINTS_PROP_ID:
         case CERT_OCSP_RESPONSE_PROP_ID:
         case CERT_RENEWAL_PROP_ID:
+        case CERT_DISALLOWED_FILETIME_PROP_ID:
+        case CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID:
+        case CERT_NOT_BEFORE_FILETIME_PROP_ID:
+        case CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID:
         {
             if (pvData)
             {
