@@ -186,6 +186,9 @@ static CRYPT_PROVIDER_DATA *WINTRUST_AllocateProviderData(void)
     if (!provData)
         goto oom;
     provData->cbStruct = sizeof(CRYPT_PROVIDER_DATA);
+    /* A signer without a timestamp is verified as of now: the SDK says of
+     * a signer's sftVerifyAsOf "either today's filetime or the timestamps". */
+    GetSystemTimeAsFileTime(&provData->sftSystemTime);
 
     provData->padwTrustStepErrors = calloc(TRUSTERROR_MAX_STEPS, sizeof(DWORD));
     if (!provData->padwTrustStepErrors)

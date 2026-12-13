@@ -96,9 +96,6 @@ static DWORD SOFTPUB_OpenFile(CRYPT_PROVIDER_DATA *data)
         else
             err = GetLastError();
     }
-    if (!err)
-        GetFileTime(data->pWintrustData->pFile->hFile, &data->sftSystemTime,
-         NULL, NULL);
     TRACE("returning %ld\n", err);
     return err;
 }
@@ -480,19 +477,15 @@ static DWORD SOFTPUB_LoadCertMessage(CRYPT_PROVIDER_DATA *data)
             BOOL ret;
 
             /* Add a signer with nothing but the time to verify, so we can
-             * add a cert to it
+             * add a cert to it. The SDK says of psftVerifyAsOf: "if not
+             * null, each cert will be validated as of this time."
              */
             if (WVT_ISINSTRUCT(WINTRUST_CERT_INFO,
              data->pWintrustData->pCert->cbStruct, psftVerifyAsOf) &&
              data->pWintrustData->pCert->psftVerifyAsOf)
-                data->sftSystemTime = signer.sftVerifyAsOf;
+                signer.sftVerifyAsOf = *data->pWintrustData->pCert->psftVerifyAsOf;
             else
-            {
-                SYSTEMTIME sysTime;
-
-                GetSystemTime(&sysTime);
-                SystemTimeToFileTime(&sysTime, &signer.sftVerifyAsOf);
-            }
+                signer.sftVerifyAsOf = data->sftSystemTime;
             ret = data->psPfns->pfnAddSgnr2Chain(data, FALSE, 0, &signer);
             if (ret)
             {

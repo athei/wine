@@ -2451,6 +2451,170 @@ static void test_root_usage(WINTRUST_DATA *data, PCCERT_CONTEXT root)
     ok(status == S_OK, "Got %#lx.\n", status);
 }
 
+/* Sets the CERT_DISALLOWED_FILETIME_PROP_ID of root in the local machine's
+ * Root store, the date from which the root program disables it, or removes
+ * it when date is NULL. */
+static void set_root_disable_date(PCCERT_CONTEXT root, FILETIME *date)
+{
+    CRYPT_DATA_BLOB blob = { sizeof(*date), (BYTE *)date };
+    PCCERT_CONTEXT found = NULL;
+    HCERTSTORE store;
+    BOOL ret;
+
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root");
+    if (store)
+        found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, root, NULL);
+    ok(!!found, "Root not found.\n");
+    if (found)
+    {
+        ret = CertSetCertificateContextProperty(found, CERT_DISALLOWED_FILETIME_PROP_ID, 0, date ? &blob : NULL);
+        ok(ret, "Failed, err %#lx.\n", GetLastError());
+        CertFreeCertificateContext(found);
+        ret = CertControlStore(store, CERT_STORE_CTRL_COMMIT_FORCE_FLAG, CERT_STORE_CTRL_COMMIT, NULL);
+        ok(ret, "Failed, err %#lx.\n", GetLastError());
+    }
+    if (store)
+        CertCloseStore(store, 0);
+}
+
+static FILETIME filetime_add_days(const FILETIME *time, int days)
+{
+    ULARGE_INTEGER value;
+    FILETIME ret;
+
+    value.u.LowPart = time->dwLowDateTime;
+    value.u.HighPart = time->dwHighDateTime;
+    value.QuadPart += (LONGLONG)days * 24 * 60 * 60 * 10000000;
+    ret.dwLowDateTime = value.u.LowPart;
+    ret.dwHighDateTime = value.u.HighPart;
+    return ret;
+}
+
+/* Writes rfc3161_timestamped_file without its timestamp to a temporary file
+ * whose times are time: the RFC 3161 attribute gets another OID, which
+ * leaves the signature intact. Returns FALSE when that fails. */
+static BOOL write_untimestamped_file(WCHAR *path, const FILETIME *time)
+{
+    static const BYTE rfc3161_oid[] = { 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x03, 0x03, 0x01 };
+    BYTE *buf = malloc(sizeof(rfc3161_timestamped_file));
+    DWORD i, found = 0, written;
+    HANDLE file;
+    BOOL ret;
+
+    memcpy(buf, rfc3161_timestamped_file, sizeof(rfc3161_timestamped_file));
+    for (i = 0; i + sizeof(rfc3161_oid) <= sizeof(rfc3161_timestamped_file); i++)
+    {
+        if (memcmp(buf + i, rfc3161_oid, sizeof(rfc3161_oid))) continue;
+        buf[i + sizeof(rfc3161_oid) - 1] = 0x7f;
+        found++;
+    }
+    ok(found == 1, "Found the RFC 3161 OID %lu times.\n", found);
+    file = create_temp_file(path);
+    ok(file != INVALID_HANDLE_VALUE, "Failed to create temporary file.\n");
+    ret = file != INVALID_HANDLE_VALUE && WriteFile(file, buf, sizeof(rfc3161_timestamped_file), &written, NULL);
+    ok(ret, "Failed, err %lu.\n", GetLastError());
+    if (ret)
+    {
+        ret = SetFileTime(file, time, time, time);
+        ok(ret, "Failed, err %lu.\n", GetLastError());
+    }
+    if (file != INVALID_HANDLE_VALUE)
+        CloseHandle(file);
+    free(buf);
+    return ret && found == 1;
+}
+
+/* A signer without a timestamp is verified as of now, whatever the times of
+ * its file, and one with a timestamp as of the timestamp, so the date from
+ * which the root program disables a root holds for the former and not for
+ * signatures timestamped before it. The signing certificate of
+ * rfc3161_timestamped_file has expired since. */
+static void test_signer_time(WINTRUST_DATA *data, PCCERT_CONTEXT root, const FILETIME *gen_time)
+{
+    WINTRUST_FILE_INFO file_info = { sizeof(file_info) };
+    WINTRUST_DATA untimestamped = *data;
+    WCHAR pathW[MAX_PATH];
+    FILETIME date;
+    LONG status;
+
+    pathW[0] = 0;
+    if (!write_untimestamped_file(pathW, gen_time))
+    {
+        if (pathW[0]) DeleteFileW(pathW);
+        return;
+    }
+    file_info.pcwszFilePath = pathW;
+    untimestamped.pFile = &file_info;
+
+    status = verify_file(&untimestamped);
+    ok(status == CERT_E_EXPIRED, "Got %#lx.\n", status);
+
+    date = filetime_add_days(gen_time, 30);
+    set_root_disable_date(root, &date);
+    status = verify_file(data);
+    ok(status == S_OK, "Got %#lx.\n", status);
+    status = verify_file(&untimestamped);
+    ok(status == CERT_E_UNTRUSTEDROOT, "Got %#lx.\n", status);
+
+    date = filetime_add_days(gen_time, -30);
+    set_root_disable_date(root, &date);
+    status = verify_file(data);
+    ok(status == CERT_E_UNTRUSTEDROOT, "Got %#lx.\n", status);
+
+    set_root_disable_date(root, NULL);
+    status = verify_file(data);
+    ok(status == S_OK, "Got %#lx.\n", status);
+    DeleteFileW(pathW);
+}
+
+/* WinVerifyTrust of leaf, as of time when it is not NULL. Returns the time
+ * its signer was verified as of in verified. */
+static LONG verify_cert(PCCERT_CONTEXT leaf, FILETIME *time, FILETIME *verified)
+{
+    static GUID WVTPolicyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_CERT_INFO cert_info = { sizeof(cert_info) };
+    WINTRUST_DATA data = { sizeof(data) };
+    CRYPT_PROVIDER_DATA *prov;
+    LONG status, close_status;
+
+    cert_info.psCertContext = (CERT_CONTEXT *)leaf;
+    cert_info.psftVerifyAsOf = time;
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_CERT;
+    data.pCert = &cert_info;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    status = WinVerifyTrust(NULL, &WVTPolicyGUID, &data);
+    prov = WTHelperProvDataFromStateData(data.hWVTStateData);
+    ok(prov && prov->csSigners == 1, "Got %p.\n", prov);
+    memset(verified, 0, sizeof(*verified));
+    if (prov && prov->csSigners == 1)
+        *verified = prov->pasSigners[0].sftVerifyAsOf;
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    close_status = WinVerifyTrust(NULL, &WVTPolicyGUID, &data);
+    ok(close_status == S_OK, "Got %#lx.\n", close_status);
+    return status;
+}
+
+/* WINTRUST_CERT_INFO's psftVerifyAsOf, when set, is the time a certificate
+ * is verified as of, otherwise it is now. */
+static void test_cert_verify_time(PCCERT_CONTEXT leaf, const FILETIME *gen_time)
+{
+    FILETIME time = *gen_time, verified, now;
+    LONG status;
+
+    status = verify_cert(leaf, &time, &verified);
+    ok(status == S_OK, "Got %#lx.\n", status);
+    ok(!CompareFileTime(&verified, gen_time), "Got %08lx%08lx.\n", verified.dwHighDateTime,
+       verified.dwLowDateTime);
+
+    GetSystemTimeAsFileTime(&now);
+    status = verify_cert(leaf, NULL, &verified);
+    ok(status == CERT_E_EXPIRED, "Got %#lx.\n", status);
+    ok(CompareFileTime(&verified, &now) >= 0, "Got %08lx%08lx.\n", verified.dwHighDateTime,
+       verified.dwLowDateTime);
+}
+
 static void test_rfc3161_timestamp(void)
 {
     static GUID WVTPolicyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
@@ -2539,6 +2703,8 @@ static void test_rfc3161_timestamp(void)
 
         test_disallowed_signer(&data, leaf);
         test_root_usage(&data, root);
+        test_signer_time(&data, root, &expected);
+        test_cert_verify_time(leaf, &expected);
 
         store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root");
         found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, root, NULL);
