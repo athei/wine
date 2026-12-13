@@ -4610,10 +4610,78 @@ static void test_VerifySignature(void)
     CertFreeCertificateContext(cert);
 }
 
+/* The properties a root program list such as Microsoft's authroot.stl sets on
+ * a root: the time it is disabled and the time after which certificates it
+ * issues are no longer trusted, each with the usages it applies to. */
+static void testRootProgramProperties(void)
+{
+    static const DWORD ids[] = {
+        CERT_DISALLOWED_FILETIME_PROP_ID, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID,
+        CERT_NOT_BEFORE_FILETIME_PROP_ID, CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID,
+    };
+    /* A FILETIME, and an encoded enhanced key usage that lists serverAuth. */
+    static const BYTE filetime[] = { 0x00,0x40,0x8e,0x1f,0xef,0x6f,0xd5,0x01 };
+    static const BYTE server_auth[] = {
+        0x30,0x0a,0x06,0x08,0x2b,0x06,0x01,0x05,0x05,0x07,0x03,0x01 };
+    PCCERT_CONTEXT cert, copy;
+    HCERTSTORE store;
+    CRYPT_DATA_BLOB blob;
+    BYTE *element, buf[sizeof(server_auth)];
+    DWORD i, size;
+    BOOL ret;
+
+    cert = CertCreateCertificateContext(X509_ASN_ENCODING, bigCert, sizeof(bigCert));
+    ok(cert != NULL, "CertCreateCertificateContext failed: %08lx\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(ids); i++)
+    {
+        BOOL is_time = ids[i] == CERT_DISALLOWED_FILETIME_PROP_ID
+                       || ids[i] == CERT_NOT_BEFORE_FILETIME_PROP_ID;
+
+        blob.pbData = (BYTE *)(is_time ? filetime : server_auth);
+        blob.cbData = is_time ? sizeof(filetime) : sizeof(server_auth);
+        ret = CertSetCertificateContextProperty(cert, ids[i], 0, &blob);
+        ok(ret, "%lu: CertSetCertificateContextProperty failed: %08lx\n", ids[i], GetLastError());
+    }
+
+    size = 0;
+    ret = CertSerializeCertificateStoreElement(cert, 0, NULL, &size);
+    ok(ret, "CertSerializeCertificateStoreElement failed: %08lx\n", GetLastError());
+    element = malloc(size);
+    ret = CertSerializeCertificateStoreElement(cert, 0, element, &size);
+    ok(ret, "CertSerializeCertificateStoreElement failed: %08lx\n", GetLastError());
+    store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+    ret = CertAddSerializedElementToStore(store, element, size, CERT_STORE_ADD_ALWAYS, 0,
+                                          CERT_STORE_CERTIFICATE_CONTEXT_FLAG, NULL,
+                                          (const void **)&copy);
+    ok(ret, "CertAddSerializedElementToStore failed: %08lx\n", GetLastError());
+    free(element);
+    if (ret)
+    {
+        for (i = 0; i < ARRAY_SIZE(ids); i++)
+        {
+            BOOL is_time = ids[i] == CERT_DISALLOWED_FILETIME_PROP_ID
+                           || ids[i] == CERT_NOT_BEFORE_FILETIME_PROP_ID;
+            const BYTE *want = is_time ? filetime : server_auth;
+            DWORD want_size = is_time ? sizeof(filetime) : sizeof(server_auth);
+
+            size = sizeof(buf);
+            ret = CertGetCertificateContextProperty(copy, ids[i], buf, &size);
+            ok(ret, "%lu: CertGetCertificateContextProperty failed: %08lx\n", ids[i],
+               GetLastError());
+            ok(ret && size == want_size && !memcmp(buf, want, size),
+               "%lu: unexpected value of %lu bytes\n", ids[i], size);
+        }
+        CertFreeCertificateContext(copy);
+    }
+    CertCloseStore(store, 0);
+    CertFreeCertificateContext(cert);
+}
+
 START_TEST(cert)
 {
     testAddCert();
     testCertProperties();
+    testRootProgramProperties();
     testCreateCert();
     testDupCert();
     testFindCert();
