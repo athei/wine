@@ -136,6 +136,43 @@ static void run_in_process_( const char *file, int line, const char *args )
     wait_child_process( &info );
 }
 
+/* a suspended child process that inherits every inheritable handle */
+static HANDLE create_inheriting_child(void)
+{
+    STARTUPINFOA startup = {.cb = sizeof(STARTUPINFOA)};
+    PROCESS_INFORMATION info = {0};
+    char cmdline[MAX_PATH * 2], **argv;
+    BOOL ret;
+
+    winetest_get_mainargs( &argv );
+    sprintf( cmdline, "\"%s\" inherit_child", argv[0] );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &startup, &info );
+    ok( ret, "CreateProcessA failed, error %lu\n", GetLastError() );
+    if (!ret) return NULL;
+
+    CloseHandle( info.hThread );
+    return info.hProcess;
+}
+
+static void end_child( HANDLE process )
+{
+    if (!process) return;
+    TerminateProcess( process, 0 );
+    ok_u4( WaitForSingleObject( process, 5000 ), ==, WAIT_OBJECT_0 );
+    CloseHandle( process );
+}
+
+#define check_handle_inherit( a, b ) check_handle_inherit_( __LINE__, a, b )
+static void check_handle_inherit_( int line, HANDLE handle, BOOL inherit )
+{
+    DWORD flags = 0xdeadbeef;
+    BOOL ret;
+
+    ret = GetHandleInformation( handle, &flags );
+    ok_(__FILE__, line)( ret, "GetHandleInformation failed, error %lu\n", GetLastError() );
+    ok_(__FILE__, line)( (flags & HANDLE_FLAG_INHERIT) == (inherit ? HANDLE_FLAG_INHERIT : 0), "got flags %#lx\n", flags );
+}
+
 #define check_d3dkmt_global( a ) check_d3dkmt_global_( __LINE__, a )
 static void check_d3dkmt_global_( int line, UINT_PTR handle )
 {
@@ -2422,6 +2459,7 @@ static void test_D3DKMTCreateAllocation( void )
     char alloc_data[0x400], alloc2_data[0x400];
     D3DKMT_HANDLE next_local = 0;
     NTSTATUS status;
+    HANDLE child;
 
     /* static NTSTATUS (WINAPI *D3DKMTOpenResourceFromNtHandle)( D3DKMT_OPENRESOURCEFROMNTHANDLE *params ); */
     /* static NTSTATUS (WINAPI *D3DKMTQueryResourceInfoFromNtHandle)( D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE *params ); */
@@ -2795,6 +2833,10 @@ static void test_D3DKMTCreateAllocation( void )
     ok_x4( open_alloc2.PrivateDriverDataSize, <, sizeof(alloc_data) );
     open.pOpenAllocationInfo = &open_alloc;
 
+    /* a child process inherits no reference to the resource, neither from
+     * the created nor from the opened handle */
+    child = create_inheriting_child();
+
     destroy.hResource = open.hResource;
     status = D3DKMTDestroyAllocation( &destroy );
     ok_nt( STATUS_SUCCESS, status );
@@ -2804,6 +2846,21 @@ static void test_D3DKMTCreateAllocation( void )
     status = D3DKMTDestroyAllocation( &destroy );
     ok_nt( STATUS_SUCCESS, status );
     create.hResource = 0;
+
+    /* the global D3DKMT_HANDLE is destroyed with last reference */
+    open.hResource = 0x1eadbeed;
+    status = D3DKMTOpenResource( &open );
+    ok_nt( STATUS_INVALID_PARAMETER, status );
+    if (!status)
+    {
+        check_d3dkmt_local( open.hResource, &next_local );
+        check_d3dkmt_local( open_alloc.hAllocation, &next_local );
+        destroy.hResource = open.hResource;
+        D3DKMTDestroyAllocation( &destroy );
+    }
+    open.hResource = 0;
+
+    end_child( child );
 
 
     /* test creating nt shared resource */
@@ -2988,6 +3045,15 @@ static void test_D3DKMTShareObjects( void )
     handle = (HANDLE)0xdeadbeef;
     status = D3DKMTShareObjects( 1, &open_sync2.hSyncObject, &attr, STANDARD_RIGHTS_READ, &handle );
     ok_nt( STATUS_SUCCESS, status );
+    check_handle_inherit( handle, FALSE );
+    CloseHandle( handle );
+
+    /* the NT handle is inheritable when the attributes ask for it */
+    InitializeObjectAttributes( &attr, NULL, OBJ_INHERIT, 0, NULL );
+    handle = (HANDLE)0xdeadbeef;
+    status = D3DKMTShareObjects( 1, &open_sync2.hSyncObject, &attr, STANDARD_RIGHTS_READ, &handle );
+    ok_nt( STATUS_SUCCESS, status );
+    check_handle_inherit( handle, TRUE );
     CloseHandle( handle );
 
     destroy_sync.hSyncObject = open_sync2.hSyncObject;
