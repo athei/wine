@@ -196,6 +196,7 @@ static void iohid_device_destroy(struct unix_device *iface)
     struct iohid_device *impl = impl_from_unix_device(iface);
 
     CFRelease(impl->device);
+    free(impl->buffer);
 }
 
 /* called with iohid_cs held, on the bus thread or after its run loop exited */
@@ -529,7 +530,13 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
     impl->device = (IOHIDDeviceRef)CFRetain(IOHIDDevice);
     impl->buffer = NULL;
 
-    bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+    if (!bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc))
+    {
+        /* the reference raw_device_create gave us is the only one */
+        list_remove(&impl->unix_device.entry);
+        iohid_device_destroy(&impl->unix_device);
+        free(impl);
+    }
 }
 
 static void handle_RemovalCallback(void *context, IOReturn result, void *sender, IOHIDDeviceRef IOHIDDevice)
@@ -538,8 +545,6 @@ static void handle_RemovalCallback(void *context, IOReturn result, void *sender,
 
     TRACE("OS/X IOHID Device Removed %p\n", IOHIDDevice);
     IOHIDDeviceRegisterInputReportCallback(IOHIDDevice, NULL, 0, NULL, NULL);
-    /* Note: Yes, we leak the buffer. But according to research there is no
-             safe way to deallocate that buffer. */
     IOHIDDeviceUnscheduleFromRunLoop(IOHIDDevice, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
     IOHIDDeviceClose(IOHIDDevice, 0);
 
