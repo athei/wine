@@ -2924,6 +2924,23 @@ static void test_async_cancel_on_handle_close(void)
     CloseHandle(process_handle);
 }
 
+/* Test selection through WT_LIST, WT_ONLY and WT_SKIP, generated: do not edit. */
+#define test_open_device(...) do { if (winetest_selected("test_open_device")) test_open_device(__VA_ARGS__); } while (0)
+#define test_poll(...) do { if (winetest_selected("test_poll")) test_poll(__VA_ARGS__); } while (0)
+#define test_poll_exclusive(...) do { if (winetest_selected("test_poll_exclusive")) test_poll_exclusive(__VA_ARGS__); } while (0)
+#define test_poll_completion_port(...) do { if (winetest_selected("test_poll_completion_port")) test_poll_completion_port(__VA_ARGS__); } while (0)
+#define test_poll_reset(...) do { if (winetest_selected("test_poll_reset")) test_poll_reset(__VA_ARGS__); } while (0)
+#define test_recv(...) do { if (winetest_selected("test_recv")) test_recv(__VA_ARGS__); } while (0)
+#define test_event_select(...) do { if (winetest_selected("test_event_select")) test_event_select(__VA_ARGS__); } while (0)
+#define test_get_events(...) do { if (winetest_selected("test_get_events")) test_get_events(__VA_ARGS__); } while (0)
+#define test_get_events_reset(...) do { if (winetest_selected("test_get_events_reset")) test_get_events_reset(__VA_ARGS__); } while (0)
+#define test_bind(...) do { if (winetest_selected("test_bind")) test_bind(__VA_ARGS__); } while (0)
+#define test_getsockname(...) do { if (winetest_selected("test_getsockname")) test_getsockname(__VA_ARGS__); } while (0)
+#define test_async_thread_termination(...) do { if (winetest_selected("test_async_thread_termination")) test_async_thread_termination(__VA_ARGS__); } while (0)
+#define test_read_write(...) do { if (winetest_selected("test_read_write")) test_read_write(__VA_ARGS__); } while (0)
+#define test_async_cancel_on_handle_close(...) do { if (winetest_selected("test_async_cancel_on_handle_close")) test_async_cancel_on_handle_close(__VA_ARGS__); } while (0)
+/* End of the generated test selection. */
+
 START_TEST(afd)
 {
     WSADATA data;
