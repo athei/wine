@@ -127,15 +127,30 @@ static pthread_mutex_t iohid_cs = PTHREAD_MUTEX_INITIALIZER;
 
 static IOHIDManagerRef hid_manager;
 static CFRunLoopRef run_loop;
+static pthread_t bus_thread;
 static struct list event_queue = LIST_INIT(event_queue);
 static struct list device_list = LIST_INIT(device_list);
 static const struct bus_options *options;
+
+static pthread_mutex_t request_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t request_cond = PTHREAD_COND_INITIALIZER;
+static struct list request_list = LIST_INIT(request_list);
+static CFRunLoopSourceRef request_source;
 
 struct iohid_device
 {
     struct unix_device unix_device;
     IOHIDDeviceRef device;
     uint8_t *buffer;
+};
+
+struct report_callback_request
+{
+    struct list entry;
+    struct iohid_device *impl;
+    CFIndex length;
+    BOOL enable;
+    BOOL done;
 };
 
 static inline struct iohid_device *impl_from_unix_device(struct unix_device *iface)
@@ -183,29 +198,78 @@ static void iohid_device_destroy(struct unix_device *iface)
     CFRelease(impl->device);
 }
 
+/* called with iohid_cs held, on the bus thread or after its run loop exited */
+static void change_report_callback(struct report_callback_request *request)
+{
+    struct iohid_device *impl = request->impl;
+
+    if (request->enable)
+    {
+        IOHIDDeviceRegisterInputReportCallback(impl->device, impl->buffer, request->length,
+                                               handle_IOHIDDeviceIOHIDReportCallback, &impl->unix_device);
+        return;
+    }
+
+    IOHIDDeviceRegisterInputReportCallback(impl->device, NULL, 0, NULL, NULL);
+    list_remove(&impl->unix_device.entry);
+}
+
+static void process_report_callback_requests(void *info)
+{
+    struct report_callback_request *request, *next;
+
+    pthread_mutex_lock(&request_mutex);
+    LIST_FOR_EACH_ENTRY_SAFE(request, next, &request_list, struct report_callback_request, entry)
+    {
+        list_remove(&request->entry);
+        change_report_callback(request);
+        request->done = TRUE;
+    }
+    pthread_cond_broadcast(&request_cond);
+    pthread_mutex_unlock(&request_mutex);
+}
+
+/* The run loop writes reports into the buffer and calls the callback on the bus thread,
+ * which holds iohid_cs while it runs, for up to its 10 s timeout. Change the callback
+ * between two of its callbacks there instead of waiting for the lock. */
+static void run_report_callback_request(struct report_callback_request *request)
+{
+    pthread_mutex_lock(&request_mutex);
+    if (request_source && !pthread_equal(pthread_self(), bus_thread))
+    {
+        list_add_tail(&request_list, &request->entry);
+        CFRunLoopSourceSignal(request_source);
+        CFRunLoopWakeUp(run_loop);
+        while (!request->done) pthread_cond_wait(&request_cond, &request_mutex);
+        pthread_mutex_unlock(&request_mutex);
+        return;
+    }
+    pthread_mutex_unlock(&request_mutex);
+
+    pthread_mutex_lock(&iohid_cs);
+    change_report_callback(request);
+    pthread_mutex_unlock(&iohid_cs);
+}
+
 static NTSTATUS iohid_device_start(struct unix_device *iface)
 {
-    DWORD length;
-    struct iohid_device *impl = impl_from_unix_device(iface);
+    struct report_callback_request request = {.impl = impl_from_unix_device(iface), .enable = TRUE};
+    struct iohid_device *impl = request.impl;
     CFNumberRef num;
 
     num = IOHIDDeviceGetProperty(impl->device, CFSTR(kIOHIDMaxInputReportSizeKey));
-    length = CFNumberToDWORD(num);
-    impl->buffer = malloc(length);
+    request.length = CFNumberToDWORD(num);
+    impl->buffer = malloc(request.length);
 
-    IOHIDDeviceRegisterInputReportCallback(impl->device, impl->buffer, length, handle_IOHIDDeviceIOHIDReportCallback, iface);
+    run_report_callback_request(&request);
     return STATUS_SUCCESS;
 }
 
 static void iohid_device_stop(struct unix_device *iface)
 {
-    struct iohid_device *impl = impl_from_unix_device(iface);
+    struct report_callback_request request = {.impl = impl_from_unix_device(iface), .enable = FALSE};
 
-    IOHIDDeviceRegisterInputReportCallback(impl->device, NULL, 0, NULL, NULL);
-
-    pthread_mutex_lock(&iohid_cs);
-    list_remove(&impl->unix_device.entry);
-    pthread_mutex_unlock(&iohid_cs);
+    run_report_callback_request(&request);
 }
 
 static NTSTATUS iohid_device_get_report_descriptor(struct unix_device *iface, BYTE *buffer,
@@ -571,6 +635,8 @@ NTSTATUS iohid_device_has_pid(void *args)
 
 NTSTATUS iohid_bus_init(void *args)
 {
+    CFRunLoopSourceContext context = {.perform = process_report_callback_requests};
+
     TRACE("args %p\n", args);
 
     options = args;
@@ -581,8 +647,17 @@ NTSTATUS iohid_bus_init(void *args)
         return STATUS_UNSUCCESSFUL;
     }
 
+    bus_thread = pthread_self();
+    if (!(request_source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context)))
+    {
+        ERR("IOHID request source creation failed\n");
+        CFRelease(hid_manager);
+        return STATUS_UNSUCCESSFUL;
+    }
+
     run_loop = CFRunLoopGetCurrent();
 
+    CFRunLoopAddSource(run_loop, request_source, kCFRunLoopDefaultMode);
     IOHIDManagerSetDeviceMatching(hid_manager, NULL);
     IOHIDManagerRegisterDeviceMatchingCallback(hid_manager, handle_DeviceMatchingCallback, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(hid_manager, handle_RemovalCallback, NULL);
@@ -607,6 +682,17 @@ NTSTATUS iohid_bus_wait(void *args)
     } while (ret != kCFRunLoopRunStopped);
 
     TRACE("IOHID main loop exiting\n");
+
+    pthread_mutex_lock(&request_mutex);
+    CFRunLoopSourceInvalidate(request_source);
+    CFRelease(request_source);
+    request_source = NULL;
+    pthread_mutex_unlock(&request_mutex);
+
+    pthread_mutex_lock(&iohid_cs);
+    process_report_callback_requests(NULL);
+    pthread_mutex_unlock(&iohid_cs);
+
     bus_event_queue_destroy(&event_queue);
     IOHIDManagerRegisterDeviceMatchingCallback(hid_manager, NULL, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(hid_manager, NULL, NULL);
