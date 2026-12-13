@@ -18,6 +18,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -640,6 +641,100 @@ static void add_ms_root_certs(HKEY key, HCERTSTORE cached)
     }
 }
 
+/* Adds the encoded certificate data to cached unless it is there, and marks it
+ * as found among the host's certificates either way. */
+static void sync_host_cert( HCERTSTORE cached, HCRYPTPROV prov, const BYTE *data, DWORD size,
+                            unsigned int *existing_count, unsigned int *new_count )
+{
+    HCRYPTHASH hash;
+    BYTE hashval[20];
+    DWORD hashlen, prop_size;
+    CRYPT_HASH_BLOB hash_blob = { sizeof(hashval), hashval };
+    int is_new;
+    CRYPT_DATA_BLOB exists_blob = { sizeof(is_new), (BYTE *)&is_new };
+    PCCERT_CONTEXT cert, existing;
+
+    CryptCreateHash( prov, CALG_SHA1, 0, 0, &hash );
+    CryptHashData( hash, data, size, 0 );
+    hashlen = sizeof(hashval);
+    CryptGetHashParam( hash, HP_HASHVAL, hashval, &hashlen, 0 );
+    CryptDestroyHash( hash );
+    if ((existing = CertFindCertificateInStore( cached, X509_ASN_ENCODING, 0,
+                                                CERT_FIND_SHA1_HASH, &hash_blob, NULL )))
+    {
+        /* Skip certificate which is already cached. CERT_FIRST_USER_PROP_ID is set once the cached cert
+         * is found among host imports. */
+        if (!CertGetCertificateContextProperty( existing, CERT_FIRST_USER_PROP_ID, NULL, &prop_size ))
+        {
+            is_new = 0;
+            if (!CertSetCertificateContextProperty( existing, CERT_FIRST_USER_PROP_ID, 0, &exists_blob ))
+                ERR( "Failed to set property.\n" );
+            ++*existing_count;
+        }
+        CertFreeCertificateContext( existing );
+        return;
+    }
+
+    if (!CertAddEncodedCertificateToStore( cached, X509_ASN_ENCODING, data, size, CERT_STORE_ADD_ALWAYS, &cert ))
+    {
+        WARN( "adding root cert failed: %08lx\n", GetLastError() );
+        return;
+    }
+    is_new = 1;
+    if (!CertSetCertificateContextProperty( cert, CERT_FIRST_USER_PROP_ID, 0, &exists_blob ))
+        ERR("Failed to set property.\n");
+    CertFreeCertificateContext( cert );
+    ++*new_count;
+}
+
+/* Syncs the certificates of the files in the certs directory of Wine's data
+ * directory as host certificates, so a build of Wine can ship roots of its own,
+ * such as the one its builtin modules are signed with, and a later build that
+ * ships other ones removes them from the prefix again. */
+static void sync_data_dir_certs( HCERTSTORE cached, HCRYPTPROV prov,
+                                 unsigned int *existing_count, unsigned int *new_count )
+{
+    DWORD len = GetEnvironmentVariableW( L"WINEDATADIR", NULL, 0 ), dir_len;
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+    WCHAR *path;
+
+    if (!len) return;
+    dir_len = len - 1 + ARRAY_SIZE(L"\\certs\\") - 1;
+    if (!(path = CryptMemAlloc( (dir_len + MAX_PATH) * sizeof(WCHAR) ))) return;
+    if (GetEnvironmentVariableW( L"WINEDATADIR", path, len ) != len - 1 || memcmp( path, L"\\??\\", 4 * sizeof(WCHAR) ))
+    {
+        CryptMemFree( path );
+        return;
+    }
+    lstrcatW( path, L"\\certs\\*" );
+    path[1] = '\\';  /* change \??\ to \\?\ */
+
+    if ((find = FindFirstFileW( path, &data )) != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            HCERTSTORE store;
+            PCCERT_CONTEXT cert = NULL;
+
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            lstrcpyW( path + dir_len, data.cFileName );
+            if (!(store = CertOpenStore( CERT_STORE_PROV_FILENAME_W, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                         0, CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, path )))
+            {
+                WARN( "no certificates in %s: %08lx\n", debugstr_w(path), GetLastError() );
+                continue;
+            }
+            while ((cert = CertEnumCertificatesInStore( store, cert )))
+                sync_host_cert( cached, prov, cert->pbCertEncoded, cert->cbCertEncoded,
+                                existing_count, new_count );
+            CertCloseStore( store, 0 );
+        } while (FindNextFileW( find, &data ));
+        FindClose( find );
+    }
+    CryptMemFree( path );
+}
+
 /* Reads certificates from the list of known locations into store.  Stops when
  * any location contains any certificates, to prevent spending unnecessary time
  * adding redundant certificates, e.g. when both a certificate bundle and
@@ -650,13 +745,7 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
     DWORD needed, size;
     struct enum_root_certs_params params = { NULL, 2048, &needed };
     HCRYPTPROV prov;
-    HCRYPTHASH hash;
-    BYTE hashval[20];
-    DWORD hashlen;
-    CRYPT_HASH_BLOB hash_blob = { sizeof(hashval), hashval };
-    int is_new;
-    CRYPT_DATA_BLOB exists_blob = { sizeof(is_new), (BYTE *)&is_new };
-    PCCERT_CONTEXT cert, existing;
+    PCCERT_CONTEXT cert;
     unsigned int existing_count = 0, new_count = 0, deleted_count = 0;
     BYTE sha1_hash[20];
     HKEY import_key;
@@ -694,39 +783,10 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
             params.size = needed;
             continue;
         }
-        CryptCreateHash( prov, CALG_SHA1, 0, 0, &hash );
-        CryptHashData( hash, params.buffer, needed, 0 );
-        hashlen = sizeof(hashval);
-        CryptGetHashParam( hash, HP_HASHVAL, hashval, &hashlen, 0 );
-        CryptDestroyHash( hash );
-        if ((existing = CertFindCertificateInStore( cached, X509_ASN_ENCODING, 0,
-                                                    CERT_FIND_SHA1_HASH, &hash_blob, NULL )))
-        {
-            /* Skip certificate which is already cached. CERT_FIRST_USER_PROP_ID is set once the cached cert
-             * is found among host imports. */
-            if (!CertGetCertificateContextProperty( existing, CERT_FIRST_USER_PROP_ID, NULL, &size ))
-            {
-                is_new = 0;
-                if (!CertSetCertificateContextProperty( existing, CERT_FIRST_USER_PROP_ID, 0, &exists_blob ))
-                    ERR( "Failed to set property.\n" );
-                ++existing_count;
-            }
-            CertFreeCertificateContext( existing );
-            continue;
-        }
-
-        if (!CertAddEncodedCertificateToStore( cached, X509_ASN_ENCODING, params.buffer, needed, CERT_STORE_ADD_ALWAYS, &cert ))
-        {
-            WARN( "adding root cert failed: %08lx\n", GetLastError() );
-            continue;
-        }
-        is_new = 1;
-        if (!CertSetCertificateContextProperty( cert, CERT_FIRST_USER_PROP_ID, 0, &exists_blob ))
-            ERR("Failed to set property.\n");
-        CertFreeCertificateContext( cert );
-        ++new_count;
+        sync_host_cert( cached, prov, params.buffer, needed, &existing_count, &new_count );
     }
     CryptMemFree( params.buffer );
+    sync_data_dir_certs( cached, prov, &existing_count, &new_count );
     CryptReleaseContext( prov, 0 );
 
     cert = NULL;
