@@ -646,7 +646,7 @@ DECL_HANDLER(d3dkmt_object_create)
     object->mach_port = port;
     port = 0;
 
-    reply->handle = alloc_handle( current->process, object, STANDARD_RIGHTS_ALL, OBJ_INHERIT );
+    reply->handle = alloc_handle( current->process, object, STANDARD_RIGHTS_ALL, 0 );
     reply->global = object->global;
     release_object( object );
 
@@ -706,7 +706,7 @@ DECL_HANDLER(d3dkmt_object_open)
     if (object->type != D3DKMT_RESOURCE && runtime_size > object->runtime_size) runtime_size = object->runtime_size;
 
     if (runtime_size && object->runtime_size != runtime_size) set_error( STATUS_INVALID_PARAMETER );
-    else if ((handle = alloc_handle( current->process, object, STANDARD_RIGHTS_ALL, OBJ_INHERIT )))
+    else if ((handle = alloc_handle( current->process, object, STANDARD_RIGHTS_ALL, 0 )))
     {
         reply->handle = handle;
         reply->global = object->global;
@@ -740,7 +740,7 @@ DECL_HANDLER(d3dkmt_share_objects)
         shared->resource = grab_object( resource );
         if ((shared->mutex = mutex)) grab_object( mutex );
         if ((shared->sync = sync)) grab_object( sync );
-        reply->handle = alloc_handle_no_access_check( current->process, shared, req->access, OBJ_INHERIT );
+        reply->handle = alloc_handle_no_access_check( current->process, shared, req->access, params.attr & OBJ_INHERIT );
         release_object( shared );
     }
     else
@@ -752,7 +752,7 @@ DECL_HANDLER(d3dkmt_share_objects)
         params.ops = &dxgk_shared_sync_ops;
         if (!(shared = create_named_object( &params ))) goto done;
         shared->sync = grab_object( sync );
-        reply->handle = alloc_handle_no_access_check( current->process, shared, req->access, OBJ_INHERIT );
+        reply->handle = alloc_handle_no_access_check( current->process, shared, req->access, params.attr & OBJ_INHERIT );
         release_object( shared );
     }
 
