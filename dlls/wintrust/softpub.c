@@ -686,6 +686,61 @@ static BOOL WINTRUST_GetTimeFromCounterSigner(
     return foundTimeStamp;
 }
 
+/* An RFC 3161 timestamp token is a CMS SignedData message whose content is a
+ * TSTInfo: version, policy, messageImprint, serialNumber, genTime, followed
+ * by optional fields.
+ */
+static BOOL WINTRUST_GetTimeFromTimestampToken(const CRYPT_ATTR_BLOB *token,
+ FILETIME *time)
+{
+    static const DWORD encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    CRYPT_SEQUENCE_OF_ANY *tst_info = NULL;
+    CRYPT_DATA_BLOB *octets = NULL;
+    BYTE *content = NULL;
+    char type[sizeof(szOID_TIMESTAMP_TOKEN)];
+    DWORD size = sizeof(type);
+    const BYTE *data;
+    BOOL ret = FALSE;
+    HCRYPTMSG msg;
+
+    if (!(msg = CryptMsgOpenToDecode(encoding, 0, 0, 0, NULL, NULL)))
+        return FALSE;
+    if (!CryptMsgUpdate(msg, token->pbData, token->cbData, TRUE) ||
+     !CryptMsgGetParam(msg, CMSG_INNER_CONTENT_TYPE_PARAM, 0, type, &size) ||
+     strcmp(type, szOID_TIMESTAMP_TOKEN) ||
+     !CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, NULL, &size) ||
+     !(content = malloc(size)) ||
+     !CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, content, &size))
+        goto done;
+    data = content;
+    /* The CMS content is an OCTET STRING (tag 0x04), which crypt32 leaves
+     * encoded for types other than data.
+     */
+    if (size && content[0] == 0x04)
+    {
+        if (!CryptDecodeObjectEx(encoding, X509_OCTET_STRING, content, size,
+         CRYPT_DECODE_ALLOC_FLAG, NULL, &octets, &size))
+            goto done;
+        data = octets->pbData;
+        size = octets->cbData;
+    }
+    if (CryptDecodeObjectEx(encoding, X509_SEQUENCE_OF_ANY, data, size,
+     CRYPT_DECODE_ALLOC_FLAG, NULL, &tst_info, &size) && tst_info->cValue >= 5)
+    {
+        size = sizeof(*time);
+        ret = CryptDecodeObjectEx(encoding, X509_CHOICE_OF_TIME,
+         tst_info->rgValue[4].pbData, tst_info->rgValue[4].cbData, 0, NULL,
+         time, &size);
+    }
+
+done:
+    LocalFree(tst_info);
+    LocalFree(octets);
+    free(content);
+    CryptMsgClose(msg);
+    return ret;
+}
+
 static LPCSTR filetime_to_str(const FILETIME *time)
 {
     static char date[80];
@@ -732,6 +787,17 @@ static FILETIME WINTRUST_GetTimeFromSigner(const CRYPT_PROVIDER_DATA *data,
                     LocalFree(counterSignerInfo);
                 }
             }
+        }
+        else if (!strcmp(signerInfo->UnauthAttrs.rgAttr[i].pszObjId,
+         szOID_RFC3161_counterSign))
+        {
+            const CRYPT_ATTRIBUTE *attr = &signerInfo->UnauthAttrs.rgAttr[i];
+            DWORD j;
+
+            /* FIXME: need to verify the timestamp's signature and imprint too */
+            for (j = 0; !foundTimeStamp && j < attr->cValue; j++)
+                foundTimeStamp = WINTRUST_GetTimeFromTimestampToken(
+                 &attr->rgValue[j], &time);
         }
     }
     if (!foundTimeStamp)
