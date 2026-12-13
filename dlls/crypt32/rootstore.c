@@ -30,6 +30,7 @@
 #include "crypt32_private.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypt);
+WINE_DECLARE_DEBUG_CHANNEL(chain);
 
 static const char *trust_status_to_str(DWORD status)
 {
@@ -687,38 +688,723 @@ static void sync_host_cert( HCERTSTORE cached, HCRYPTPROV prov, const BYTE *data
     ++*new_count;
 }
 
-/* Syncs the certificates of the files in the certs directory of Wine's data
- * directory as host certificates, so a build of Wine can ship roots of its own,
- * such as the one its builtin modules are signed with, and a later build that
- * ships other ones removes them from the prefix again. */
-static void sync_data_dir_certs( HCERTSTORE cached, HCRYPTPROV prov,
-                                 unsigned int *existing_count, unsigned int *new_count )
+/* The properties that an entry of a root list such as Microsoft's
+ * authroot.stl sets on the root it names, as Windows sets them: the root's
+ * name, the usages it is trusted for, and when and for which usages it is
+ * disabled or stops trusting the certificates it issues. */
+static const DWORD root_list_props[] =
 {
-    DWORD len = GetEnvironmentVariableW( L"WINEDATADIR", NULL, 0 ), dir_len;
-    WIN32_FIND_DATAW data;
-    HANDLE find;
+    CERT_FRIENDLY_NAME_PROP_ID,
+    CERT_ENHKEY_USAGE_PROP_ID,
+    CERT_DISALLOWED_FILETIME_PROP_ID,
+    CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID,
+    CERT_NOT_BEFORE_FILETIME_PROP_ID,
+    CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID,
+};
+
+/* The value of property id in a CTL entry: the contents of the OCTET STRING
+ * of its szOID_CERT_PROP_ID_PREFIX<id> attribute, or NULL. Free it with
+ * LocalFree. */
+static CRYPT_DATA_BLOB *get_ctl_entry_prop( const CTL_ENTRY *entry, DWORD id )
+{
+    CRYPT_DATA_BLOB *value = NULL;
+    char oid[64];
+    DWORD i, size;
+
+    sprintf( oid, szOID_CERT_PROP_ID_PREFIX "%lu", id );
+    for (i = 0; i < entry->cAttribute; i++)
+    {
+        if (strcmp( entry->rgAttribute[i].pszObjId, oid ) || !entry->rgAttribute[i].cValue) continue;
+        CryptDecodeObjectEx( X509_ASN_ENCODING, X509_OCTET_STRING, entry->rgAttribute[i].rgValue[0].pbData,
+                             entry->rgAttribute[i].rgValue[0].cbData, CRYPT_DECODE_ALLOC_FLAG, NULL,
+                             &value, &size );
+        break;
+    }
+    return value;
+}
+
+/* Gives cert the root list properties of entry and drops those that entry,
+ * or a NULL entry, does not have, so the list decides what a root that the
+ * host also trusts is trusted for. Returns whether this changed cert. */
+static BOOL apply_root_list_entry( PCCERT_CONTEXT cert, const CTL_ENTRY *entry )
+{
+    BOOL changed = FALSE;
+    DWORD i;
+
+    for (i = 0; i < ARRAY_SIZE(root_list_props); i++)
+    {
+        CRYPT_DATA_BLOB *want = entry ? get_ctl_entry_prop( entry, root_list_props[i] ) : NULL;
+        DWORD have_size = 0;
+        BYTE *have = NULL;
+
+        if (CertGetCertificateContextProperty( cert, root_list_props[i], NULL, &have_size ) &&
+            (have = CryptMemAlloc( have_size )) &&
+            !CertGetCertificateContextProperty( cert, root_list_props[i], have, &have_size ))
+        {
+            CryptMemFree( have );
+            have = NULL;
+        }
+        if (want && (!have || have_size != want->cbData || memcmp( have, want->pbData, have_size )))
+            changed |= CertSetCertificateContextProperty( cert, root_list_props[i], 0, want );
+        else if (!want && have)
+            changed |= CertSetCertificateContextProperty( cert, root_list_props[i], 0, NULL );
+        CryptMemFree( have );
+        LocalFree( want );
+    }
+
+    return changed;
+}
+
+/* Writes cert to the registry key of the Root store, without the mark that
+ * the host sync gave it. */
+static void store_root( HKEY key, PCCERT_CONTEXT cert )
+{
+    CertSetCertificateContextProperty( cert, CERT_FIRST_USER_PROP_ID, 0, NULL );
+    CRYPT_SerializeContextToReg( key, 0, pCertInterface, cert );
+}
+
+/* The entry of ctl, a root list, for the certificate with the SHA-1 hash, or
+ * NULL. */
+static const CTL_ENTRY *find_ctl_entry( PCCTL_CONTEXT ctl, const BYTE *hash )
+{
+    const CTL_INFO *info = ctl->pCtlInfo;
+    DWORD i;
+
+    if (!info->SubjectAlgorithm.pszObjId || strcmp( info->SubjectAlgorithm.pszObjId, szOID_OIWSEC_sha1 ))
+        return NULL;
+    for (i = 0; i < info->cCTLEntry; i++)
+    {
+        const CRYPT_DATA_BLOB *id = &info->rgCTLEntry[i].SubjectIdentifier;
+
+        if (id->cbData == 20 && !memcmp( id->pbData, hash, 20 )) return &info->rgCTLEntry[i];
+    }
+    return NULL;
+}
+
+/* The entry for the certificate with the SHA-1 hash in the root lists of
+ * root_lists, or NULL. The store keeps the entry's CTL alive. */
+static const CTL_ENTRY *find_root_list_entry( HCERTSTORE root_lists, const BYTE *hash )
+{
+    PCCTL_CONTEXT ctl = NULL;
+    const CTL_ENTRY *entry;
+
+    while ((ctl = CertEnumCTLsInStore( root_lists, ctl )))
+    {
+        if ((entry = find_ctl_entry( ctl, hash )))
+        {
+            CertFreeCTLContext( ctl );
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+static BOOL is_builtin_root( PCCERT_CONTEXT cert )
+{
+    DWORD i;
+
+    for (i = 0; i < ARRAY_SIZE(msRootCerts); i++)
+        if (cert->cbCertEncoded == msRootCerts[i].cb && !memcmp( cert->pbCertEncoded, msRootCerts[i].pb, msRootCerts[i].cb ))
+            return TRUE;
+    return FALSE;
+}
+
+/* Whether cert's enhanced key usage extension lists oid. */
+static BOOL cert_has_usage( PCCERT_CONTEXT cert, const char *oid )
+{
+    CERT_ENHKEY_USAGE *usage;
+    BOOL ret = FALSE;
+    DWORD i, size;
+
+    if (!CertGetEnhancedKeyUsage( cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, NULL, &size ) ||
+        !(usage = CryptMemAlloc( size )))
+        return FALSE;
+    if (CertGetEnhancedKeyUsage( cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, usage, &size ))
+        for (i = 0; !ret && i < usage->cUsageIdentifier; i++)
+            ret = !strcmp( usage->rgpszUsageIdentifier[i], oid );
+    CryptMemFree( usage );
+    return ret;
+}
+
+/* Whether ctl, a list of the certs folder, is signed by a certificate for
+ * Microsoft's root list signing usage that chains to one of the Microsoft
+ * roots that Wine adds itself, at the time the list took effect: a list's
+ * signer can expire while the list stays in use. The signers of both
+ * authroot.stl and disallowedcert.stl, "Microsoft Certificate Trust List
+ * Publisher", have that usage (szOID_ROOT_LIST_SIGNER) alone. */
+static BOOL verify_ms_list( PCCTL_CONTEXT ctl )
+{
+    static char root_list_signer[] = szOID_ROOT_LIST_SIGNER;
+    char *usages[] = { root_list_signer };
+    CERT_CHAIN_ENGINE_CONFIG config = { sizeof(config) };
+    CERT_CHAIN_PARA para = { sizeof(para) };
+    FILETIME time = ctl->pCtlInfo->ThisUpdate;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    HCERTCHAINENGINE engine = NULL;
+    HCERTSTORE roots, msg_certs = NULL;
+    PCCERT_CONTEXT signer = NULL;
+    BOOL ret = FALSE;
+    DWORD i;
+
+    if (!(roots = CertOpenStore( CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL ))) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(msRootCerts); i++)
+        CertAddEncodedCertificateToStore( roots, X509_ASN_ENCODING, msRootCerts[i].pb, msRootCerts[i].cb,
+                                          CERT_STORE_ADD_ALWAYS, NULL );
+    config.hExclusiveRoot = roots;
+    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+    para.RequestedUsage.Usage.cUsageIdentifier = ARRAY_SIZE(usages);
+    para.RequestedUsage.Usage.rgpszUsageIdentifier = usages;
+    if (CryptMsgGetAndVerifySigner( ctl->hCryptMsg, 0, NULL, 0, &signer, NULL ) &&
+        cert_has_usage( signer, szOID_ROOT_LIST_SIGNER ) &&
+        (msg_certs = CertOpenStore( CERT_STORE_PROV_MSG, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0,
+                                    ctl->hCryptMsg )) &&
+        CertCreateCertificateChainEngine( &config, &engine ) &&
+        CertGetCertificateChain( engine, signer, &time, msg_certs, &para, 0, NULL, &chain ))
+        ret = !(chain->TrustStatus.dwErrorStatus & ~CERT_TRUST_REVOCATION_STATUS_UNKNOWN);
+    if (!ret) WARN( "a list is not signed for root lists under a Microsoft root\n" );
+    if (chain) CertFreeCertificateChain( chain );
+    if (engine) CertFreeCertificateChainEngine( engine );
+    if (msg_certs) CertCloseStore( msg_certs, 0 );
+    CertFreeCertificateContext( signer );
+    CertCloseStore( roots, 0 );
+    return ret;
+}
+
+/* The value of the DataDirCertificates key that keeps the highest sequence
+ * number of the lists for usage that the prefix applied, or NULL. */
+static const WCHAR *get_sequence_value( const char *usage )
+{
+    if (!strcmp( usage, szOID_ROOT_LIST_SIGNER )) return L"RootListSequence";
+    if (!strcmp( usage, szOID_DISALLOWED_LIST )) return L"DisallowedListSequence";
+    return NULL;
+}
+
+/* Whether the sequence number of ctl is lower than the little-endian one in
+ * seq, of size bytes. */
+static BOOL is_lower_sequence( PCCTL_CONTEXT ctl, const BYTE *seq, DWORD size )
+{
+    const CRYPT_INTEGER_BLOB *have = &ctl->pCtlInfo->SequenceNumber;
+    DWORD len = have->cbData;
+
+    while (len && !have->pbData[len - 1]) len--;
+    while (size && !seq[size - 1]) size--;
+    if (len != size) return len < size;
+    while (len--)
+        if (have->pbData[len] != seq[len]) return have->pbData[len] < seq[len];
+    return FALSE;
+}
+
+/* Whether ctl, a list for usage, is older than the one the prefix applied
+ * last, which data_key records: an older list would undo the changes of a
+ * newer one, so it is refused. */
+static BOOL is_older_list( HKEY data_key, PCCTL_CONTEXT ctl, const char *usage )
+{
+    const WCHAR *name = get_sequence_value( usage );
+    BYTE seq[64];
+    DWORD size = sizeof(seq);
+
+    if (!data_key || !name || RegQueryValueExW( data_key, name, NULL, NULL, seq, &size )) return FALSE;
+    return is_lower_sequence( ctl, seq, size );
+}
+
+/* Records ctl, a list for usage, as the newest the prefix applied. */
+static void set_list_sequence( HKEY data_key, PCCTL_CONTEXT ctl, const char *usage )
+{
+    const WCHAR *name = get_sequence_value( usage );
+    const CRYPT_INTEGER_BLOB *seq = &ctl->pCtlInfo->SequenceNumber;
+
+    if (name && seq->cbData <= 64) RegSetValueExW( data_key, name, 0, REG_BINARY, seq->pbData, seq->cbData );
+}
+
+/* The certs folder of Wine's data directory with name appended, in a buffer
+ * with room for MAX_PATH characters past the folder's dir_len, or NULL. Free
+ * it with CryptMemFree. */
+static WCHAR *get_certs_path( const WCHAR *name, DWORD *dir_len )
+{
+    DWORD len = GetEnvironmentVariableW( L"WINEDATADIR", NULL, 0 );
     WCHAR *path;
 
-    if (!len) return;
-    dir_len = len - 1 + ARRAY_SIZE(L"\\certs\\") - 1;
-    if (!(path = CryptMemAlloc( (dir_len + MAX_PATH) * sizeof(WCHAR) ))) return;
+    if (!len || lstrlenW( name ) >= MAX_PATH) return NULL;
+    *dir_len = len - 1 + ARRAY_SIZE(L"\\certs\\") - 1;
+    if (!(path = CryptMemAlloc( (*dir_len + MAX_PATH) * sizeof(WCHAR) ))) return NULL;
     if (GetEnvironmentVariableW( L"WINEDATADIR", path, len ) != len - 1 || memcmp( path, L"\\??\\", 4 * sizeof(WCHAR) ))
     {
         CryptMemFree( path );
+        return NULL;
+    }
+    lstrcatW( path, L"\\certs\\" );
+    lstrcatW( path, name );
+    path[1] = '\\';  /* change \??\ to \\?\ */
+    return path;
+}
+
+static CRITICAL_SECTION auth_root_cs;
+static CRITICAL_SECTION_DEBUG auth_root_cs_debug =
+{
+    0, 0, &auth_root_cs,
+    { &auth_root_cs_debug.ProcessLocksList, &auth_root_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": auth_root_cs") }
+};
+static CRITICAL_SECTION auth_root_cs = { &auth_root_cs_debug, -1, 0, 0, 0, 0 };
+static BOOL auth_root_loaded;
+static PCCTL_CONTEXT auth_root_list;
+static HCERTSTORE auth_root_certs;
+
+/* Loads authroot.stl of the certs folder, when Microsoft signed it and it is
+ * not older than the one the prefix applied, and the roots it names from
+ * authroot.p7c. */
+static void load_auth_root(void)
+{
+    PCCTL_CONTEXT ctl = NULL;
+    const CTL_USAGE *usage;
+    HKEY data_key;
+    DWORD dir_len;
+    WCHAR *path;
+
+    if (!(path = get_certs_path( L"authroot.stl", &dir_len ))) return;
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\DataDirCertificates", 0, KEY_READ, &data_key ))
+        data_key = NULL;
+    if (CryptQueryObject( CERT_QUERY_OBJECT_FILE, path, CERT_QUERY_CONTENT_FLAG_CTL, CERT_QUERY_FORMAT_FLAG_BINARY,
+                          0, NULL, NULL, NULL, NULL, NULL, (const void **)&ctl ))
+    {
+        usage = &ctl->pCtlInfo->SubjectUsage;
+        if (usage->cUsageIdentifier == 1 && !strcmp( usage->rgpszUsageIdentifier[0], szOID_ROOT_LIST_SIGNER ) &&
+            !is_older_list( data_key, ctl, szOID_ROOT_LIST_SIGNER ) && verify_ms_list( ctl ))
+            auth_root_list = ctl;
+        else
+            CertFreeCTLContext( ctl );
+    }
+    if (data_key) RegCloseKey( data_key );
+    lstrcpyW( path + dir_len, L"authroot.p7c" );
+    if (auth_root_list)
+        auth_root_certs = CertOpenStore( CERT_STORE_PROV_FILENAME_W, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
+                                         CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, path );
+    CryptMemFree( path );
+    TRACE_(chain)( "loaded the root list %p and its roots %p\n", auth_root_list, auth_root_certs );
+}
+
+/* Writes root, with the properties of its root list entry, to the local
+ * machine's AuthRoot store. hash_str is its SHA-1, for the trace. */
+static BOOL add_auth_root( PCCERT_CONTEXT root, const CTL_ENTRY *entry, const WCHAR *hash_str )
+{
+    PCCERT_CONTEXT cert;
+    BOOL ret = FALSE;
+    HKEY key;
+
+    if (!(cert = CertCreateCertificateContext( X509_ASN_ENCODING, root->pbCertEncoded, root->cbCertEncoded )))
+        return FALSE;
+    apply_root_list_entry( cert, entry );
+    if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\SystemCertificates\\AuthRoot\\Certificates",
+                          0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL ))
+    {
+        ret = CRYPT_SerializeContextToReg( key, 0, pCertInterface, cert );
+        RegCloseKey( key );
+    }
+    TRACE_(chain)( "added %s to AuthRoot: %d\n", debugstr_w( hash_str ), ret );
+    CertFreeCertificateContext( cert );
+    return ret;
+}
+
+/* For cert, the last certificate of a chain that does not end at a trusted
+ * root, adds the roots of the certs folder's authroot.stl that the chain
+ * needs to the local machine's AuthRoot store, as Windows adds the roots of
+ * its root program when a chain needs them: cert itself when it is
+ * self-signed, otherwise the roots that issued it. The list is read on the
+ * first such chain of a process. Returns whether it added a root. */
+BOOL CRYPT_AddAuthRoot( PCCERT_CONTEXT cert, BOOL self_signed )
+{
+    PCCERT_CONTEXT issuer = NULL;
+    WCHAR hash_str[20 * 2 + 1];
+    const CTL_ENTRY *entry;
+    BOOL ret = FALSE;
+    BYTE hash[20];
+
+    EnterCriticalSection( &auth_root_cs );
+    if (!auth_root_loaded)
+    {
+        load_auth_root();
+        auth_root_loaded = TRUE;
+    }
+    if (auth_root_list && self_signed)
+    {
+        get_cert_context_hash( cert, hash, hash_str );
+        if ((entry = find_ctl_entry( auth_root_list, hash ))) ret = add_auth_root( cert, entry, hash_str );
+    }
+    else if (auth_root_list && auth_root_certs)
+    {
+        while ((issuer = CertFindCertificateInStore( auth_root_certs, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_NAME,
+                                                     &cert->pCertInfo->Issuer, issuer )))
+        {
+            get_cert_context_hash( issuer, hash, hash_str );
+            if ((entry = find_ctl_entry( auth_root_list, hash )) &&
+                CryptVerifyCertificateSignatureEx( 0, X509_ASN_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
+                                                   (void *)cert, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, (void *)issuer,
+                                                   0, NULL ) &&
+                add_auth_root( issuer, entry, hash_str ))
+                ret = TRUE;
+        }
+    }
+    LeaveCriticalSection( &auth_root_cs );
+    return ret;
+}
+
+/* Takes the roots out of the local machine's AuthRoot store that the root
+ * lists of root_lists do not name, or name with other properties, so the
+ * next chain that needs one adds it again from the current list. */
+static void sync_auth_roots( HCERTSTORE root_lists )
+{
+    WCHAR hash_str[20 * 2 + 1];
+    PCCERT_CONTEXT cert = NULL;
+    const CTL_ENTRY *entry;
+    HCERTSTORE store;
+    BYTE hash[20];
+
+    if (!(store = CertOpenStore( CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+                                 L"AuthRoot" )))
+        return;
+    while ((cert = CertEnumCertificatesInStore( store, cert )))
+    {
+        get_cert_context_hash( cert, hash, hash_str );
+        if ((entry = find_root_list_entry( root_lists, hash )) && !apply_root_list_entry( cert, entry )) continue;
+        TRACE_(chain)( "removing %s from AuthRoot\n", debugstr_w( hash_str ));
+        CertDeleteCertificateFromStore( cert );
+        /* Deleting ends the enumeration, so start over. */
+        cert = NULL;
+    }
+    CertCloseStore( store, 0 );
+}
+
+/* Adds cert, a certificate of the certs folder that no root list names, to
+ * the Root store, records it in certs_key and adds it to kept. A root that
+ * the Root store has and certs_key does not record was added by someone else,
+ * such as the host sync, an installer or the user, and stays as it is. */
+static void import_data_dir_cert( HKEY key, HKEY certs_key, HCERTSTORE cached, HCERTSTORE kept,
+                                  PCCERT_CONTEXT cert )
+{
+    BYTE hash[20];
+    CRYPT_HASH_BLOB hash_blob = { sizeof(hash), hash };
+    WCHAR hash_str[20 * 2 + 1];
+    PCCERT_CONTEXT existing;
+    DWORD size = sizeof(int);
+    int is_new = 0;
+    BOOL store;
+
+    get_cert_context_hash( cert, hash, hash_str );
+    if ((existing = CertFindCertificateInStore( cached, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH,
+                                                &hash_blob, NULL )))
+    {
+        /* A host root that the host sync rejected is not in the registry. */
+        CertGetCertificateContextProperty( existing, CERT_FIRST_USER_PROP_ID, &is_new, &size );
+        if (!is_new && RegQueryValueExW( certs_key, hash_str, NULL, NULL, NULL, NULL ))
+        {
+            CertFreeCertificateContext( existing );
+            return;
+        }
+        cert = existing;
+    }
+    store = !existing || is_new;
+    if (apply_root_list_entry( cert, NULL )) store = TRUE;
+    if (store) store_root( key, cert );
+    RegSetValueExW( certs_key, hash_str, 0, REG_BINARY, hash, sizeof(hash) );
+    CertAddCertificateContextToStore( kept, cert, CERT_STORE_ADD_USE_EXISTING, NULL );
+    CertFreeCertificateContext( existing );
+}
+
+/* Gives the roots of the Root store that the root lists of root_lists name
+ * and that someone else added, such as the host sync, an installer or the
+ * user, the properties of their entries, records them in props_key, so a
+ * later import takes only the properties off them, and adds them to kept.
+ * Wine's own Microsoft roots keep theirs. */
+static void apply_root_lists( HKEY key, HKEY certs_key, HKEY props_key, HCERTSTORE cached,
+                              HCERTSTORE root_lists, HCERTSTORE kept )
+{
+    WCHAR hash_str[20 * 2 + 1];
+    PCCERT_CONTEXT cert = NULL;
+    const CTL_ENTRY *entry;
+    DWORD size;
+    BYTE hash[20];
+    int is_new;
+
+    while ((cert = CertEnumCertificatesInStore( cached, cert )))
+    {
+        size = sizeof(is_new);
+        if (is_builtin_root( cert ) ||
+            (CertGetCertificateContextProperty( cert, CERT_FIRST_USER_PROP_ID, &is_new, &size ) && is_new))
+            continue;
+        get_cert_context_hash( cert, hash, hash_str );
+        if (!(entry = find_root_list_entry( root_lists, hash ))) continue;
+        /* A root the import added before that the list names now leaves the
+         * Root store: the list's roots come in on demand. */
+        if (!RegQueryValueExW( certs_key, hash_str, NULL, NULL, NULL, NULL )) continue;
+        if (apply_root_list_entry( cert, entry )) store_root( key, cert );
+        RegSetValueExW( props_key, hash_str, 0, REG_BINARY, hash, sizeof(hash) );
+        CertAddCertificateContextToStore( kept, cert, CERT_STORE_ADD_USE_EXISTING, NULL );
+    }
+}
+
+/* Takes the root list properties off the roots that props_key records and
+ * kept lacks, and drops them from props_key: the roots themselves belong to
+ * whoever added them. */
+static void remove_data_dir_props( HKEY key, HKEY props_key, HCERTSTORE cached, HCERTSTORE kept )
+{
+    BYTE hash[20];
+    CRYPT_HASH_BLOB hash_blob = { sizeof(hash), hash };
+    WCHAR hash_str[20 * 2 + 1];
+    PCCERT_CONTEXT cert;
+    DWORD i = 0, len, size;
+    LONG rc;
+
+    for (;;)
+    {
+        len = ARRAY_SIZE(hash_str);
+        size = sizeof(hash);
+        if ((rc = RegEnumValueW( props_key, i, hash_str, &len, NULL, NULL, hash, &size )) == ERROR_NO_MORE_ITEMS)
+            break;
+        if (!rc && size == sizeof(hash) && (cert = CertFindCertificateInStore( kept, X509_ASN_ENCODING, 0,
+                                                                               CERT_FIND_SHA1_HASH, &hash_blob, NULL )))
+        {
+            CertFreeCertificateContext( cert );
+            i++;
+            continue;
+        }
+        if (!rc && size == sizeof(hash) && (cert = CertFindCertificateInStore( cached, X509_ASN_ENCODING, 0,
+                                                                               CERT_FIND_SHA1_HASH, &hash_blob, NULL )))
+        {
+            if (apply_root_list_entry( cert, NULL )) store_root( key, cert );
+            CertFreeCertificateContext( cert );
+        }
+        if (RegDeleteValueW( props_key, hash_str )) i++;
+    }
+}
+
+/* Takes the roots that certs_key records out of the Root store unless they
+ * are in kept. A root that the host or Wine provides as well stays and only
+ * loses its root list properties. */
+static void remove_data_dir_certs( HKEY key, HKEY certs_key, HKEY import_key, HCERTSTORE cached,
+                                   HCERTSTORE kept )
+{
+    BYTE hash[20];
+    CRYPT_HASH_BLOB hash_blob = { sizeof(hash), hash };
+    WCHAR hash_str[20 * 2 + 1];
+    PCCERT_CONTEXT cert;
+    DWORD i = 0, len, size;
+    LONG rc;
+
+    for (;;)
+    {
+        len = ARRAY_SIZE(hash_str);
+        size = sizeof(hash);
+        if ((rc = RegEnumValueW( certs_key, i, hash_str, &len, NULL, NULL, hash, &size )) == ERROR_NO_MORE_ITEMS)
+            break;
+        if (!rc && size == sizeof(hash) && (cert = CertFindCertificateInStore( kept, X509_ASN_ENCODING, 0,
+                                                                               CERT_FIND_SHA1_HASH, &hash_blob, NULL )))
+        {
+            CertFreeCertificateContext( cert );
+            i++;
+            continue;
+        }
+        if (!rc && size == sizeof(hash) && (cert = CertFindCertificateInStore( cached, X509_ASN_ENCODING, 0,
+                                                                               CERT_FIND_SHA1_HASH, &hash_blob, NULL )))
+        {
+            if (CertGetCertificateContextProperty( cert, CERT_FIRST_USER_PROP_ID, NULL, &size ) ||
+                !RegQueryValueExW( import_key, hash_str, NULL, NULL, NULL, NULL ))
+            {
+                if (apply_root_list_entry( cert, NULL )) store_root( key, cert );
+                CertFreeCertificateContext( cert );
+            }
+            else
+            {
+                CRYPT_RegDeleteFromReg( key, hash );
+                CertDeleteCertificateFromStore( cert );
+            }
+        }
+        if (RegDeleteValueW( certs_key, hash_str )) i++;
+    }
+}
+
+/* Takes the disallowed lists that ctls_key records and lists lacks out of
+ * store, the local machine's Disallowed store, and drops them from ctls_key. */
+static void remove_disallowed_lists( HKEY ctls_key, HCERTSTORE lists, HCERTSTORE store )
+{
+    BYTE hash[20];
+    CRYPT_HASH_BLOB hash_blob = { sizeof(hash), hash };
+    WCHAR hash_str[20 * 2 + 1];
+    PCCTL_CONTEXT ctl;
+    DWORD i = 0, len, size;
+    LONG rc;
+
+    for (;;)
+    {
+        len = ARRAY_SIZE(hash_str);
+        size = sizeof(hash);
+        if ((rc = RegEnumValueW( ctls_key, i, hash_str, &len, NULL, NULL, hash, &size )) == ERROR_NO_MORE_ITEMS)
+            break;
+        if (!rc && size == sizeof(hash) &&
+            (ctl = CertFindCTLInStore( lists, 0, 0, CTL_FIND_SHA1_HASH, &hash_blob, NULL )))
+        {
+            CertFreeCTLContext( ctl );
+            i++;
+            continue;
+        }
+        if (!rc && size == sizeof(hash) &&
+            (ctl = CertFindCTLInStore( store, 0, 0, CTL_FIND_SHA1_HASH, &hash_blob, NULL )))
+            CertDeleteCTLFromStore( ctl );
+        if (RegDeleteValueW( ctls_key, hash_str )) i++;
+    }
+}
+
+/* Puts the disallowed lists of lists, such as Microsoft's disallowedcert.stl,
+ * into the local machine's Disallowed store and records them in ctls_key. If
+ * remove is set, those that ctls_key recorded before and lists lacks leave
+ * the store again. */
+static void import_disallowed_lists( HKEY ctls_key, HCERTSTORE lists, BOOL remove )
+{
+    WCHAR hash_str[20 * 2 + 1];
+    PCCTL_CONTEXT ctl = NULL;
+    HCERTSTORE store;
+    BYTE hash[20];
+    DWORD size;
+
+    if (!(store = CertOpenStore( CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Disallowed" )))
+    {
+        WARN( "cannot open the Disallowed store: %08lx\n", GetLastError() );
         return;
     }
-    lstrcatW( path, L"\\certs\\*" );
-    path[1] = '\\';  /* change \??\ to \\?\ */
+    while ((ctl = CertEnumCTLsInStore( lists, ctl )))
+    {
+        size = sizeof(hash);
+        if (!CertGetCTLContextProperty( ctl, CERT_SHA1_HASH_PROP_ID, hash, &size )) continue;
+        CRYPT_HashToStr( hash, hash_str );
+        if (CertAddCTLContextToStore( store, ctl, CERT_STORE_ADD_USE_EXISTING, NULL ))
+            RegSetValueExW( ctls_key, hash_str, 0, REG_BINARY, hash, sizeof(hash) );
+        else
+            WARN( "adding a disallowed list failed: %08lx\n", GetLastError() );
+    }
+    if (remove) remove_disallowed_lists( ctls_key, lists, store );
+    CertCloseStore( store, 0 );
+}
+
+/* Hashes the names, sizes and write times of the files that path, a pattern
+ * for the files of the certs folder, matches into stamp. */
+static void get_data_dir_stamp( HCRYPTPROV prov, const WCHAR *path, BYTE *stamp )
+{
+    WIN32_FIND_DATAW data;
+    HCRYPTHASH hash;
+    HANDLE find;
+    DWORD size = 20;
+
+    memset( stamp, 0, 20 );
+    if (!CryptCreateHash( prov, CALG_SHA1, 0, 0, &hash )) return;
+    if ((find = FindFirstFileW( path, &data )) != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            CryptHashData( hash, (BYTE *)data.cFileName, (lstrlenW( data.cFileName ) + 1) * sizeof(WCHAR), 0 );
+            CryptHashData( hash, (BYTE *)&data.nFileSizeHigh, sizeof(data.nFileSizeHigh), 0 );
+            CryptHashData( hash, (BYTE *)&data.nFileSizeLow, sizeof(data.nFileSizeLow), 0 );
+            CryptHashData( hash, (BYTE *)&data.ftLastWriteTime, sizeof(data.ftLastWriteTime), 0 );
+        } while (FindNextFileW( find, &data ));
+        FindClose( find );
+    }
+    CryptGetHashParam( hash, HP_HASHVAL, stamp, &size, 0 );
+    CryptDestroyHash( hash );
+}
+
+/* Imports the files in the certs folder of Wine's data directory:
+ *  - a certificate that no root list names becomes a root, so a build of
+ *    Wine can ship roots of its own, such as the one its builtin modules are
+ *    signed with;
+ *  - a root list, such as Microsoft's authroot.stl, gives the roots of the
+ *    Root store that it names the trust properties of their entries, and
+ *    the roots it names that the Root store lacks, which authroot.p7c holds,
+ *    are added on demand (CRYPT_AddAuthRoot), never here, even when the
+ *    list is ignored;
+ *  - a disallowed list, such as Microsoft's disallowedcert.stl, goes to the
+ *    Disallowed store.
+ *
+ * A prefix keeps what the folder held, and the stamp of the folder in the
+ * DataDirCertificates key, so a process imports the folder only when it
+ * changed. An import takes out what the one before added and the folder no
+ * longer ships, and the AuthRoot roots that the new root lists name no
+ * longer or with other properties. From a root that someone else added it
+ * takes only the root list properties. A list older than the one of its kind
+ * that the prefix applied, by sequence number, is refused, and what the
+ * prefix took from that kind of list stays as it is: the AuthRoot roots and
+ * the root list properties, or the disallowed lists. */
+static void sync_data_dir_certs( HKEY key, HCERTSTORE cached, HCRYPTPROV prov, HKEY import_key )
+{
+    HCERTSTORE root_lists = NULL, disallowed = NULL, shipped = NULL, kept = NULL;
+    HKEY data_key = NULL, certs_key = NULL, props_key = NULL, ctls_key = NULL;
+    BOOL old_root_list = FALSE, old_disallowed_list = FALSE;
+    BYTE stamp[20], old_stamp[20], hash[20];
+    WCHAR hash_str[20 * 2 + 1];
+    WIN32_FIND_DATAW data;
+    PCCERT_CONTEXT cert = NULL;
+    DWORD dir_len, size;
+    HANDLE find;
+    WCHAR *path;
+
+    if (!(path = get_certs_path( L"*", &dir_len ))) return;
+
+    get_data_dir_stamp( prov, path, stamp );
+    if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\DataDirCertificates", 0, NULL, 0,
+                         KEY_ALL_ACCESS, NULL, &data_key, NULL ))
+        goto done;
+    size = sizeof(old_stamp);
+    if (!RegQueryValueExW( data_key, L"Stamp", NULL, NULL, old_stamp, &size ) && size == sizeof(stamp) &&
+        !memcmp( stamp, old_stamp, sizeof(stamp) ))
+        goto done;
+
+    if (RegCreateKeyExW( data_key, L"Certificates", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &certs_key, NULL ) ||
+        RegCreateKeyExW( data_key, L"Properties", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &props_key, NULL ) ||
+        RegCreateKeyExW( data_key, L"CTLs", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &ctls_key, NULL ) ||
+        !(root_lists = CertOpenStore( CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL )) ||
+        !(disallowed = CertOpenStore( CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL )) ||
+        !(shipped = CertOpenStore( CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL )) ||
+        !(kept = CertOpenStore( CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL )))
+        goto done;
 
     if ((find = FindFirstFileW( path, &data )) != INVALID_HANDLE_VALUE)
     {
         do
         {
+            const CTL_USAGE *usage;
+            PCCTL_CONTEXT ctl = NULL;
             HCERTSTORE store;
-            PCCERT_CONTEXT cert = NULL;
+            const char *kind;
 
             if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            /* The roots of the root list are trusted only as it says, when a
+             * chain needs them (CRYPT_AddAuthRoot). */
+            if (!lstrcmpiW( data.cFileName, L"authroot.p7c" )) continue;
             lstrcpyW( path + dir_len, data.cFileName );
+            /* A CTL is a signed message, whose signer certificates are no roots. */
+            if (CryptQueryObject( CERT_QUERY_OBJECT_FILE, path, CERT_QUERY_CONTENT_FLAG_CTL,
+                                  CERT_QUERY_FORMAT_FLAG_BINARY, 0, NULL, NULL, NULL, NULL, NULL,
+                                  (const void **)&ctl ))
+            {
+                usage = &ctl->pCtlInfo->SubjectUsage;
+                kind = usage->cUsageIdentifier == 1 ? usage->rgpszUsageIdentifier[0] : "";
+                if (strcmp( kind, szOID_DISALLOWED_LIST ) && strcmp( kind, szOID_ROOT_LIST_SIGNER ))
+                    WARN( "ignoring the CTL in %s\n", debugstr_w(path) );
+                else if (is_older_list( data_key, ctl, kind ))
+                {
+                    WARN( "ignoring the CTL in %s, older than the one applied\n", debugstr_w(path) );
+                    if (strcmp( kind, szOID_DISALLOWED_LIST )) old_root_list = TRUE;
+                    else old_disallowed_list = TRUE;
+                }
+                else if (!verify_ms_list( ctl ))
+                    WARN( "ignoring the CTL in %s\n", debugstr_w(path) );
+                else
+                {
+                    CertAddCTLContextToStore( strcmp( kind, szOID_DISALLOWED_LIST ) ? root_lists : disallowed, ctl,
+                                              CERT_STORE_ADD_ALWAYS, NULL );
+                    set_list_sequence( data_key, ctl, kind );
+                }
+                CertFreeCTLContext( ctl );
+                continue;
+            }
             if (!(store = CertOpenStore( CERT_STORE_PROV_FILENAME_W, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
                                          0, CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, path )))
             {
@@ -726,12 +1412,37 @@ static void sync_data_dir_certs( HCERTSTORE cached, HCRYPTPROV prov,
                 continue;
             }
             while ((cert = CertEnumCertificatesInStore( store, cert )))
-                sync_host_cert( cached, prov, cert->pbCertEncoded, cert->cbCertEncoded,
-                                existing_count, new_count );
+                CertAddCertificateContextToStore( shipped, cert, CERT_STORE_ADD_USE_EXISTING, NULL );
             CertCloseStore( store, 0 );
         } while (FindNextFileW( find, &data ));
         FindClose( find );
     }
+
+    while ((cert = CertEnumCertificatesInStore( shipped, cert )))
+    {
+        get_cert_context_hash( cert, hash, hash_str );
+        if (find_root_list_entry( root_lists, hash )) continue;
+        import_data_dir_cert( key, certs_key, cached, kept, cert );
+    }
+    if (!old_root_list) apply_root_lists( key, certs_key, props_key, cached, root_lists, kept );
+    remove_data_dir_certs( key, certs_key, import_key, cached, kept );
+    if (!old_root_list)
+    {
+        remove_data_dir_props( key, props_key, cached, kept );
+        sync_auth_roots( root_lists );
+    }
+    import_disallowed_lists( ctls_key, disallowed, !old_disallowed_list );
+    RegSetValueExW( data_key, L"Stamp", 0, REG_BINARY, stamp, sizeof(stamp) );
+
+done:
+    CertCloseStore( kept, 0 );
+    CertCloseStore( shipped, 0 );
+    CertCloseStore( disallowed, 0 );
+    CertCloseStore( root_lists, 0 );
+    RegCloseKey( ctls_key );
+    RegCloseKey( props_key );
+    RegCloseKey( certs_key );
+    RegCloseKey( data_key );
     CryptMemFree( path );
 }
 
@@ -748,7 +1459,7 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
     PCCERT_CONTEXT cert;
     unsigned int existing_count = 0, new_count = 0, deleted_count = 0;
     BYTE sha1_hash[20];
-    HKEY import_key;
+    HKEY import_key, data_dir_key;
     WCHAR hash_str[20 * 2 + 1];
     DWORD value;
 
@@ -786,8 +1497,9 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
         sync_host_cert( cached, prov, params.buffer, needed, &existing_count, &new_count );
     }
     CryptMemFree( params.buffer );
-    sync_data_dir_certs( cached, prov, &existing_count, &new_count );
-    CryptReleaseContext( prov, 0 );
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Wine\\DataDirCertificates\\Certificates", 0, KEY_READ,
+                       &data_dir_key ))
+        data_dir_key = NULL;
 
     cert = NULL;
     while ((cert = CertEnumCertificatesInStore( cached, cert )))
@@ -802,6 +1514,11 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
             TRACE( "key %s is not imported, not deleting.\n", debugstr_w(hash_str) );
             continue;
         }
+        if (data_dir_key && !RegQueryValueExW( data_dir_key, hash_str, NULL, NULL, NULL, NULL ))
+        {
+            TRACE( "key %s is in the data directory, not deleting.\n", debugstr_w(hash_str) );
+            continue;
+        }
         ++deleted_count;
         CRYPT_RegDeleteFromReg( key, sha1_hash );
         RegDeleteValueW( import_key, hash_str );
@@ -814,6 +1531,9 @@ static void sync_trusted_roots_from_known_locations( HKEY key, HCERTSTORE cached
     if (new_count)
         check_and_store_certs( cached, key, import_key );
 
+    RegCloseKey( data_dir_key );
+    sync_data_dir_certs( key, cached, prov, import_key );
+    CryptReleaseContext( prov, 0 );
     RegCloseKey( import_key );
     TRACE( "existing %u, deleted %u, new %u.\n", existing_count, deleted_count, new_count );
 }
