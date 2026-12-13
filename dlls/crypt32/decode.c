@@ -2195,7 +2195,7 @@ static BOOL CRYPT_AsnDecodeCTLEntry(const BYTE *pbEncoded, DWORD cbEncoded,
        offsetof(CTL_ENTRY, SubjectIdentifier.pbData), 0 },
      { ASN_CONSTRUCTOR | ASN_SETOF, offsetof(CTL_ENTRY, cAttribute),
        CRYPT_AsnDecodeCTLEntryAttributes,
-       FINALMEMBERSIZE(CTL_ENTRY, cAttribute), FALSE, TRUE,
+       FINALMEMBERSIZE(CTL_ENTRY, cAttribute), TRUE, TRUE,
        offsetof(CTL_ENTRY, rgAttribute), 0 },
     };
     BOOL ret = TRUE;
