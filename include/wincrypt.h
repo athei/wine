@@ -3101,6 +3101,9 @@ typedef struct _CTL_FIND_SUBJECT_PARA
 #define szOID_KP_DOCUMENT_SIGNING            "1.3.6.1.4.1.311.10.3.12"
 #define szOID_KP_LIFETIME_SIGNING            "1.3.6.1.4.1.311.10.3.13"
 #define szOID_KP_MOBILE_DEVICE_SOFTWARE      "1.3.6.1.4.1.311.10.3.14"
+#define szOID_DISALLOWED_LIST                "1.3.6.1.4.1.311.10.3.30"
+#define szOID_CERT_PROP_ID_PREFIX            "1.3.6.1.4.1.311.10.11."
+#define szOID_CERT_SIGNATURE_HASH_PROP_ID    "1.3.6.1.4.1.311.10.11.15"
 #define szOID_YESNO_TRUST_ATTR               "1.3.6.1.4.1.311.10.4.1"
 #ifndef szOID_DRM
 #define szOID_DRM                            "1.3.6.1.4.1.311.10.5.1"

@@ -54,6 +54,9 @@ typedef struct _CertificateChainEngine
     DWORD      dwUrlRetrievalTimeout;
     DWORD      MaximumCachedCertificates;
     DWORD      CycleDetectionModulus;
+    /* Whether hRoot is the system's Root store, which takes the roots of
+     * the shipped root list that a chain needs (CRYPT_AddAuthRoot). */
+    BOOL       system_root;
 } CertificateChainEngine;
 
 static inline void CRYPT_AddStoresToCollection(HCERTSTORE collection,
@@ -121,6 +124,7 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
 {
     CertificateChainEngine *engine;
     HCERTSTORE worldStores[4];
+    BOOL system_root = FALSE;
 
     if (root) {
         root = CertDuplicateStore(root);
@@ -130,7 +134,10 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
         else if (config->hRestrictedRoot)
             root = CertDuplicateStore(config->hRestrictedRoot);
         else
+        {
             root = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"Root");
+            system_root = TRUE;
+        }
     }
 
     if(!root)
@@ -144,6 +151,7 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
 
     engine->ref = 1;
     engine->hRoot = root;
+    engine->system_root = system_root;
     engine->hWorld = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
     worldStores[0] = CertDuplicateStore(engine->hRoot);
     worldStores[1] = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"CA");
@@ -2253,15 +2261,37 @@ static LPCSTR debugstr_filetime(LPFILETIME pTime)
     return wine_dbg_sprintf("%p (%s)", pTime, filetime_to_str(pTime));
 }
 
+/* When chain ends at no trusted root and the engine uses the system's Root
+ * store, adds the roots of the shipped root list that chain needs to the
+ * AuthRoot store, which the Root store includes, and returns whether it did.
+ * chain has been checked, so a chain that ends at a trusted root costs a test
+ * of its status. */
+static BOOL CRYPT_AddRootForChain(CertificateChainEngine *engine,
+ const CERT_SIMPLE_CHAIN *chain)
+{
+    PCCERT_CONTEXT last = chain->rgpElement[chain->cElement - 1]->pCertContext;
+    DWORD status = chain->TrustStatus.dwErrorStatus;
+
+    if (!engine->system_root ||
+     !(status & (CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN)) ||
+     CRYPT_IsSimpleChainCyclic(chain))
+        return FALSE;
+    if (!CRYPT_AddAuthRoot(last, !(status & CERT_TRUST_IS_PARTIAL_CHAIN)))
+        return FALSE;
+    CertControlStore(engine->hRoot, 0, CERT_STORE_CTRL_RESYNC, NULL);
+    return TRUE;
+}
+
 static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
  HCERTSTORE world, PCCERT_CONTEXT cert, LPFILETIME pTime, DWORD flags,
  PCERT_SIMPLE_CHAIN *ppChain)
 {
-    BOOL ret = FALSE;
+    BOOL ret = FALSE, added_root = FALSE;
     PCERT_SIMPLE_CHAIN chain;
 
     TRACE("(%p, %p, %p, %s)\n", engine, world, cert, debugstr_filetime(pTime));
 
+again:
     chain = CryptMemAlloc(sizeof(CERT_SIMPLE_CHAIN));
     if (chain)
     {
@@ -2273,6 +2303,13 @@ static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
             ret = CRYPT_BuildSimpleChain(engine, world, flags, chain);
             if (ret)
                 CRYPT_CheckSimpleChain(engine, chain, pTime);
+            if (ret && !added_root && CRYPT_AddRootForChain(engine, chain))
+            {
+                /* Build it again, with the root the Root store has now. */
+                CRYPT_FreeSimpleChain(chain);
+                added_root = TRUE;
+                goto again;
+            }
         }
         if (!ret)
         {
