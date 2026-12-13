@@ -1323,6 +1323,8 @@ HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
         ret = FALSE;
         policyStatus.dwError = TRUST_E_NOSIGNATURE;
     }
+    else if (data->pWintrustData->dwProvFlags & WTD_HASH_ONLY_FLAG)
+        ret = TRUE;
     else
     {
         DWORD i;
@@ -1330,13 +1332,18 @@ HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
         ret = TRUE;
         for (i = 0; ret && i < data->csSigners; i++)
         {
-            BYTE hash[20];
-            DWORD size = sizeof(hash);
+            PCCERT_CONTEXT cert = data->pasSigners[i].pasCertChain[0].pCert;
+            CRYPT_HASH_BLOB hash = { 0 };
 
-            /* First make sure cert isn't disallowed */
-            if ((ret = CertGetCertificateContextProperty(
-             data->pasSigners[i].pasCertChain[0].pCert,
-             CERT_SIGNATURE_HASH_PROP_ID, hash, &size)))
+            /* First make sure cert isn't disallowed. The signature hash has
+             * the size of the certificate's own hash algorithm, 32 bytes for
+             * SHA-256.
+             */
+            if (CertGetCertificateContextProperty(cert,
+             CERT_SIGNATURE_HASH_PROP_ID, NULL, &hash.cbData) &&
+             (hash.pbData = malloc(hash.cbData)) &&
+             CertGetCertificateContextProperty(cert,
+             CERT_SIGNATURE_HASH_PROP_ID, hash.pbData, &hash.cbData))
             {
                 static const WCHAR disallowedW[] =
                  { 'D','i','s','a','l','l','o','w','e','d',0 };
@@ -1348,7 +1355,7 @@ HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
                 {
                     PCCERT_CONTEXT found = CertFindCertificateInStore(
                      disallowed, X509_ASN_ENCODING, 0, CERT_FIND_SIGNATURE_HASH,
-                     hash, NULL);
+                     &hash, NULL);
 
                     if (found)
                     {
@@ -1360,6 +1367,7 @@ HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
                     CertCloseStore(disallowed, 0);
                 }
             }
+            free(hash.pbData);
             if (ret)
             {
                 CERT_CHAIN_POLICY_PARA policyPara = { sizeof(policyPara), 0 };
