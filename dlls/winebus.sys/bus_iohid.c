@@ -213,9 +213,16 @@ static NTSTATUS iohid_device_get_report_descriptor(struct unix_device *iface, BY
 {
     struct iohid_device *impl = impl_from_unix_device(iface);
     CFDataRef data = IOHIDDeviceGetProperty(impl->device, CFSTR(kIOHIDReportDescriptorKey));
-    int data_length = CFDataGetLength(data);
+    int data_length;
     const UInt8 *ptr;
 
+    if (!data || CFGetTypeID(data) != CFDataGetTypeID())
+    {
+        WARN("Device %p has no report descriptor.\n", impl->device);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    data_length = CFDataGetLength(data);
     *out_length = data_length;
     if (length < data_length)
         return STATUS_BUFFER_TOO_SMALL;
