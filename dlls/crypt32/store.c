@@ -643,6 +643,22 @@ static WINECRYPT_CERTSTORE *CRYPT_SysOpenStoreW(HCRYPTPROV hCryptProv,
                     CertCloseStore(regStore, 0);
                 }
             }
+            /* As on Windows, the Root store includes the local machine's
+             * AuthRoot store, the roots of Microsoft's root program that
+             * chains needed (CRYPT_AddAuthRoot). */
+            if (!lstrcmpiW(pvPara, L"Root") &&
+             ((dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) == CERT_SYSTEM_STORE_LOCAL_MACHINE ||
+             (dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) == CERT_SYSTEM_STORE_CURRENT_USER))
+            {
+                regStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0,
+                 (dwFlags & ~CERT_SYSTEM_STORE_LOCATION_MASK) | CERT_SYSTEM_STORE_LOCAL_MACHINE,
+                 L"AuthRoot");
+                if (regStore)
+                {
+                    CertAddStoreToCollection(store, regStore, 0, 0);
+                    CertCloseStore(regStore, 0);
+                }
+            }
             /* System store doesn't need crypto provider, so close it */
             if (hCryptProv && !(dwFlags & CERT_STORE_NO_CRYPT_RELEASE_FLAG))
                 CryptReleaseContext(hCryptProv, 0);

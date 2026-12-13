@@ -3861,6 +3861,57 @@ static void test_CryptQueryObject(void)
     ok( ctx == NULL, "got %p\n", ctx );
 }
 
+/* The Root store includes the local machine's AuthRoot store, which holds
+ * the roots of Microsoft's root program that chains needed. */
+static void test_auth_root(void)
+{
+    static const WCHAR *const root_names[] = { L"Root", L"root" };
+    PCCERT_CONTEXT cert, found;
+    HCERTSTORE store;
+    DWORD i;
+    BOOL ret;
+
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"AuthRoot");
+    ok(!!store, "Failed, err %#lx.\n", GetLastError());
+    if (!store) return;
+    ret = CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, bigCert, sizeof(bigCert),
+     CERT_STORE_ADD_NEW, &cert);
+    CertCloseStore(store, 0);
+    if (!ret && (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == E_ACCESSDENIED))
+    {
+        skip("Cannot add to the local machine's AuthRoot store.\n");
+        return;
+    }
+    ok(ret, "Failed, err %#lx.\n", GetLastError());
+    if (!ret) return;
+
+    for (i = 0; i < ARRAY_SIZE(root_names); i++)
+    {
+        store = CertOpenSystemStoreW(0, root_names[i]);
+        found = store ? CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, NULL) : NULL;
+        ok(!!found, "%s: the Root store lacks the AuthRoot certificate.\n", wine_dbgstr_w(root_names[i]));
+        CertFreeCertificateContext(found);
+        CertCloseStore(store, 0);
+    }
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root");
+    found = store ? CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, NULL) : NULL;
+    ok(!!found, "The local machine's Root store lacks the AuthRoot certificate.\n");
+    CertFreeCertificateContext(found);
+    CertCloseStore(store, 0);
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"CA");
+    found = store ? CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, NULL) : NULL;
+    ok(!found, "The CA store has the AuthRoot certificate.\n");
+    CertFreeCertificateContext(found);
+    CertCloseStore(store, 0);
+
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"AuthRoot");
+    found = store ? CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, NULL) : NULL;
+    ok(!!found, "AuthRoot lost the certificate.\n");
+    if (found) CertDeleteCertificateFromStore(found);
+    CertCloseStore(store, 0);
+    CertFreeCertificateContext(cert);
+}
+
 START_TEST(store)
 {
     /* various combinations of CertOpenStore */
@@ -3889,6 +3940,7 @@ START_TEST(store)
     testAddCertificateLink();
 
     testEmptyStore();
+    test_auth_root();
 
     test_I_UpdateStore();
     test_PFXImportCertStore();
