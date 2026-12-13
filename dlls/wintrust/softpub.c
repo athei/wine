@@ -1248,7 +1248,22 @@ HRESULT WINAPI WintrustCertificateTrust(CRYPT_PROVIDER_DATA *data)
         WTD_GENERIC_CHAIN_POLICY_CREATE_INFO createInfo;
         CERT_CHAIN_PARA chainPara;
 
+        static char oid_code_signing[] = szOID_PKIX_KP_CODE_SIGNING;
+        char *code_signing[] = { oid_code_signing };
+
         WINTRUST_CreateChainPolicyCreateInfo(data, &createInfo, &chainPara);
+        /* The signer of a file, catalog or blob signs code, so its chain must
+         * be valid for code signing. That also holds the chain to the usages
+         * its root is trusted for. */
+        if (!data->pRequestUsage && data->pWintrustData &&
+         (data->pWintrustData->dwUnionChoice == WTD_CHOICE_FILE ||
+         data->pWintrustData->dwUnionChoice == WTD_CHOICE_CATALOG ||
+         data->pWintrustData->dwUnionChoice == WTD_CHOICE_BLOB))
+        {
+            chainPara.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+            chainPara.RequestedUsage.Usage.cUsageIdentifier = 1;
+            chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = code_signing;
+        }
         err = ERROR_SUCCESS;
         for (i = 0; !err && i < data->csSigners; i++)
             err = WINTRUST_CreateChainForSigner(data, i, &createInfo,
