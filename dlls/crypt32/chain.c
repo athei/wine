@@ -3029,6 +3029,19 @@ static void find_element_with_error(PCCERT_CHAIN_CONTEXT chain, DWORD error,
             }
 }
 
+static void find_simple_chain_with_error(PCCERT_CHAIN_CONTEXT chain,
+ DWORD error, LONG *iChain)
+{
+    DWORD i;
+
+    for (i = 0; i < chain->cChain; i++)
+        if (chain->rgpChain[i]->TrustStatus.dwErrorStatus & error)
+        {
+            *iChain = i;
+            return;
+        }
+}
+
 static BOOL find_chain_first_element_with_error(PCCERT_CHAIN_CONTEXT chain, DWORD error, LONG *chain_idx,
                                                 LONG *element_idx)
 {
@@ -3072,6 +3085,17 @@ static BOOL WINAPI verify_base_policy(LPCSTR szPolicyOID,
          &pPolicyStatus->lChainIndex, &pPolicyStatus->lElementIndex);
         /* For a cyclic chain, which element is a cycle isn't meaningful */
         pPolicyStatus->lElementIndex = -1;
+    }
+    else if (pChainContext->TrustStatus.dwErrorStatus &
+     CERT_TRUST_IS_PARTIAL_CHAIN &&
+     !(checks & CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG))
+    {
+        /* The missing issuer is an error of the simple chain, no element has
+         * it, so the element index stays -1.
+         */
+        pPolicyStatus->dwError = CERT_E_CHAINING;
+        find_simple_chain_with_error(pChainContext,
+         CERT_TRUST_IS_PARTIAL_CHAIN, &pPolicyStatus->lChainIndex);
     }
     if (!pPolicyStatus->dwError &&
      pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT &&

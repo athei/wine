@@ -4825,6 +4825,21 @@ static const ChainPolicyCheck sslPolicyCheck[] = {
    { 0, CERT_E_UNTRUSTEDROOT, 0, 0, NULL }, NULL, 0 },
 };
 
+/* chain8's end certificate without its issuers */
+static CONST_DATA_BLOB partialChain[] = {
+ { sizeof(chain8_2), chain8_2 },
+};
+
+static const ChainPolicyCheck partialChainPolicyCheck = {
+ { ARRAY_SIZE(partialChain), partialChain },
+ { 0, CERT_E_CHAINING, 0, -1, NULL }, NULL, 0
+};
+
+static const ChainPolicyCheck ignoredPartialChainPolicyCheck = {
+ { ARRAY_SIZE(partialChain), partialChain },
+ { 0, 0, -1, -1, NULL }, NULL, 0
+};
+
 static const ChainPolicyCheck ignoredUnknownCAPolicyCheck = {
  { ARRAY_SIZE(chain0), chain0 },
  { 0, CERT_E_EXPIRED, 0, 0, NULL }, NULL, 0
@@ -5109,10 +5124,14 @@ static void check_base_policy(void)
 
     CHECK_CHAIN_POLICY_STATUS_ARRAY(CERT_CHAIN_POLICY_BASE, NULL,
      basePolicyCheck, &oct2007, NULL);
+    CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_BASE, NULL,
+     partialChainPolicyCheck, &oct2007, NULL);
     policyPara.cbSize = sizeof(policyPara);
     policyPara.dwFlags = CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG;
     CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_BASE, NULL,
      ignoredUnknownCAPolicyCheck, &oct2007, &policyPara);
+    CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_BASE, NULL,
+     ignoredPartialChainPolicyCheck, &oct2007, &policyPara);
     policyPara.dwFlags = CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG |
      CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG;
     CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_BASE, NULL,
@@ -5153,10 +5172,14 @@ static void check_authenticode_policy(void)
      */
     CHECK_CHAIN_POLICY_STATUS_ARRAY(CERT_CHAIN_POLICY_AUTHENTICODE, NULL,
      authenticodePolicyCheck, &oct2007, NULL);
+    CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_AUTHENTICODE, NULL,
+     partialChainPolicyCheck, &oct2007, NULL);
     policyPara.cbSize = sizeof(policyPara);
     policyPara.dwFlags = CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG;
     CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_AUTHENTICODE, NULL,
      ignoredUnknownCAPolicyCheck, &oct2007, &policyPara);
+    CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_AUTHENTICODE, NULL,
+     ignoredPartialChainPolicyCheck, &oct2007, &policyPara);
     epochStart.wDay = epochStart.wMonth = 1;
     epochStart.wYear = 1601;
     CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_AUTHENTICODE, NULL,
