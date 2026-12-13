@@ -437,6 +437,7 @@ static void init_shared_resource_path( const WCHAR *name, UNICODE_STRING *str )
 static HANDLE create_shared_resource_handle( D3DKMT_HANDLE local, const VkExportMemoryWin32HandleInfoKHR *info )
 {
     SECURITY_DESCRIPTOR *security = info->pAttributes ? info->pAttributes->lpSecurityDescriptor : NULL;
+    ULONG flags = OBJ_CASE_INSENSITIVE | (info->pAttributes && info->pAttributes->bInheritHandle ? OBJ_INHERIT : 0);
     WCHAR bufferW[MAX_PATH * 2];
     UNICODE_STRING name = {.Buffer = bufferW};
     OBJECT_ATTRIBUTES attr;
@@ -444,7 +445,7 @@ static HANDLE create_shared_resource_handle( D3DKMT_HANDLE local, const VkExport
     HANDLE shared;
 
     if (info->name) init_shared_resource_path( info->name, &name );
-    InitializeObjectAttributes( &attr, info->name ? &name : NULL, OBJ_CASE_INSENSITIVE, NULL, security );
+    InitializeObjectAttributes( &attr, info->name ? &name : NULL, flags, NULL, security );
 
     if (!(status = NtGdiDdDDIShareObjects( 1, &local, &attr, info->dwAccess, &shared ))) return shared;
     WARN( "Failed to share resource %#x, status %#x\n", local, status );
@@ -2644,6 +2645,7 @@ static VkResult win32u_vkQueueSubmit2KHR( VkQueue client_queue, uint32_t count, 
 static HANDLE create_shared_semaphore_handle( D3DKMT_HANDLE local, const VkExportSemaphoreWin32HandleInfoKHR *info )
 {
     SECURITY_DESCRIPTOR *security = info->pAttributes ? info->pAttributes->lpSecurityDescriptor : NULL;
+    ULONG flags = OBJ_CASE_INSENSITIVE | (info->pAttributes && info->pAttributes->bInheritHandle ? OBJ_INHERIT : 0);
     WCHAR bufferW[MAX_PATH * 2];
     UNICODE_STRING name = {.Buffer = bufferW};
     OBJECT_ATTRIBUTES attr;
@@ -2651,7 +2653,7 @@ static HANDLE create_shared_semaphore_handle( D3DKMT_HANDLE local, const VkExpor
     HANDLE shared;
 
     if (info->name) init_shared_resource_path( info->name, &name );
-    InitializeObjectAttributes( &attr, info->name ? &name : NULL, OBJ_CASE_INSENSITIVE, NULL, security );
+    InitializeObjectAttributes( &attr, info->name ? &name : NULL, flags, NULL, security );
 
     if (!(status = NtGdiDdDDIShareObjects( 1, &local, &attr, info->dwAccess, &shared ))) return shared;
     WARN( "Failed to share resource %#x, status %#x\n", local, status );
