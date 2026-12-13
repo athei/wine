@@ -2407,6 +2407,50 @@ static void test_disallowed_signer(WINTRUST_DATA *data, PCCERT_CONTEXT leaf)
     ok(status == S_OK, "Got %#lx.\n", status);
 }
 
+/* Sets the CERT_ENHKEY_USAGE_PROP_ID of root in the local machine's Root
+ * store, or removes it when usage is NULL. */
+static void set_root_usage(PCCERT_CONTEXT root, CERT_ENHKEY_USAGE *usage)
+{
+    PCCERT_CONTEXT found = NULL;
+    HCERTSTORE store;
+    BOOL ret;
+
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root");
+    if (store)
+        found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, root, NULL);
+    ok(!!found, "Root not found.\n");
+    if (found)
+    {
+        ret = CertSetEnhancedKeyUsage(found, usage);
+        ok(ret, "Failed, err %#lx.\n", GetLastError());
+        CertFreeCertificateContext(found);
+        /* Wine keeps a property set on a registry store's certificate in
+         * memory until the store is written back. */
+        ret = CertControlStore(store, CERT_STORE_CTRL_COMMIT_FORCE_FLAG, CERT_STORE_CTRL_COMMIT, NULL);
+        ok(ret, "Failed, err %#lx.\n", GetLastError());
+    }
+    if (store)
+        CertCloseStore(store, 0);
+}
+
+/* Authenticode requests the code signing usage, so a root that is trusted
+ * for other usages only, as Microsoft's root list limits its roots, does not
+ * validate the signer. */
+static void test_root_usage(WINTRUST_DATA *data, PCCERT_CONTEXT root)
+{
+    static char oid_server_auth[] = szOID_PKIX_KP_SERVER_AUTH;
+    char *server_auth[] = { oid_server_auth };
+    CERT_ENHKEY_USAGE usage = { 1, server_auth };
+    LONG status;
+
+    set_root_usage(root, &usage);
+    status = verify_file(data);
+    ok(status == CERT_E_WRONG_USAGE, "Got %#lx.\n", status);
+    set_root_usage(root, NULL);
+    status = verify_file(data);
+    ok(status == S_OK, "Got %#lx.\n", status);
+}
+
 static void test_rfc3161_timestamp(void)
 {
     static GUID WVTPolicyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
@@ -2494,6 +2538,7 @@ static void test_rfc3161_timestamp(void)
         ok(status == S_OK, "Got %#lx.\n", status);
 
         test_disallowed_signer(&data, leaf);
+        test_root_usage(&data, root);
 
         store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root");
         found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, root, NULL);
