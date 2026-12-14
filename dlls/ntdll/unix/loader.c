@@ -1259,6 +1259,228 @@ static NTSTATUS unwind_builtin_dll( void *args )
 
 #endif /* SO_DLLS_SUPPORTED */
 
+static ULONG_PTR find_named_export( HMODULE module, const IMAGE_EXPORT_DIRECTORY *exports, const char *name );
+static inline void *get_rva( void *module, ULONG addr );
+
+#define STEAMCLIENT_JUMP_SIZE_X64 12
+#define STEAMCLIENT_JUMP_SIZE_X86 7
+
+struct steamclient_code_range
+{
+    void  *base;
+    SIZE_T size;
+    ULONG  old_prot;
+};
+
+struct steamclient_redirect
+{
+    HMODULE src_mod;
+    HMODULE tgt_mod;
+    const IMAGE_EXPORT_DIRECTORY *src_exp;
+    const IMAGE_EXPORT_DIRECTORY *tgt_exp;
+    ULONG src_exp_size;
+    ULONG tgt_exp_size;
+    BOOL x64;
+    struct steamclient_code_range code[8];
+    unsigned int code_count;
+};
+
+static void steamclient_write_jump_x64(void *src_addr, ULONGLONG tgt_addr)
+{
+    static const char mov[] = {0x48, 0xb8};
+    static const char jmp[] = {0xff, 0xe0};
+    memcpy(src_addr, mov, sizeof(mov));
+    memcpy((char *)src_addr + sizeof(mov), &tgt_addr, sizeof(tgt_addr));
+    memcpy((char *)src_addr + sizeof(mov) + sizeof(tgt_addr), jmp, sizeof(jmp));
+}
+
+static void steamclient_write_jump_x86(void *src_addr, ULONG tgt_addr)
+{
+    static const char mov[] = {0xb8};
+    static const char jmp[] = {0xff, 0xe0};
+    memcpy(src_addr, mov, sizeof(mov));
+    memcpy((char *)src_addr + sizeof(mov), &tgt_addr, sizeof(tgt_addr));
+    memcpy((char *)src_addr + sizeof(mov) + sizeof(tgt_addr), jmp, sizeof(jmp));
+}
+
+/* The code is made writable while the jumps are written and given its protection back
+ * afterwards, through the same calls as any other protection change: a page is never
+ * writable and executable at once, which aarch64 macOS does not allow either. */
+static void steamclient_unprotect_code( struct steamclient_redirect *r, const IMAGE_NT_HEADERS *nt )
+{
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION( nt );
+    unsigned int i;
+
+    for (i = 0; i < nt->FileHeader.NumberOfSections && r->code_count < ARRAY_SIZE(r->code); i++)
+    {
+        struct steamclient_code_range *range = &r->code[r->code_count];
+        ULONG size = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+        UINT_PTR start = (UINT_PTR)r->src_mod + sec[i].VirtualAddress;
+        UINT_PTR end = (start + size + page_size - 1) & ~(page_size - 1);
+
+        if (memcmp( sec[i].Name, ".text", 5 ) || !size) continue;
+        start &= ~(page_size - 1);
+        range->base = (void *)start;
+        range->size = end - start;
+        if (NtProtectVirtualMemory( NtCurrentProcess(), &range->base, &range->size,
+                                    PAGE_READWRITE, &range->old_prot ))
+        {
+            WARN( "cannot make section %.8s of %p writable\n", sec[i].Name, r->src_mod );
+            continue;
+        }
+        r->code_count++;
+    }
+}
+
+static void steamclient_restore_code( struct steamclient_redirect *r )
+{
+    unsigned int i;
+
+    for (i = 0; i < r->code_count; i++)
+        NtProtectVirtualMemory( NtCurrentProcess(), &r->code[i].base, &r->code[i].size,
+                                r->code[i].old_prot, &r->code[i].old_prot );
+}
+
+static BOOL steamclient_code_writable( const struct steamclient_redirect *r, const void *addr, SIZE_T size )
+{
+    unsigned int i;
+
+    for (i = 0; i < r->code_count; i++)
+    {
+        const char *base = r->code[i].base;
+        if ((const char *)addr >= base && (const char *)addr + size <= base + r->code[i].size) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL steamclient_in_exports( const IMAGE_EXPORT_DIRECTORY *exports, ULONG size, const void *addr )
+{
+    return (const char *)addr >= (const char *)exports && (const char *)addr < (const char *)exports + size;
+}
+
+static void steamclient_write_jump( const struct steamclient_redirect *r, void *src_addr,
+                                    const void *tgt_addr, const char *name )
+{
+    SIZE_T size = r->x64 ? STEAMCLIENT_JUMP_SIZE_X64 : STEAMCLIENT_JUMP_SIZE_X86;
+
+    if (!steamclient_code_writable( r, src_addr, size ))
+    {
+        WARN( "%s at %p is outside the writable code, skipping\n", debugstr_a(name), src_addr );
+        return;
+    }
+    if (r->x64) steamclient_write_jump_x64( src_addr, (ULONG_PTR)tgt_addr );
+    else steamclient_write_jump_x86( src_addr, PtrToUlong(tgt_addr) );
+}
+
+static void steamclient_redirect_export( const struct steamclient_redirect *r, const char *name )
+{
+    void *src_addr, *tgt_addr;
+
+    if (!(src_addr = (void *)find_named_export( r->src_mod, r->src_exp, name ))) return;
+    if (steamclient_in_exports( r->src_exp, r->src_exp_size, src_addr ))
+    {
+        TRACE( "%s is a forwarder, skipping\n", debugstr_a(name) );
+        return;
+    }
+    if (!(tgt_addr = (void *)find_named_export( r->tgt_mod, r->tgt_exp, name ))) return;
+    if (steamclient_in_exports( r->tgt_exp, r->tgt_exp_size, tgt_addr ))
+    {
+        TRACE( "%s is a forwarder in %p, skipping\n", debugstr_a(name), r->tgt_mod );
+        return;
+    }
+    steamclient_write_jump( r, src_addr, tgt_addr, name );
+}
+
+/* AddressOfEntryPoint has the same offset in PE32 and PE32+ headers. */
+static void steamclient_redirect_entry( const struct steamclient_redirect *r, const IMAGE_NT_HEADERS *src_nt,
+                                        const IMAGE_NT_HEADERS *tgt_nt )
+{
+    if (!src_nt->OptionalHeader.AddressOfEntryPoint || !tgt_nt->OptionalHeader.AddressOfEntryPoint)
+    {
+        TRACE( "no entry point in %p or %p, skipping\n", r->src_mod, r->tgt_mod );
+        return;
+    }
+    steamclient_write_jump( r, get_rva( r->src_mod, src_nt->OptionalHeader.AddressOfEntryPoint ),
+                            get_rva( r->tgt_mod, tgt_nt->OptionalHeader.AddressOfEntryPoint ), "entry point" );
+}
+
+/* Returns a data directory only if the header lists it and it lies within SizeOfImage. */
+static const void *steamclient_data_dir( HMODULE module, const IMAGE_NT_HEADERS *nt, ULONG dir, ULONG *size )
+{
+    const IMAGE_DATA_DIRECTORY *data;
+    ULONG image_size;
+
+    switch (nt->OptionalHeader.Magic)
+    {
+    case IMAGE_NT_OPTIONAL_HDR64_MAGIC:
+        if (dir >= ((const IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.NumberOfRvaAndSizes) return NULL;
+        data = &((const IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.DataDirectory[dir];
+        image_size = ((const IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.SizeOfImage;
+        break;
+    case IMAGE_NT_OPTIONAL_HDR32_MAGIC:
+        if (dir >= ((const IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.NumberOfRvaAndSizes) return NULL;
+        data = &((const IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.DataDirectory[dir];
+        image_size = ((const IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.SizeOfImage;
+        break;
+    default:
+        return NULL;
+    }
+    if (!data->VirtualAddress || !data->Size) return NULL;
+    if (data->VirtualAddress >= image_size || data->Size > image_size - data->VirtualAddress) return NULL;
+    *size = data->Size;
+    return get_rva( module, data->VirtualAddress );
+}
+
+/* ARM64EC and ARM64X images report AMD64 in an ARM64EC process but carry CHPE metadata. */
+static BOOL steamclient_has_arm64_code( HMODULE module, const IMAGE_NT_HEADERS *nt )
+{
+    const IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg;
+    ULONG size;
+
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 && nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
+        return TRUE;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return FALSE;
+    if (!(cfg = steamclient_data_dir( module, nt, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size ))) return FALSE;
+    if (size > cfg->Size) size = cfg->Size;
+    if (size < offsetof( IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer ) + sizeof(cfg->CHPEMetadataPointer))
+        return FALSE;
+    return cfg->CHPEMetadataPointer != 0;
+}
+
+static NTSTATUS steamclient_setup_trampolines( void *args )
+{
+    struct steamclient_setup_trampolines_params *params = args;
+    struct steamclient_redirect r = { .src_mod = params->src_mod, .tgt_mod = params->tgt_mod };
+    const IMAGE_NT_HEADERS *src_nt = get_rva( r.src_mod, ((IMAGE_DOS_HEADER *)r.src_mod)->e_lfanew );
+    const IMAGE_NT_HEADERS *tgt_nt = get_rva( r.tgt_mod, ((IMAGE_DOS_HEADER *)r.tgt_mod)->e_lfanew );
+    const DWORD *names;
+    DWORD i;
+
+    if (steamclient_has_arm64_code( r.src_mod, src_nt )) return STATUS_NOT_SUPPORTED;
+    if (!(r.src_exp = steamclient_data_dir( r.src_mod, src_nt, IMAGE_FILE_EXPORT_DIRECTORY, &r.src_exp_size )) ||
+        !(r.tgt_exp = steamclient_data_dir( r.tgt_mod, tgt_nt, IMAGE_FILE_EXPORT_DIRECTORY, &r.tgt_exp_size )))
+    {
+        WARN( "no export directory in %p or %p\n", r.src_mod, r.tgt_mod );
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    r.x64 = src_nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+
+    steamclient_unprotect_code( &r, src_nt );
+    if (!r.code_count)
+    {
+        WARN( "no writable code in %p\n", r.src_mod );
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    names = get_rva( r.src_mod, r.src_exp->AddressOfNames );
+    for (i = 0; i < r.src_exp->NumberOfNames; i++)
+        if (names[i]) steamclient_redirect_export( &r, get_rva( r.src_mod, names[i] ));
+    steamclient_redirect_entry( &r, src_nt, tgt_nt );
+
+    steamclient_restore_code( &r );
+    return STATUS_SUCCESS;
+}
+
 
 static const unixlib_entry_t unix_call_funcs[] =
 {
@@ -1270,6 +1492,7 @@ static const unixlib_entry_t unix_call_funcs[] =
     unixcall_wine_server_handle_to_fd,
     unixcall_wine_spawnvp,
     system_time_precise,
+    steamclient_setup_trampolines,
 };
 
 
@@ -1277,6 +1500,19 @@ static const unixlib_entry_t unix_call_funcs[] =
 
 static NTSTATUS wow64_load_so_dll( void *args ) { return STATUS_INVALID_IMAGE_FORMAT; }
 static NTSTATUS wow64_unwind_builtin_dll( void *args ) { return STATUS_UNSUCCESSFUL; }
+
+static NTSTATUS wow64_steamclient_setup_trampolines( void *args )
+{
+    struct
+    {
+        ULONG src_mod;
+        ULONG tgt_mod;
+    } const *params32 = args;
+    struct steamclient_setup_trampolines_params params;
+    params.src_mod = (HMODULE)(UINT_PTR)params32->src_mod;
+    params.tgt_mod = (HMODULE)(UINT_PTR)params32->tgt_mod;
+    return steamclient_setup_trampolines( &params );
+}
 
 const unixlib_entry_t unix_call_wow64_funcs[] =
 {
@@ -1288,6 +1524,7 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
     wow64_wine_server_handle_to_fd,
     wow64_wine_spawnvp,
     system_time_precise,
+    wow64_steamclient_setup_trampolines,
 };
 
 #endif  /* _WIN64 */
