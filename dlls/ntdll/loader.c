@@ -1131,6 +1131,9 @@ void * WINAPI RtlFindExportedRoutineByName( HMODULE module, const char *name )
     return proc;
 }
 
+/* lsteamclient.dll, loaded and pinned for the first steamclient */
+static HMODULE lsteamclient;
+
 
 /*************************************************************************
  *		import_dll
@@ -1165,6 +1168,14 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
         WARN( "Skipping unused import %s\n", name );
         *pwm = NULL;
         return TRUE;
+    }
+
+    if ((wm->ldr.Flags & LDR_DONT_CALL_DLLMAIN) &&
+        (!_stricmp( name, "tier0_s64.dll" ) || !_stricmp( name, "vstdlib_s64.dll" )))
+    {
+        TRACE( "%s -> ntdll.\n", name );
+        name = "ntdll.dll";
+        len = strlen( name );
     }
 
     status = build_import_name( wm, buffer, name, len );
@@ -1679,7 +1690,7 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
 
     /* Skip calls for modules loaded with special load flags */
 
-    if (wm->ldr.Flags & LDR_DONT_RESOLVE_REFS) return STATUS_SUCCESS;
+    if (wm->ldr.Flags & (LDR_DONT_RESOLVE_REFS | LDR_DONT_CALL_DLLMAIN)) return STATUS_SUCCESS;
     if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, reason );
     if (!entry) return STATUS_SUCCESS;
 
@@ -2244,6 +2255,111 @@ done:
 }
 
 
+static BOOL is_steamclient( const UNICODE_STRING *name, BOOL *is_steamclient32 )
+{
+    static const UNICODE_STRING steamclient32 = RTL_CONSTANT_STRING( L"steamclient.dll" );
+    static const UNICODE_STRING others[] =
+    {
+        RTL_CONSTANT_STRING( L"steamclient64.dll" ),
+        RTL_CONSTANT_STRING( L"gameoverlayrenderer.dll" ),
+        RTL_CONSTANT_STRING( L"gameoverlayrenderer64.dll" ),
+    };
+    unsigned int i;
+
+    if ((*is_steamclient32 = RtlEqualUnicodeString( name, &steamclient32, TRUE ))) return TRUE;
+    for (i = 0; i < ARRAY_SIZE(others); i++)
+        if (RtlEqualUnicodeString( name, &others[i], TRUE )) return TRUE;
+    return FALSE;
+}
+
+
+static void restore_steamclient_image_base( const UNICODE_STRING *nt_name, void *module, IMAGE_NT_HEADERS *nt )
+{
+    OBJECT_ATTRIBUTES attr;
+    void *addr = module;
+    SIZE_T size = 0x1000;
+    LARGE_INTEGER offset;
+    IO_STATUS_BLOCK io;
+    DWORD protect_old;
+    NTSTATUS status;
+    HANDLE file;
+
+    memset( &attr, 0, sizeof(attr) );
+    attr.Length = sizeof(attr);
+    attr.Attributes = OBJ_CASE_INSENSITIVE;
+    attr.ObjectName = (UNICODE_STRING *)nt_name;
+    if ((status = NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io,
+                              FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE )))
+    {
+        WARN( "cannot open %s, status %#lx.\n", debugstr_us(nt_name), status );
+        return;
+    }
+    if ((status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &protect_old )))
+    {
+        WARN( "cannot make the header of %p writable, status %#lx.\n", module, status );
+        NtClose( file );
+        return;
+    }
+    offset.QuadPart = (ULONG_PTR)&nt->OptionalHeader.ImageBase - (ULONG_PTR)module;
+    if ((status = NtReadFile( file, 0, NULL, NULL, &io, &nt->OptionalHeader.ImageBase,
+                              sizeof(nt->OptionalHeader.ImageBase), &offset, NULL )))
+        WARN( "cannot read the ImageBase of %s, status %#lx.\n", debugstr_us(nt_name), status );
+    NtClose( file );
+    TRACE( "steamclient ImageBase %#Ix.\n", (ULONG_PTR)nt->OptionalHeader.ImageBase );
+    NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, protect_old, &protect_old );
+}
+
+
+/*************************************************************************
+ *		redirect_steamclient
+ *
+ * Make the exports and the entry point of Valve's steamclient jump to lsteamclient.dll.
+ */
+static void redirect_steamclient( LPCWSTR load_path, const UNICODE_STRING *nt_name, WINE_MODREF *wm,
+                                  IMAGE_NT_HEADERS *nt, SIZE_T map_size, DWORD *flags )
+{
+    static const UNICODE_STRING lsteamclient_name = RTL_CONSTANT_STRING( L"lsteamclient.dll" );
+    struct steamclient_setup_trampolines_params params;
+    BOOL is_steamclient32;
+    HMODULE target;
+    NTSTATUS status;
+
+    if (!is_steamclient( &wm->ldr.BaseDllName, &is_steamclient32 )) return;
+    if (!lsteamclient)
+    {
+        if (LdrLoadDll( load_path, 0, &lsteamclient_name, &target )) return;
+        LdrAddRefDll( LDR_ADDREF_DLL_PIN, target );
+        lsteamclient = target;
+    }
+
+    params.src_mod = wm->ldr.DllBase;
+    params.tgt_mod = lsteamclient;
+    if ((status = WINE_UNIX_CALL( unix_steamclient_setup_trampolines, &params )))
+    {
+        if (status == STATUS_NOT_SUPPORTED)
+            ERR( "%s contains ARM64 code, which the redirect to lsteamclient does not support; loading it as it is.\n",
+                 debugstr_w(wm->ldr.BaseDllName.Buffer) );
+        else
+            WARN( "cannot redirect %s to lsteamclient, status %#lx.\n",
+                  debugstr_w(wm->ldr.BaseDllName.Buffer), status );
+        return;
+    }
+    NtFlushInstructionCache( NtCurrentProcess(), wm->ldr.DllBase, map_size );
+
+    if (is_steamclient32)
+    {
+        wm->ldr.Flags |= LDR_DONT_RESOLVE_REFS;
+        *flags |= LDR_DONT_RESOLVE_REFS;
+        restore_steamclient_image_base( nt_name, wm->ldr.DllBase, nt );
+    }
+    else
+    {
+        wm->ldr.Flags |= LDR_DONT_CALL_DLLMAIN;
+    }
+}
+
+
 /*************************************************************************
  *		build_module
  *
@@ -2280,6 +2396,8 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
     wm->system = system;
 
     update_load_config( *module );
+
+    redirect_steamclient( load_path, nt_name, wm, nt, map_size, &flags );
 
     /* fixup imports */
 
