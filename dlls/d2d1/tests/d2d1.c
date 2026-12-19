@@ -11012,7 +11012,8 @@ static void test_max_bitmap_size(BOOL d3d11)
             size.height = 1;
             hr = ID2D1RenderTarget_CreateBitmap(rt, size, NULL, 0, &bitmap_desc, &bitmap);
             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
-            ID2D1Bitmap_Release(bitmap);
+            if (SUCCEEDED(hr))
+                ID2D1Bitmap_Release(bitmap);
 
             ID2D1RenderTarget_Release(rt);
 
