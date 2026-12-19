@@ -307,6 +307,7 @@ static LCID user_lcid;
 static LCID user_ui_lcid;
 static HKEY intl_key;
 static HKEY nls_key;
+static HKEY sort_ids_key;
 static HKEY tz_key;
 static const NLS_LOCALE_LCID_INDEX *lcids_index;
 static const NLS_LOCALE_LCNAME_INDEX *lcnames_index;
@@ -715,7 +716,6 @@ static const struct sortguid *get_language_sort( const WCHAR *name )
     UNICODE_STRING str;
     LCID lcid;
     GUID guid;
-    HKEY key = 0;
     DWORD size, type;
 
     if (name == LOCALE_NAME_USER_DEFAULT)
@@ -739,12 +739,12 @@ static const struct sortguid *get_language_sort( const WCHAR *name )
     lcid = entry->id;
     name = locale_strings + entry->name + 1;
     locale = get_locale_data( entry->idx );
-    if (!RegOpenKeyExW( nls_key, L"Sorting\\Ids", 0, KEY_READ, &key ))
+    if (sort_ids_key)
     {
         for (;;)
         {
             size = sizeof(guidstr);
-            if (!RegQueryValueExW( key, name, NULL, &type, (BYTE *)guidstr, &size ) && type == REG_SZ)
+            if (!RegQueryValueExW( sort_ids_key, name, NULL, &type, (BYTE *)guidstr, &size ) && type == REG_SZ)
             {
                 RtlInitUnicodeString( &str, guidstr );
                 if (!RtlGUIDFromString( &str, &guid )) ret = find_sortguid( &guid );
@@ -754,7 +754,6 @@ static const struct sortguid *get_language_sort( const WCHAR *name )
             name = locale_strings + (SORTIDFROMLCID( lcid ) ? locale->sname : locale->sparent) + 1;
             if (!(locale = get_locale_by_name( name, &lcid ))) break;
         }
-        RegCloseKey( key );
     }
     if (!ret) ret = &sort.guids[0];
     locale_sorts[entry - lcnames_index] = ret;
@@ -2024,6 +2023,10 @@ void init_locale( HMODULE module )
 
     RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\Nls",
                      0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &nls_key, NULL );
+    /* Opened here, before any program code runs: a program that hooks NtOpenKeyEx and
+     * compares names in its hook would otherwise reenter get_language_sort() endlessly. */
+    RegCreateKeyExW( nls_key, L"Sorting\\Ids", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_READ, NULL,
+                     &sort_ids_key, NULL );
     RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
                      0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &tz_key, NULL );
     RegCreateKeyExW( HKEY_CURRENT_USER, L"Control Panel\\International",
