@@ -410,6 +410,71 @@ static void test_loadlibraryshim(void)
         FreeLibrary(hdll);
 }
 
+/* A program that finds a .NET 1.x or 2.0 runtime in EnumerateInstalledRuntimes()
+ * loads fusion.dll through LoadLibraryShim() without a version, as the DirectX
+ * redistributable does before it installs Managed DirectX. */
+static void test_loadlibraryshim_installed(void)
+{
+    ICLRMetaHost *metahost;
+    ICLRRuntimeInfo *info;
+    IEnumUnknown *runtime_enum;
+    IUnknown *unk;
+    WCHAR version[MAX_PATH];
+    BOOL any = FALSE, legacy = FALSE;
+    HMODULE hdll;
+    DWORD size;
+    HRESULT hr;
+
+    hr = pCLRCreateInstance(&CLSID_CLRMetaHost, &IID_ICLRMetaHost, (void **)&metahost);
+    if (hr == E_NOTIMPL)
+    {
+        win_skip("CLRCreateInstance not implemented\n");
+        return;
+    }
+    ok(hr == S_OK, "CLRCreateInstance failed, hr=%#lx\n", hr);
+    if (FAILED(hr))
+        return;
+
+    hr = ICLRMetaHost_EnumerateInstalledRuntimes(metahost, &runtime_enum);
+    ok(hr == S_OK, "EnumerateInstalledRuntimes failed, hr=%#lx\n", hr);
+    if (SUCCEEDED(hr))
+    {
+        while (IEnumUnknown_Next(runtime_enum, 1, &unk, NULL) == S_OK)
+        {
+            any = TRUE;
+            hr = IUnknown_QueryInterface(unk, &IID_ICLRRuntimeInfo, (void **)&info);
+            ok(hr == S_OK, "QueryInterface failed, hr=%#lx\n", hr);
+            if (SUCCEEDED(hr))
+            {
+                size = ARRAY_SIZE(version);
+                hr = ICLRRuntimeInfo_GetVersionString(info, version, &size);
+                ok(hr == S_OK, "GetVersionString failed, hr=%#lx\n", hr);
+                if (SUCCEEDED(hr) && (!wcsncmp(version, L"v1.", 3) || !wcsncmp(version, L"v2.", 3)))
+                    legacy = TRUE;
+                ICLRRuntimeInfo_Release(info);
+            }
+            IUnknown_Release(unk);
+        }
+        IEnumUnknown_Release(runtime_enum);
+    }
+    ICLRMetaHost_Release(metahost);
+
+    hr = pLoadLibraryShim(L"fusion.dll", NULL, NULL, &hdll);
+    if (legacy)
+        ok(hr == S_OK, "LoadLibraryShim failed with a legacy runtime installed, hr=%#lx\n", hr);
+    else if (!any)
+        ok(hr == E_HANDLE, "LoadLibraryShim returned %#lx without a runtime installed\n", hr);
+    if (SUCCEEDED(hr))
+        FreeLibrary(hdll);
+
+    if (!any)
+    {
+        size = 0;
+        hr = pGetCORVersion(version, ARRAY_SIZE(version), &size);
+        ok(hr == CLR_E_SHIM_RUNTIME, "GetCORVersion returned %#lx without a runtime installed\n", hr);
+    }
+}
+
 static const char xmldata[] =
     "<?xml version=\"1.0\" ?>\n"
     "<!DOCTYPE Config>\n"
@@ -910,6 +975,7 @@ START_TEST(mscoree)
 
     test_versioninfo();
     test_loadlibraryshim();
+    test_loadlibraryshim_installed();
     test_createconfigstream();
     test_createinstance();
 
