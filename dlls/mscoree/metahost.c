@@ -872,11 +872,21 @@ BOOL get_mono_path(LPWSTR path, BOOL skip_local)
         get_mono_path_unix(L"\\\\?\\unix/opt/wine/mono", path);
 }
 
+/* The runtimes are installed when the install root is set, as .NET Framework
+ * and the Wine Mono support package do, or when Wine Mono can be loaded. */
+BOOL runtimes_installed(void)
+{
+    WCHAR path[MAX_PATH];
+
+    return get_install_root(path) || get_mono_path(path, FALSE);
+}
+
 struct InstalledRuntimeEnum
 {
     IEnumUnknown IEnumUnknown_iface;
     LONG ref;
     ULONG pos;
+    ULONG count;
 };
 
 static const struct IEnumUnknownVtbl InstalledRuntimeEnum_Vtbl;
@@ -944,7 +954,7 @@ static HRESULT WINAPI InstalledRuntimeEnum_Next(IEnumUnknown *iface, ULONG celt,
 
     while (num_fetched < celt)
     {
-        if (This->pos >= NUM_RUNTIMES)
+        if (This->pos >= This->count)
         {
             hr = S_FALSE;
             break;
@@ -972,7 +982,7 @@ static HRESULT WINAPI InstalledRuntimeEnum_Skip(IEnumUnknown *iface, ULONG celt)
 
     while (num_fetched < celt)
     {
-        if (This->pos >= NUM_RUNTIMES)
+        if (This->pos >= This->count)
         {
             hr = S_FALSE;
             break;
@@ -1009,6 +1019,7 @@ static HRESULT WINAPI InstalledRuntimeEnum_Clone(IEnumUnknown *iface, IEnumUnkno
     new_enum->IEnumUnknown_iface.lpVtbl = &InstalledRuntimeEnum_Vtbl;
     new_enum->ref = 1;
     new_enum->pos = This->pos;
+    new_enum->count = This->count;
 
     *ppenum = &new_enum->IEnumUnknown_iface;
 
@@ -1187,6 +1198,7 @@ static HRESULT WINAPI CLRMetaHost_EnumerateInstalledRuntimes(ICLRMetaHost* iface
     new_enum->IEnumUnknown_iface.lpVtbl = &InstalledRuntimeEnum_Vtbl;
     new_enum->ref = 1;
     new_enum->pos = 0;
+    new_enum->count = runtimes_installed() ? NUM_RUNTIMES : 0;
 
     *ppEnumerator = &new_enum->IEnumUnknown_iface;
 
