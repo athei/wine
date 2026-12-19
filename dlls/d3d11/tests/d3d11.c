@@ -35898,7 +35898,8 @@ static void test_d3d9_sharing(void)
         IDirect3DTexture9_Release(shared9);
         goto out;
     }
-    ID3D11Texture2D_Release(shared);
+    refcount = ID3D11Texture2D_Release(shared);
+    ok(!refcount, "Texture has %lu references left.\n", refcount);
 
     memset(&desc, 0xcc, sizeof(desc));
     ID3D11Texture2D_GetDesc(shared, &desc);
@@ -36082,7 +36083,8 @@ static void test_keyed_mutex(void)
     ok(hr == WAIT_ABANDONED, "got %#lx.\n", hr);
 
     IDXGIKeyedMutex_Release(keyed_mutex2);
-    ID3D11Texture2D_Release(tex2);
+    ref = ID3D11Texture2D_Release(tex2);
+    ok(!ref, "got %ld.\n", ref);
     ref = ID3D11Device_Release(device2);
     ok(!ref, "got %ld.\n", ref);
 }
