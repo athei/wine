@@ -526,6 +526,65 @@ static void test_simple_enumerationW(void)
     ok(ret, "Failed to delete %s, error %lu.\n", debugstr_w(path), GetLastError());
 }
 
+static UINT CALLBACK overwrite_callbackA(void *context, UINT message, UINT_PTR param1, UINT_PTR param2)
+{
+    const char *target = context;
+
+    switch (message)
+    {
+    case SPFILENOTIFY_CABINETINFO:
+    case SPFILENOTIFY_FILEEXTRACTED:
+        return ERROR_SUCCESS;
+
+    case SPFILENOTIFY_FILEINCABINET:
+    {
+        FILE_IN_CABINET_INFO_A *info = (FILE_IN_CABINET_INFO_A *)param1;
+
+        strcpy(info->FullTargetName, target);
+        return FILEOP_DOIT;
+    }
+
+    default:
+        ok(0, "Unexpected message %#x.\n", message);
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+}
+
+static void test_overwrite(void)
+{
+    static const char existing[] = "a file longer than any file in the cabinet\r\n";
+    char temp[MAX_PATH], cab[MAX_PATH], target[MAX_PATH], buffer[64];
+    HANDLE file;
+    DWORD size;
+    BOOL ret;
+
+    GetTempPathA(ARRAY_SIZE(temp), temp);
+    snprintf(cab, ARRAY_SIZE(cab), "%s\\overwrite.cab", temp);
+    snprintf(target, ARRAY_SIZE(target), "%s\\overwrite.txt", temp);
+
+    create_source_fileA(cab, comp_cab_zip_multi, sizeof(comp_cab_zip_multi));
+    create_source_fileA(target, (const BYTE *)existing, strlen(existing));
+
+    /* Extract all three files to the same target. Each one replaces the one
+     * before it; the last one, "shandy", is shorter than "wine" before it. */
+    ret = SetupIterateCabinetA(cab, 0, overwrite_callbackA, target);
+    ok(ret == 1, "Got %d, error %lu.\n", ret, GetLastError());
+
+    file = CreateFileA(target, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ok(file != INVALID_HANDLE_VALUE, "Failed to open %s, error %lu.\n", debugstr_a(target), GetLastError());
+    size = GetFileSize(file, NULL);
+    ok(size == 8, "Got size %lu.\n", size);
+    ret = ReadFile(file, buffer, sizeof(buffer), &size, NULL);
+    ok(ret, "Failed to read, error %lu.\n", GetLastError());
+    ok(size == 8 && !memcmp(buffer, "sterne\r\n", 8), "Got data %s.\n", debugstr_an(buffer, size));
+    CloseHandle(file);
+
+    ret = DeleteFileA(target);
+    ok(ret, "Failed to delete %s, error %lu.\n", debugstr_a(target), GetLastError());
+    ret = DeleteFileA(cab);
+    ok(ret, "Failed to delete %s, error %lu.\n", debugstr_a(cab), GetLastError());
+}
+
 START_TEST(setupcab)
 {
     test_invalid_parametersA();
@@ -540,4 +599,5 @@ START_TEST(setupcab)
 
     test_simple_enumerationA();
     test_simple_enumerationW();
+    test_overwrite();
 }
