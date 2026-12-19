@@ -29,6 +29,7 @@
 #include <winerror.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
+#include <ncrypt.h>
 
 #include "wine/test.h"
 
@@ -4158,6 +4159,69 @@ static const BYTE asnEncodedPublicKey[] = {
 0x17,0xa9,0xcd,0x79,0x3f,0x21,0x4e,0x96,0xcb,0x0e,0xdc,0x61,0x94,0x30,0x18,0x10,
 0x6b,0xd0,0x1c,0x10,0x79,0x02,0x03,0x01,0x00,0x01 };
 
+#define check_ncrypt_key(a) check_ncrypt_key_(__LINE__, a)
+static void check_ncrypt_key_(unsigned int line, NCRYPT_KEY_HANDLE key)
+{
+    BCRYPT_PKCS1_PADDING_INFO pad = { BCRYPT_SHA256_ALGORITHM };
+    BYTE hash[32], sig[512];
+    WCHAR group[16];
+    SECURITY_STATUS status;
+    DWORD size;
+
+    size = 0;
+    status = NCryptGetProperty(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)group, sizeof(group), &size, 0);
+    ok_(__FILE__, line)(status == ERROR_SUCCESS, "NCryptGetProperty failed: %08lx\n", status);
+    if (status) return;
+    ok_(__FILE__, line)(!wcscmp(group, BCRYPT_RSA_ALGORITHM), "got algorithm group %s\n", wine_dbgstr_w(group));
+
+    memset(hash, 0x5a, sizeof(hash));
+    size = 0;
+    status = NCryptSignHash(key, &pad, hash, sizeof(hash), sig, sizeof(sig), &size, NCRYPT_PAD_PKCS1_FLAG);
+    ok_(__FILE__, line)(status == ERROR_SUCCESS, "NCryptSignHash failed: %08lx\n", status);
+    if (status) return;
+    status = NCryptVerifySignature(key, &pad, hash, sizeof(hash), sig, size, NCRYPT_PAD_PKCS1_FLAG);
+    ok_(__FILE__, line)(status == ERROR_SUCCESS, "NCryptVerifySignature failed: %08lx\n", status);
+}
+
+static void free_acquired_key(HCRYPTPROV_OR_NCRYPT_KEY_HANDLE handle, DWORD keySpec, BOOL callerFree)
+{
+    if (!callerFree) return;
+    if (keySpec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(handle);
+    else CryptReleaseContext(handle, 0);
+}
+
+/* A certificate whose key is a CryptoAPI key acquired with one of the NCrypt
+ * flags.
+ */
+static void check_acquire_capi_key(PCCERT_CONTEXT cert, DWORD flags, BOOL cached)
+{
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE handle = 0;
+    DWORD keySpec = 0xdeadbeef;
+    BOOL ret, callerFree = 0xdeadbeef;
+
+    SetLastError(0xdeadbeef);
+    ret = CryptAcquireCertificatePrivateKey(cert, flags, NULL, &handle, &keySpec, &callerFree);
+    if (flags & CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG)
+    {
+        /* Windows can open the container's key through the key storage
+         * provider. Wine cannot, and fails instead of returning the CryptoAPI
+         * provider, which the caller would take for an NCrypt key handle. */
+        ok(!ret || keySpec == CERT_NCRYPT_KEY_SPEC, "%#lx: got key spec %#lx\n", flags, keySpec);
+    }
+    else
+    {
+        ok(ret, "%#lx: CryptAcquireCertificatePrivateKey failed: %08lx\n", flags, GetLastError());
+        /* PREFER tries the key storage provider first. */
+        ok(keySpec == AT_SIGNATURE || ((flags & CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG) &&
+           keySpec == CERT_NCRYPT_KEY_SPEC), "%#lx: got key spec %#lx\n", flags, keySpec);
+    }
+    if (!ret) return;
+
+    ok(callerFree == !cached || keySpec == CERT_NCRYPT_KEY_SPEC, "%#lx: got callerFree %d\n", flags, callerFree);
+    if (keySpec == CERT_NCRYPT_KEY_SPEC) check_ncrypt_key(handle);
+    free_acquired_key(handle, keySpec, callerFree);
+}
+
 static void testAcquireCertPrivateKey(void)
 {
     BOOL ret;
@@ -4240,6 +4304,10 @@ static void testAcquireCertPrivateKey(void)
         ok(GetLastError() == ERROR_SUCCESS, "got %08lx\n", GetLastError());
         CryptReleaseContext(certCSP, 0);
 
+        check_acquire_capi_key(cert, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, FALSE);
+        check_acquire_capi_key(cert, CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG, FALSE);
+        check_acquire_capi_key(cert, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, FALSE);
+
         /* Use the key prov info's caching (there shouldn't be any) */
         SetLastError(0xdeadbeef);
         ret = CryptAcquireCertificatePrivateKey(cert,
@@ -4261,6 +4329,11 @@ static void testAcquireCertPrivateKey(void)
         ret = CertGetCertificateContextProperty(cert, CERT_KEY_CONTEXT_PROP_ID,
          &keyContext, &size);
         ok(ret, "CertGetCertificateContextProperty failed: %08lx\n", GetLastError());
+
+        /* ALLOW returns the cached CryptoAPI key, ONLY never does. */
+        check_acquire_capi_key(cert, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_CACHE_FLAG, TRUE);
+        check_acquire_capi_key(cert, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, FALSE);
+        check_acquire_capi_key(cert, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_CACHE_FLAG, TRUE);
 
         /* Remove the cached provider */
         CryptReleaseContext(keyContext.hCryptProv, 0);
@@ -4344,6 +4417,68 @@ static void testAcquireCertPrivateKey(void)
      CRYPT_DELETEKEYSET);
 
     CertFreeCertificateContext(cert);
+}
+
+static void testAcquireCertPrivateKeyNCrypt(void)
+{
+    static const DWORD ncrypt_flags[] =
+    {
+        CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG,
+        CRYPT_ACQUIRE_PREFER_NCRYPT_KEY_FLAG,
+        CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG,
+        CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_CACHE_FLAG,
+    };
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE handle;
+    NCRYPT_PROV_HANDLE prov;
+    NCRYPT_KEY_HANDLE key;
+    SECURITY_STATUS status;
+    PCCERT_CONTEXT cert;
+    DWORD keySpec, i;
+    BOOL ret, callerFree;
+
+    status = NCryptOpenStorageProvider(&prov, NULL, 0);
+    ok(status == ERROR_SUCCESS, "NCryptOpenStorageProvider failed: %08lx\n", status);
+    status = NCryptCreatePersistedKey(prov, &key, BCRYPT_RSA_ALGORITHM, NULL, 0, 0);
+    ok(status == ERROR_SUCCESS, "NCryptCreatePersistedKey failed: %08lx\n", status);
+    status = NCryptFinalizeKey(key, 0);
+    ok(status == ERROR_SUCCESS, "NCryptFinalizeKey failed: %08lx\n", status);
+
+    /* The key is the certificate's only key: it has no key provider info. The
+     * test keeps ownership of the key, which it frees after the certificate. */
+    cert = CertCreateCertificateContext(X509_ASN_ENCODING, selfSignedCert,
+     sizeof(selfSignedCert));
+    ret = CertSetCertificateContextProperty(cert, CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+     CERT_STORE_NO_CRYPT_RELEASE_FLAG, (void *)key);
+    ok(ret, "CertSetCertificateContextProperty failed: %08lx\n", GetLastError());
+
+    /* Without an NCrypt flag only a CryptoAPI key is acquired. */
+    SetLastError(0xdeadbeef);
+    ret = CryptAcquireCertificatePrivateKey(cert, 0, NULL, &handle, &keySpec, &callerFree);
+    ok(!ret, "CryptAcquireCertificatePrivateKey succeeded\n");
+    SetLastError(0xdeadbeef);
+    ret = CryptAcquireCertificatePrivateKey(cert, CRYPT_ACQUIRE_CACHE_FLAG, NULL, &handle, &keySpec,
+     &callerFree);
+    ok(!ret, "CryptAcquireCertificatePrivateKey succeeded\n");
+
+    for (i = 0; i < ARRAY_SIZE(ncrypt_flags); i++)
+    {
+        handle = 0;
+        keySpec = 0xdeadbeef;
+        callerFree = 0xdeadbeef;
+        SetLastError(0xdeadbeef);
+        ret = CryptAcquireCertificatePrivateKey(cert, ncrypt_flags[i], NULL, &handle, &keySpec, &callerFree);
+        ok(ret, "%#lx: CryptAcquireCertificatePrivateKey failed: %08lx\n", ncrypt_flags[i], GetLastError());
+        if (!ret) continue;
+        ok(handle == key, "%#lx: got handle %#Ix, expected %#Ix\n", ncrypt_flags[i], handle, key);
+        ok(keySpec == CERT_NCRYPT_KEY_SPEC, "%#lx: got key spec %#lx\n", ncrypt_flags[i], keySpec);
+        ok(!callerFree, "%#lx: got callerFree %d\n", ncrypt_flags[i], callerFree);
+        check_ncrypt_key(handle);
+        free_acquired_key(handle, keySpec, callerFree);
+    }
+
+    CertFreeCertificateContext(cert);
+    NCryptFreeObject(key);
+    NCryptFreeObject(prov);
 }
 
 static void testGetPublicKeyLength(void)
@@ -4706,6 +4841,7 @@ START_TEST(cert)
     testVerifySubjectCert();
     testVerifyRevocation();
     testAcquireCertPrivateKey();
+    testAcquireCertPrivateKeyNCrypt();
     testGetPublicKeyLength();
     testIsRDNAttrsInCertificateName();
     test_VerifySignature();
