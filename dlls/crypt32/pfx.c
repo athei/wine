@@ -31,13 +31,86 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(crypt);
 
+static void reverse_bytes( const BYTE *src, BYTE *dst, DWORD len )
+{
+    DWORD i;
+    for (i = 0; i < len; i++) dst[i] = src[len - i - 1];
+}
+
+/* Converts a CryptoAPI RSA PRIVATEKEYBLOB to a BCRYPT_RSAFULLPRIVATE_BLOB. */
+static BYTE *capi_to_bcrypt_rsa_blob( const BYTE *capi_blob, DWORD *out_size )
+{
+    const BLOBHEADER *hdr = (const BLOBHEADER *)capi_blob;
+    const RSAPUBKEY *rsakey = (const RSAPUBKEY *)(hdr + 1);
+    DWORD bitlen = rsakey->bitlen, mod_len = bitlen / 8, prime_len = bitlen / 16, pos, out_pos;
+    BCRYPT_RSAKEY_BLOB *rsa_hdr;
+    BYTE *bcrypt_blob;
+
+    *out_size = sizeof(BCRYPT_RSAKEY_BLOB) + sizeof(rsakey->pubexp) + mod_len * 2 + prime_len * 5;
+    if (!(bcrypt_blob = CryptMemAlloc( *out_size ))) return NULL;
+
+    rsa_hdr = (BCRYPT_RSAKEY_BLOB *)bcrypt_blob;
+    rsa_hdr->Magic = BCRYPT_RSAFULLPRIVATE_MAGIC;
+    rsa_hdr->BitLength = bitlen;
+    rsa_hdr->cbPublicExp = sizeof(rsakey->pubexp);
+    rsa_hdr->cbModulus = mod_len;
+    rsa_hdr->cbPrime1 = prime_len;
+    rsa_hdr->cbPrime2 = prime_len;
+
+    out_pos = sizeof(BCRYPT_RSAKEY_BLOB);
+    /* PublicExp (big-endian). */
+    reverse_bytes( (const BYTE *)&rsakey->pubexp, bcrypt_blob + out_pos, sizeof(rsakey->pubexp) );
+    out_pos += sizeof(rsakey->pubexp);
+
+    /* CAPI data starts after BLOBHEADER + RSAPUBKEY. */
+    pos = sizeof(BLOBHEADER) + sizeof(RSAPUBKEY);
+
+    /* Modulus */
+    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, mod_len );
+    pos += mod_len; out_pos += mod_len;
+    /* Prime1 */
+    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
+    pos += prime_len; out_pos += prime_len;
+    /* Prime2 */
+    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
+    pos += prime_len; out_pos += prime_len;
+    /* Exponent1 */
+    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
+    pos += prime_len; out_pos += prime_len;
+    /* Exponent2 */
+    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
+    pos += prime_len; out_pos += prime_len;
+    /* Coefficient */
+    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
+    pos += prime_len; out_pos += prime_len;
+    /* PrivateExponent */
+    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, mod_len );
+
+    return bcrypt_blob;
+}
+
+/* Returns the private key of the PFX as a CryptoAPI PRIVATEKEYBLOB. */
+static BYTE *get_key_blob( cert_store_data_t data, DWORD *size )
+{
+    struct import_store_key_params params = { data, NULL, size };
+    BYTE *key;
+
+    if (CRYPT32_CALL( import_store_key, &params ) != STATUS_BUFFER_TOO_SMALL) return NULL;
+    if (!(params.buf = key = CryptMemAlloc( *size ))) return NULL;
+    if (CRYPT32_CALL( import_store_key, &params ))
+    {
+        CryptMemFree( key );
+        return NULL;
+    }
+    return key;
+}
+
 static HCRYPTPROV import_key( cert_store_data_t data, DWORD flags )
 {
     HCRYPTPROV prov = 0;
     HCRYPTKEY cryptkey;
     DWORD size, acquire_flags;
-    void *key;
-    struct import_store_key_params params = { data, NULL, &size };
+    BYTE *key;
     /* Use a unique container name per import. With a NULL container +
      * CRYPT_NEWKEYSET the CSP falls back to its per-user default container
      * ("<USERNAME>"), so a second PFX import overwrites the first import's
@@ -48,18 +121,17 @@ static HCRYPTPROV import_key( cert_store_data_t data, DWORD flags )
 
     if (!container) return 0;
 
-    if (CRYPT32_CALL( import_store_key, &params ) != STATUS_BUFFER_TOO_SMALL) goto done;
+    if (!(key = get_key_blob( data, &size ))) goto done;
 
     acquire_flags = (flags & CRYPT_MACHINE_KEYSET) | CRYPT_NEWKEYSET;
     if (!CryptAcquireContextW( &prov, container, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, acquire_flags ))
     {
         WARN( "CryptAcquireContextW failed %08lx\n", GetLastError() );
+        CryptMemFree( key );
         goto done;
     }
 
-    params.buf = key = CryptMemAlloc( size );
-    if (CRYPT32_CALL( import_store_key, &params ) ||
-        !CryptImportKey( prov, key, size, 0, flags & CRYPT_EXPORTABLE, &cryptkey ))
+    if (!CryptImportKey( prov, key, size, 0, flags & CRYPT_EXPORTABLE, &cryptkey ))
     {
         WARN( "CryptImportKey failed %08lx\n", GetLastError() );
         CryptReleaseContext( prov, 0 );
@@ -73,6 +145,38 @@ static HCRYPTPROV import_key( cert_store_data_t data, DWORD flags )
 done:
     CryptMemFree( container );
     return prov;
+}
+
+/* Imports the private key of the PFX into the default NCrypt key storage
+ * provider. The key is not persisted.
+ */
+static NCRYPT_KEY_HANDLE import_ncrypt_key( cert_store_data_t data )
+{
+    NCRYPT_PROV_HANDLE prov;
+    NCRYPT_KEY_HANDLE key = 0;
+    SECURITY_STATUS status;
+    BYTE *capi_blob, *blob;
+    DWORD size;
+
+    if (!(capi_blob = get_key_blob( data, &size ))) return 0;
+    blob = capi_to_bcrypt_rsa_blob( capi_blob, &size );
+    CryptMemFree( capi_blob );
+    if (!blob) return 0;
+
+    if ((status = NCryptOpenStorageProvider( &prov, NULL, 0 )))
+    {
+        WARN( "NCryptOpenStorageProvider failed %08lx\n", status );
+        CryptMemFree( blob );
+        return 0;
+    }
+    if ((status = NCryptImportKey( prov, 0, BCRYPT_RSAFULLPRIVATE_BLOB, NULL, &key, blob, size, 0 )))
+    {
+        WARN( "NCryptImportKey failed %08lx\n", status );
+        key = 0;
+    }
+    NCryptFreeObject( prov );
+    CryptMemFree( blob );
+    return key;
 }
 
 static BOOL set_key_context( const void *ctx, HCRYPTPROV prov )
@@ -152,6 +256,7 @@ HCERTSTORE WINAPI PFXImportCertStore( CRYPT_DATA_BLOB *pfx, const WCHAR *passwor
     unsigned int key_count = 0;
     HCERTSTORE store = NULL;
     HCRYPTPROV prov = 0;
+    NCRYPT_KEY_HANDLE ncrypt_key = 0;
     cert_store_data_t data = 0;
     struct open_cert_store_params open_params = { pfx, password, &data, &key_count };
     struct close_cert_store_params close_params;
@@ -166,16 +271,22 @@ HCERTSTORE WINAPI PFXImportCertStore( CRYPT_DATA_BLOB *pfx, const WCHAR *passwor
         FIXME( "flags %08lx not supported\n", flags );
         return NULL;
     }
-    if (flags & PKCS12_ALWAYS_CNG_KSP)
+    if ((flags & PKCS12_ALWAYS_CNG_KSP) && !(flags & PKCS12_NO_PERSIST_KEY))
     {
-        FIXME( "flag PKCS12_ALWAYS_CNG_KSP ignored\n" );
+        FIXME( "CNG keys are not persisted, persisting a CryptoAPI copy\n" );
     }
     if (CRYPT32_CALL( open_cert_store, &open_params )) return NULL;
 
     if (key_count)
     {
-        prov = import_key( data, flags );
-        if (!prov) goto error;
+        /* The NCrypt key lives as long as the process: every certificate
+         * context that shares it holds its handle. */
+        if ((flags & PKCS12_ALWAYS_CNG_KSP) && !(ncrypt_key = import_ncrypt_key( data ))) goto error;
+        if (!(flags & PKCS12_ALWAYS_CNG_KSP) || !(flags & PKCS12_NO_PERSIST_KEY))
+        {
+            prov = import_key( data, flags );
+            if (!prov) goto error;
+        }
     }
 
     if (!(store = CertOpenStore( CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL )))
@@ -198,6 +309,13 @@ HCERTSTORE WINAPI PFXImportCertStore( CRYPT_DATA_BLOB *pfx, const WCHAR *passwor
         if (!ctx)
         {
             WARN( "CertCreateContext failed %08lx\n", GetLastError() );
+            goto error;
+        }
+        if (ncrypt_key && !CertSetCertificateContextProperty( ctx, CERT_NCRYPT_KEY_HANDLE_PROP_ID, 0,
+                                                              (const void *)ncrypt_key ))
+        {
+            WARN( "failed to set NCrypt key handle property %08lx\n", GetLastError() );
+            CertFreeCertificateContext( ctx );
             goto error;
         }
         if (prov)
@@ -233,6 +351,7 @@ HCERTSTORE WINAPI PFXImportCertStore( CRYPT_DATA_BLOB *pfx, const WCHAR *passwor
 
 error:
     if (prov) CryptReleaseContext( prov, 0 );
+    if (ncrypt_key) NCryptFreeObject( ncrypt_key );
     CertCloseStore( store, 0 );
     close_params.data = data;
     CRYPT32_CALL( close_cert_store, &close_params );
@@ -250,20 +369,11 @@ BOOL WINAPI PFXExportCertStore( HCERTSTORE store, CRYPT_DATA_BLOB *pfx, const WC
     return PFXExportCertStoreEx( store, pfx, password, NULL, flags );
 }
 
-static void reverse_bytes( const BYTE *src, BYTE *dst, DWORD len )
-{
-    DWORD i;
-    for (i = 0; i < len; i++) dst[i] = src[len - i - 1];
-}
-
 static BYTE *export_capi_key( HCRYPTPROV prov, DWORD key_spec, DWORD *out_size )
 {
     HCRYPTKEY hkey;
-    BYTE *capi_blob = NULL, *bcrypt_blob = NULL;
-    DWORD capi_size, bitlen, mod_len, prime_len, pos, out_pos;
-    BLOBHEADER *hdr;
-    RSAPUBKEY *rsakey;
-    BCRYPT_RSAKEY_BLOB *rsa_hdr;
+    BYTE *capi_blob = NULL, *bcrypt_blob;
+    DWORD capi_size;
 
     if (!CryptGetUserKey( prov, key_spec, &hkey ))
     {
@@ -296,58 +406,7 @@ static BYTE *export_capi_key( HCRYPTPROV prov, DWORD key_spec, DWORD *out_size )
     }
     CryptDestroyKey( hkey );
 
-    hdr = (BLOBHEADER *)capi_blob;
-    rsakey = (RSAPUBKEY *)(hdr + 1);
-    bitlen = rsakey->bitlen;
-    mod_len = bitlen / 8;
-    prime_len = bitlen / 16;
-
-    /* Build BCRYPT_RSAFULLPRIVATE_BLOB. */
-    *out_size = sizeof(BCRYPT_RSAKEY_BLOB) + sizeof(rsakey->pubexp) + mod_len * 2 + prime_len * 5;
-    bcrypt_blob = CryptMemAlloc( *out_size );
-    if (!bcrypt_blob)
-    {
-        CryptMemFree( capi_blob );
-        return NULL;
-    }
-
-    rsa_hdr = (BCRYPT_RSAKEY_BLOB *)bcrypt_blob;
-    rsa_hdr->Magic = BCRYPT_RSAFULLPRIVATE_MAGIC;
-    rsa_hdr->BitLength = bitlen;
-    rsa_hdr->cbPublicExp = sizeof(rsakey->pubexp);
-    rsa_hdr->cbModulus = mod_len;
-    rsa_hdr->cbPrime1 = prime_len;
-    rsa_hdr->cbPrime2 = prime_len;
-
-    out_pos = sizeof(BCRYPT_RSAKEY_BLOB);
-    /* PublicExp (big-endian). */
-    reverse_bytes( (const BYTE *)&rsakey->pubexp, bcrypt_blob + out_pos, sizeof(rsakey->pubexp) );
-    out_pos += sizeof(rsakey->pubexp);
-
-    /* CAPI data starts after BLOBHEADER + RSAPUBKEY. */
-    pos = sizeof(BLOBHEADER) + sizeof(RSAPUBKEY);
-
-    /* Modulus */
-    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, mod_len );
-    pos += mod_len; out_pos += mod_len;
-    /* Prime1 */
-    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
-    pos += prime_len; out_pos += prime_len;
-    /* Prime2 */
-    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
-    pos += prime_len; out_pos += prime_len;
-    /* Exponent1 */
-    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
-    pos += prime_len; out_pos += prime_len;
-    /* Exponent2 */
-    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
-    pos += prime_len; out_pos += prime_len;
-    /* Coefficient */
-    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, prime_len );
-    pos += prime_len; out_pos += prime_len;
-    /* PrivateExponent */
-    reverse_bytes( capi_blob + pos, bcrypt_blob + out_pos, mod_len );
-
+    bcrypt_blob = capi_to_bcrypt_rsa_blob( capi_blob, out_size );
     CryptMemFree( capi_blob );
     return bcrypt_blob;
 }

@@ -29,6 +29,8 @@
 #include <winreg.h>
 #include <winerror.h>
 #include <wincrypt.h>
+#include <bcrypt.h>
+#include <ncrypt.h>
 
 #include "wine/test.h"
 
@@ -3414,17 +3416,70 @@ static const BYTE pfx_cert_only[] =
   0x1e, 0xc6, 0x23, 0x55, 0x02, 0x02, 0x08, 0x00
 };
 
+/* Acquires the NCrypt key of a certificate imported with
+ * PKCS12_NO_PERSIST_KEY|PKCS12_ALWAYS_CNG_KSP the way .NET does, signs with it
+ * and verifies the signature with the certificate's public key.
+ */
+static void check_pfx_ncrypt_key( const CERT_CONTEXT *cert, NCRYPT_KEY_HANDLE expect )
+{
+    BCRYPT_PKCS1_PADDING_INFO pad = { BCRYPT_SHA256_ALGORITHM };
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE handle = 0;
+    NCRYPT_KEY_HANDLE prop_handle = 0;
+    BCRYPT_KEY_HANDLE pubkey;
+    BYTE hash[32], sig[512];
+    DWORD size, keyspec = 0xdeadbeef;
+    BOOL ret, caller_free = 0xdeadbeef;
+    SECURITY_STATUS status;
+    WCHAR group[16];
+    NTSTATUS nt;
+
+    size = sizeof(prop_handle);
+    ret = CertGetCertificateContextProperty( cert, CERT_NCRYPT_KEY_HANDLE_PROP_ID, &prop_handle, &size );
+    ok( ret, "got %08lx\n", GetLastError() );
+    ok( prop_handle == expect, "got %#Ix, expected %#Ix\n", prop_handle, expect );
+
+    ret = CryptAcquireCertificatePrivateKey( cert, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, NULL, &handle, &keyspec,
+                                             &caller_free );
+    ok( ret, "CryptAcquireCertificatePrivateKey failed %08lx\n", GetLastError() );
+    if (!ret) return;
+    ok( handle == expect, "got %#Ix, expected %#Ix\n", handle, expect );
+    ok( keyspec == CERT_NCRYPT_KEY_SPEC, "got %#lx\n", keyspec );
+    ok( !caller_free, "got %d\n", caller_free );
+
+    size = 0;
+    status = NCryptGetProperty( handle, NCRYPT_ALGORITHM_GROUP_PROPERTY, (BYTE *)group, sizeof(group), &size, 0 );
+    ok( status == ERROR_SUCCESS, "NCryptGetProperty failed %08lx\n", status );
+    ok( !wcscmp( group, BCRYPT_RSA_ALGORITHM ), "got %s\n", wine_dbgstr_w(group) );
+
+    memset( hash, 0x5a, sizeof(hash) );
+    size = 0;
+    status = NCryptSignHash( handle, &pad, hash, sizeof(hash), sig, sizeof(sig), &size, NCRYPT_PAD_PKCS1_FLAG );
+    ok( status == ERROR_SUCCESS, "NCryptSignHash failed %08lx\n", status );
+    if (status) return;
+
+    ret = CryptImportPublicKeyInfoEx2( X509_ASN_ENCODING, &cert->pCertInfo->SubjectPublicKeyInfo, 0, NULL, &pubkey );
+    ok( ret, "CryptImportPublicKeyInfoEx2 failed %08lx\n", GetLastError() );
+    if (!ret) return;
+    nt = BCryptVerifySignature( pubkey, &pad, hash, sizeof(hash), sig, size, BCRYPT_PAD_PKCS1 );
+    ok( !nt, "BCryptVerifySignature failed %08lx\n", nt );
+    sig[0] ^= 1;
+    nt = BCryptVerifySignature( pubkey, &pad, hash, sizeof(hash), sig, size, BCRYPT_PAD_PKCS1 );
+    ok( nt, "modified signature verified\n" );
+    BCryptDestroyKey( pubkey );
+}
+
 static void test_PFXImportCertStore(void)
 {
     HCERTSTORE store;
     CRYPT_DATA_BLOB pfx;
-    const CERT_CONTEXT *cert;
+    const CERT_CONTEXT *cert, *dup;
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE handle;
     CERT_KEY_CONTEXT key;
     char buf[512];
     CRYPT_KEY_PROV_INFO *keyprov = (CRYPT_KEY_PROV_INFO *)buf;
     CERT_INFO *info;
-    DWORD count, size;
-    BOOL ret;
+    DWORD count, size, keyspec;
+    BOOL ret, caller_free;
 
     SetLastError( 0xdeadbeef );
     store = PFXImportCertStore( NULL, NULL, 0 );
@@ -3500,6 +3555,16 @@ static void test_PFXImportCertStore(void)
     SetLastError( 0xdeadbeef );
     ret = CertGetCertificateContextProperty( cert, CERT_KEY_PROV_INFO_PROP_ID, keyprov, &size );
     ok( !ret && GetLastError() == CRYPT_E_NOT_FOUND, "got %08lx\n", GetLastError() );
+
+    /* The key context is the only key: it is returned without CRYPT_ACQUIRE_CACHE_FLAG. */
+    handle = 0;
+    keyspec = 0xdeadbeef;
+    caller_free = 0xdeadbeef;
+    ret = CryptAcquireCertificatePrivateKey( cert, 0, NULL, &handle, &keyspec, &caller_free );
+    ok( ret, "CryptAcquireCertificatePrivateKey failed %08lx\n", GetLastError() );
+    ok( handle == key.hCryptProv, "got %#Ix, expected %#Ix\n", handle, key.hCryptProv );
+    ok( keyspec == AT_KEYEXCHANGE, "got %#lx\n", keyspec );
+    ok( !caller_free, "got %d\n", caller_free );
     CertFreeCertificateContext( cert );
     CertCloseStore( store, 0 );
 
@@ -3530,6 +3595,31 @@ static void test_PFXImportCertStore(void)
     CertFreeCertificateContext( cert );
     CertCloseStore( store, 0 );
 
+    /* PKCS12_ALWAYS_CNG_KSP: acquiring a CryptoAPI key with CRYPT_ACQUIRE_CACHE_FLAG keeps the NCrypt key */
+    store = PFXImportCertStore( &pfx, NULL, CRYPT_USER_KEYSET|PKCS12_ALWAYS_CNG_KSP );
+    ok( store != NULL, "got %lu\n", GetLastError() );
+
+    cert = CertFindCertificateInStore( store, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, NULL );
+    ok( cert != NULL, "got %08lx\n", GetLastError() );
+
+    handle = 0;
+    keyspec = 0xdeadbeef;
+    caller_free = FALSE;
+    ret = CryptAcquireCertificatePrivateKey( cert, CRYPT_ACQUIRE_CACHE_FLAG, NULL, &handle, &keyspec, &caller_free );
+    if (ret && caller_free) CryptReleaseContext( handle, 0 );
+
+    handle = 0;
+    keyspec = 0xdeadbeef;
+    caller_free = FALSE;
+    ret = CryptAcquireCertificatePrivateKey( cert, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, NULL, &handle, &keyspec,
+                                             &caller_free );
+    ok( ret, "CryptAcquireCertificatePrivateKey failed %08lx\n", GetLastError() );
+    ok( keyspec == CERT_NCRYPT_KEY_SPEC, "got %#lx\n", keyspec );
+    if (ret && caller_free) NCryptFreeObject( handle );
+
+    CertFreeCertificateContext( cert );
+    CertCloseStore( store, 0 );
+
     /* PKCS12_NO_PERSIST_KEY|PKCS12_ALWAYS_CNG_KSP */
     store = PFXImportCertStore( &pfx, NULL, PKCS12_NO_PERSIST_KEY|PKCS12_ALWAYS_CNG_KSP );
     ok( store != NULL, "got %lu\n", GetLastError() );
@@ -3537,8 +3627,24 @@ static void test_PFXImportCertStore(void)
     cert = CertFindCertificateInStore( store, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, NULL );
     ok( cert != NULL, "got %08lx\n", GetLastError() );
 
+    size = sizeof(key);
+    ret = CertGetCertificateContextProperty( cert, CERT_KEY_CONTEXT_PROP_ID, &key, &size );
+    ok( ret, "got %08lx\n", GetLastError() );
+    ok( key.hNCryptKey, "hNCryptKey not set\n" );
+    ok( key.dwKeySpec == CERT_NCRYPT_KEY_SPEC, "got %#lx\n", key.dwKeySpec );
+
+    size = sizeof(buf);
+    SetLastError( 0xdeadbeef );
+    ret = CertGetCertificateContextProperty( cert, CERT_KEY_PROV_INFO_PROP_ID, keyprov, &size );
+    ok( !ret && GetLastError() == CRYPT_E_NOT_FOUND, "got %08lx\n", GetLastError() );
+
+    /* The key stays valid in a duplicate of the store's context after the
+     * store is closed and the context is freed. */
+    dup = CertDuplicateCertificateContext( cert );
     CertFreeCertificateContext( cert );
     CertCloseStore( store, 0 );
+    check_pfx_ncrypt_key( dup, key.hNCryptKey );
+    CertFreeCertificateContext( dup );
 }
 
 static void test_PFXImportCertStore_unique_containers(void)
