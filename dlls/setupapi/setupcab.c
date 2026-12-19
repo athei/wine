@@ -200,7 +200,7 @@ static INT_PTR CDECL sc_FNNOTIFY_A(FDINOTIFICATIONTYPE fdint, PFDINOTIFICATION p
         return -1;
       }
       strcpy( phsc->most_recent_target, fici.FullTargetName );
-      return sc_cb_open(fici.FullTargetName, _O_BINARY | _O_CREAT | _O_WRONLY,  _S_IREAD | _S_IWRITE);
+      return sc_cb_open(fici.FullTargetName, _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY,  _S_IREAD | _S_IWRITE);
     } else {
       TRACE("Callback skipped file.\n");
       return 0;
