@@ -497,6 +497,31 @@ int ntdll_get_compat_capture(void)
     return compat_capture;
 }
 
+/* Whether the process has NVIDIA's extensions (compatdb's nvext), so win32u writes
+ * the driver values of an NVIDIA GPU for the display adapters: -1 unset, 0 off,
+ * 1 on. Only 1 changes anything. */
+static int compat_nvext = -1;
+
+/***********************************************************************
+ *           set_compat_nvext  (ntdll.so)
+ *
+ * Called by compatdb.so.
+ */
+DECLSPEC_EXPORT void set_compat_nvext( int value )
+{
+    compat_nvext = value;
+}
+
+/***********************************************************************
+ *           ntdll_get_compat_nvext  (ntdll.so)
+ *
+ * Read by win32u.
+ */
+int ntdll_get_compat_nvext(void)
+{
+    return compat_nvext;
+}
+
 static void set_dll_path(void)
 {
     char *p, *path = getenv( "WINEDLLPATH" );
