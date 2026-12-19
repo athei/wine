@@ -8688,6 +8688,127 @@ static void test_EnumCalendarInfoExW(void)
     }
 }
 
+static const LCID hook_lcid = MAKELCID( MAKELANGID( LANG_TURKISH, SUBLANG_DEFAULT ), SORT_DEFAULT );
+static NTSTATUS (WINAPI *orig_NtOpenKeyEx)( HANDLE *, ACCESS_MASK, const OBJECT_ATTRIBUTES *, ULONG );
+static LONG hook_calls, hook_depth, hook_max_depth;
+static int hook_lcmap_ret = -1;
+
+/* A program's hook that compares key names case-insensitively, as msvcrt's
+ * _wcsnicmp does through LCMapStringW. */
+static NTSTATUS WINAPI hook_NtOpenKeyEx( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                         ULONG options )
+{
+    WCHAR buffer[16];
+    NTSTATUS status;
+    int ret;
+
+    hook_calls++;
+    if (++hook_depth > hook_max_depth) hook_max_depth = hook_depth;
+    /* stop long before the stack overflows when the call reenters the hook */
+    if (hook_depth <= 16)
+    {
+        ret = LCMapStringW( hook_lcid, LCMAP_LOWERCASE, L"KEY", -1, buffer, ARRAY_SIZE(buffer) );
+        if (hook_depth == 1) hook_lcmap_ret = ret;
+    }
+    status = orig_NtOpenKeyEx( key, access, attr, options );
+    hook_depth--;
+    return status;
+}
+
+static void **find_import( HMODULE module, const char *dll, const char *name )
+{
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((char *)module + ((IMAGE_DOS_HEADER *)module)->e_lfanew);
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    const IMAGE_IMPORT_DESCRIPTOR *imports;
+    const IMAGE_IMPORT_BY_NAME *import;
+    const IMAGE_THUNK_DATA *names;
+    IMAGE_THUNK_DATA *thunks;
+
+    if (!rva) return NULL;
+    for (imports = (void *)((char *)module + rva); imports->Name; imports++)
+    {
+        if (!imports->OriginalFirstThunk || _stricmp( (char *)module + imports->Name, dll )) continue;
+        names = (void *)((char *)module + imports->OriginalFirstThunk);
+        thunks = (void *)((char *)module + imports->FirstThunk);
+        for (; names->u1.AddressOfData; names++, thunks++)
+        {
+            if (IMAGE_SNAP_BY_ORDINAL( names->u1.Ordinal )) continue;
+            import = (void *)((char *)module + names->u1.AddressOfData);
+            if (!strcmp( (const char *)import->Name, name )) return (void **)&thunks->u1.Function;
+        }
+    }
+    return NULL;
+}
+
+static void format_sortkey( char *buffer, const BYTE *key, int len )
+{
+    int i;
+
+    for (i = 0; i < len; i++) sprintf( buffer + 2 * i, "%02x", key[i] );
+    buffer[2 * i] = 0;
+}
+
+/* Runs in a child process, which has not used hook_lcid yet. */
+static void test_registry_hook_child( const char *expect )
+{
+    char buffer[129];
+    BYTE key[64];
+    void **entry;
+    DWORD old;
+    HKEY hkey;
+    int len;
+
+    if (!(entry = find_import( GetModuleHandleA( "kernelbase.dll" ), "ntdll.dll", "NtOpenKeyEx" )))
+    {
+        skip( "kernelbase does not import NtOpenKeyEx\n" );
+        return;
+    }
+    VirtualProtect( entry, sizeof(*entry), PAGE_READWRITE, &old );
+    orig_NtOpenKeyEx = *entry;
+    *entry = (void *)hook_NtOpenKeyEx;
+
+    /* the program opens a key of its own, and its hook uses hook_lcid for the first time */
+    if (!RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software", 0, KEY_READ, &hkey )) RegCloseKey( hkey );
+
+    *entry = (void *)orig_NtOpenKeyEx;
+    VirtualProtect( entry, sizeof(*entry), old, &old );
+
+    if (!hook_calls)
+    {
+        skip( "the NtOpenKeyEx hook was not called\n" );
+        return;
+    }
+    ok( hook_lcmap_ret == 4, "LCMapStringW in the hook returned %d\n", hook_lcmap_ret );
+    ok( hook_max_depth == 1, "the hook was reentered, depth %ld\n", hook_max_depth );
+
+    len = LCMapStringW( hook_lcid, LCMAP_SORTKEY, L"\x00e7", -1, (WCHAR *)key, sizeof(key) );
+    ok( len > 0, "LCMapStringW failed %lu\n", GetLastError() );
+    format_sortkey( buffer, key, len );
+    ok( !strcmp( buffer, expect ), "got sort key %s, expected %s\n", buffer, expect );
+}
+
+static void test_registry_hook( const char *argv0 )
+{
+    char cmdline[MAX_PATH + 160];
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    BYTE key[64], invariant_key[64];
+    int len, invariant_len;
+
+    len = LCMapStringW( hook_lcid, LCMAP_SORTKEY, L"\x00e7", -1, (WCHAR *)key, sizeof(key) );
+    ok( len > 0, "LCMapStringW failed %lu\n", GetLastError() );
+    invariant_len = LCMapStringW( LOCALE_INVARIANT, LCMAP_SORTKEY, L"\x00e7", -1,
+                                  (WCHAR *)invariant_key, sizeof(invariant_key) );
+    ok( invariant_len > 0, "LCMapStringW failed %lu\n", GetLastError() );
+    ok( len != invariant_len || memcmp( key, invariant_key, len ), "got the invariant sort key\n" );
+
+    sprintf( cmdline, "\"%s\" locale registry_hook ", argv0 );
+    format_sortkey( cmdline + strlen( cmdline ), key, len );
+    ok( CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ),
+        "CreateProcessA failed %lu\n", GetLastError() );
+    wait_child_process( &pi );
+}
+
 /* Generate sort keys for a list of Unicode code points.
  * Possible source files:
  *   The Unicode collation test suite:  https://www.unicode.org/Public/UCA/latest/CollationTest.zip
@@ -8788,6 +8909,11 @@ START_TEST(locale)
           dump_sortkeys( argv + 2 );
           return;
       }
+      if (!strcmp( argv[2], "registry_hook" ))
+      {
+          test_registry_hook_child( argv[3] );
+          return;
+      }
   }
 
   test_EnumTimeFormatsA();
@@ -8848,6 +8974,7 @@ START_TEST(locale)
   test_geo_name();
   test_sorting();
   test_unicode_sorting();
+  test_registry_hook( argv[0] );
   test_EnumCalendarInfoA();
   test_EnumCalendarInfoW();
   test_EnumCalendarInfoExA();
