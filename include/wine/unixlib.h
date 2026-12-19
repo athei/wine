@@ -48,6 +48,7 @@ NTSYSAPI int ntdll_get_compat_dpi_awareness(void);  /* CW Hack 24067 */
 NTSYSAPI int ntdll_get_compat_gcmouse(void);
 NTSYSAPI int ntdll_get_compat_emulate_modeset(void);
 NTSYSAPI int ntdll_get_compat_opengl(void);
+NTSYSAPI int ntdll_get_compat_nvext(void);
 NTSYSAPI int ntdll_get_compat_capture(void);
 
 /* the bits of ntdll_get_compat_capture() */

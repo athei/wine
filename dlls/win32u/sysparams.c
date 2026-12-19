@@ -1684,7 +1684,17 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
     value = (ULONG)min( memory_size, (ULONGLONG)ULONG_MAX );
     set_reg_value( hkey, memory_sizeW, REG_DWORD, &value, sizeof(value) );
 
-    set_reg_ascii_value( hkey, "DriverVersion", driver_vendor_to_version( pci->vendor ) );
+    /* A process that compatdb.so gives NVIDIA's extensions (nvext) has a DXGI that reports
+     * NVIDIA's vendor ID, and a game compares this version with its minimum for NVIDIA's
+     * driver, converted to NVIDIA's numbering only when ProviderName says NVIDIA. The
+     * process rebuilds this key on its own activation and display mode changes, so the
+     * values have to come from here to stay. */
+    if (ntdll_get_compat_nvext() == 1)
+    {
+        set_reg_ascii_value( hkey, "DriverVersion", driver_vendor_to_version( 0x10de ) );
+        set_reg_ascii_value( hkey, "ProviderName", driver_vendor_to_name( 0x10de ) );
+    }
+    else set_reg_ascii_value( hkey, "DriverVersion", driver_vendor_to_version( pci->vendor ) );
     if (pci->vendor == 0x1002 /* AMD */)
     {
         set_reg_ascii_value( hkey, "RadeonSoftwareEdition", "AMD Software: Adrenalin Edition" );
