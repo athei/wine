@@ -6763,7 +6763,7 @@ static void test_shared_fences(void)
             {
                 hr = open_d3d12_named_shared_handle( d3d12_imp, name, &IID_ID3D12Fence, (void **)&import );
                 ok_hr( S_OK, hr );
-                ok_ref( 0, IUnknown_Release( import ) );
+                if (hr == S_OK) ok_ref( 0, IUnknown_Release( import ) );
             }
         }
 
