@@ -1011,11 +1011,22 @@ static BOOL CRYPT_AcquirePrivateKeyFromProvInfo(PCCERT_CONTEXT pCert, DWORD dwFl
     return ret;
 }
 
+/* Whether the flags of CryptAcquireCertificatePrivateKey let it return a key
+ * of this key spec: an NCrypt key only with one of the NCrypt flags, a CryptoAPI
+ * key only without CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG.
+ */
+static BOOL key_spec_allowed(DWORD flags, DWORD key_spec)
+{
+    if (key_spec == CERT_NCRYPT_KEY_SPEC)
+        return (flags & CRYPT_ACQUIRE_NCRYPT_KEY_FLAGS_MASK) != 0;
+    return !(flags & CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG);
+}
+
 BOOL WINAPI CryptAcquireCertificatePrivateKey(PCCERT_CONTEXT pCert,
  DWORD dwFlags, void *pvReserved, HCRYPTPROV_OR_NCRYPT_KEY_HANDLE *phCryptProv,
  DWORD *pdwKeySpec, BOOL *pfCallerFreeProv)
 {
-    BOOL ret = FALSE, cache = FALSE;
+    BOOL ret = FALSE, cache = FALSE, has_prov_info, has_context, ncrypt_context, use_context;
     PCRYPT_KEY_PROV_INFO info = NULL;
     CERT_KEY_CONTEXT keyContext;
     DWORD size;
@@ -1069,21 +1080,39 @@ BOOL WINAPI CryptAcquireCertificatePrivateKey(PCCERT_CONTEXT pCert,
     else if (dwFlags & CRYPT_ACQUIRE_CACHE_FLAG)
         cache = TRUE;
     *phCryptProv = 0;
-    if (cache)
+
+    size = 0;
+    has_prov_info = info || CertGetCertificateContextProperty(pCert,
+     CERT_KEY_PROV_INFO_PROP_ID, NULL, &size);
+
+    /* The key context holds the cached key, or the only key of a certificate
+     * that has no key provider info, such as an NCrypt key or a key imported
+     * with PKCS12_NO_PERSIST_KEY.
+     */
+    size = sizeof(keyContext);
+    has_context = CertGetCertificateContextProperty(pCert,
+     CERT_KEY_CONTEXT_PROP_ID, &keyContext, &size) && keyContext.hCryptProv;
+    ncrypt_context = has_context && keyContext.dwKeySpec == CERT_NCRYPT_KEY_SPEC;
+    use_context = has_context && key_spec_allowed(dwFlags, keyContext.dwKeySpec) &&
+     (cache || !has_prov_info || ncrypt_context);
+
+    if (use_context)
     {
-        size = sizeof(keyContext);
-        ret = CertGetCertificateContextProperty(pCert, CERT_KEY_CONTEXT_PROP_ID,
-         &keyContext, &size);
-        if (ret)
-        {
-            *phCryptProv = keyContext.hCryptProv;
-            if (pdwKeySpec)
-                *pdwKeySpec = keyContext.dwKeySpec;
-            if (pfCallerFreeProv)
-                *pfCallerFreeProv = FALSE;
-        }
+        *phCryptProv = keyContext.hCryptProv;
+        if (pdwKeySpec)
+            *pdwKeySpec = keyContext.dwKeySpec;
+        if (pfCallerFreeProv)
+            *pfCallerFreeProv = FALSE;
+        ret = TRUE;
     }
-    if (!*phCryptProv)
+    else if (dwFlags & CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG)
+    {
+        /* Opening a CryptoAPI container's key as an NCrypt key is not
+         * supported. */
+        SetLastError(CRYPT_E_NO_KEY_PROPERTY);
+        ret = FALSE;
+    }
+    else
     {
         ret = CRYPT_AcquirePrivateKeyFromProvInfo(pCert, dwFlags, info,
          &keyContext.hCryptProv, &keyContext.dwKeySpec);
@@ -1092,7 +1121,9 @@ BOOL WINAPI CryptAcquireCertificatePrivateKey(PCCERT_CONTEXT pCert,
             *phCryptProv = keyContext.hCryptProv;
             if (pdwKeySpec)
                 *pdwKeySpec = keyContext.dwKeySpec;
-            if (cache)
+            /* The CryptoAPI key is not cached over the certificate's NCrypt
+             * key. */
+            if (cache && !ncrypt_context)
             {
                 keyContext.cbSize = sizeof(keyContext);
                 if (CertSetCertificateContextProperty(pCert,

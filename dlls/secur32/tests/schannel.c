@@ -2049,7 +2049,7 @@ static void test_connection_shutdown(void)
     FreeCredentialsHandle( &cred_handle );
 }
 
-static void test_ncrypt_key_credentials(void)
+static void test_ncrypt_key_credentials(DWORD import_flags)
 {
     SCHANNEL_CRED schanCred;
     CredHandle cred;
@@ -2064,7 +2064,7 @@ static void test_ncrypt_key_credentials(void)
 
     pfx.pbData = (BYTE *)pfxdata;
     pfx.cbData = sizeof(pfxdata);
-    store = PFXImportCertStore(&pfx, NULL, CRYPT_EXPORTABLE | PKCS12_ALWAYS_CNG_KSP);
+    store = PFXImportCertStore(&pfx, NULL, import_flags);
     ok(store != NULL, "PFXImportCertStore failed: %lu\n", GetLastError());
     if (!store) return;
 
@@ -2080,7 +2080,6 @@ static void test_ncrypt_key_credentials(void)
     ret = CryptAcquireCertificatePrivateKey(cert, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, NULL,
         &ncrypt_key, &key_spec, &free_key);
     ok(ret, "CryptAcquireCertificatePrivateKey failed: %lu\n", GetLastError());
-    todo_wine
     ok(key_spec == CERT_NCRYPT_KEY_SPEC,
        "expected CERT_NCRYPT_KEY_SPEC, got %lu\n", key_spec);
 
@@ -2099,7 +2098,7 @@ static void test_ncrypt_key_credentials(void)
     if (st == SEC_E_OK) FreeCredentialsHandle(&cred);
 
     /* Clean up the key handle. */
-    if (ret && key_spec == CERT_NCRYPT_KEY_SPEC)
+    if (ret && free_key && key_spec == CERT_NCRYPT_KEY_SPEC)
         NCryptFreeObject(ncrypt_key);
     else if (ret && free_key)
         CryptReleaseContext(ncrypt_key, 0);
@@ -2116,7 +2115,8 @@ START_TEST(schannel)
 
     test_cread_attrs();
     testAcquireSecurityContext();
-    test_ncrypt_key_credentials();
+    test_ncrypt_key_credentials(CRYPT_EXPORTABLE | PKCS12_ALWAYS_CNG_KSP);
+    test_ncrypt_key_credentials(CRYPT_EXPORTABLE | PKCS12_ALWAYS_CNG_KSP | PKCS12_NO_PERSIST_KEY);
     test_InitializeSecurityContext();
     test_communication();
     test_application_protocol_negotiation();

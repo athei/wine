@@ -427,9 +427,11 @@ static SECURITY_STATUS get_cert(const void *credentials, CERT_CONTEXT const **ce
         HCRYPTPROV prov;
         BOOL free;
 
-        if (CryptAcquireCertificatePrivateKey(cert_list[0], CRYPT_ACQUIRE_CACHE_FLAG, NULL, &prov, &spec, &free))
+        if (CryptAcquireCertificatePrivateKey(cert_list[0], CRYPT_ACQUIRE_CACHE_FLAG | CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG,
+                                              NULL, &prov, &spec, &free))
         {
-            if (free) CryptReleaseContext(prov, 0);
+            if (free && spec == CERT_NCRYPT_KEY_SPEC) NCryptFreeObject(prov);
+            else if (free) CryptReleaseContext(prov, 0);
             *cert = cert_list[0];
             status = SEC_E_OK;
         }
