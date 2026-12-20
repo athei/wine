@@ -2310,18 +2310,54 @@ static DWORD WINAPI test_acquire_mutex( void *arg )
     return 0;
 }
 
+static DWORD WINAPI acquire_mutex_thread( void *arg )
+{
+    return D3DKMTAcquireKeyedMutex( arg );
+}
+
+static void test_D3DKMTAcquireKeyedMutex_process( const char *arg )
+{
+    D3DKMT_ACQUIREKEYEDMUTEX acquire = {0};
+    D3DKMT_OPENKEYEDMUTEX open = {0};
+    D3DKMT_HANDLE next_local = 0;
+    NTSTATUS status;
+    HANDLE event;
+
+    open.hSharedHandle = strtoul( arg, NULL, 10 );
+    status = D3DKMTOpenKeyedMutex( &open );
+    ok_nt( STATUS_SUCCESS, status );
+    check_d3dkmt_local( open.hKeyedMutex, &next_local );
+
+    acquire.hKeyedMutex = open.hKeyedMutex;
+    acquire.Key = 0;
+    status = D3DKMTAcquireKeyedMutex( &acquire );
+    ok_nt( STATUS_SUCCESS, status );
+    if (status) return;
+
+    event = OpenEventW( EVENT_MODIFY_STATE, FALSE, L"test_D3DKMTAcquireKeyedMutex" );
+    ok_ptr( event, !=, NULL );
+    SetEvent( event );
+    CloseHandle( event );
+
+    /* the parent terminates the process while it owns the mutex */
+    Sleep( INFINITE );
+}
+
 static void test_D3DKMTAcquireKeyedMutex( void )
 {
     LARGE_INTEGER timeout = {.QuadPart = 10 * -10000};
+    STARTUPINFOA startup = {.cb = sizeof(STARTUPINFOA)};
     D3DKMT_DESTROYKEYEDMUTEX destroy = {0};
     D3DKMT_ACQUIREKEYEDMUTEX acquire = {0};
     D3DKMT_RELEASEKEYEDMUTEX release = {0};
     D3DKMT_CREATEKEYEDMUTEX create = {0};
+    char cmdline[MAX_PATH * 2], **argv;
     D3DKMT_OPENKEYEDMUTEX open = {0};
+    PROCESS_INFORMATION info = {0};
     D3DKMT_HANDLE next_local = 0;
+    HANDLE thread, event, handles[2];
     NTSTATUS status;
-    HANDLE thread;
-    DWORD ret;
+    DWORD ret, code;
 
     create.hKeyedMutex = create.hSharedHandle = 0x1eadbeed;
     status = D3DKMTCreateKeyedMutex( &create );
@@ -2432,6 +2468,63 @@ static void test_D3DKMTAcquireKeyedMutex( void )
     ok_x8( acquire.FenceValue, ==, 0 );
 
     destroy.hKeyedMutex = open.hKeyedMutex;
+    status = D3DKMTDestroyKeyedMutex( &destroy );
+    ok_nt( STATUS_SUCCESS, status );
+
+
+    /* terminating the process that owns the mutex abandons it */
+    create.hKeyedMutex = create.hSharedHandle = 0x1eadbeed;
+    status = D3DKMTCreateKeyedMutex( &create );
+    ok_nt( STATUS_SUCCESS, status );
+    check_d3dkmt_local( create.hKeyedMutex, &next_local );
+    check_d3dkmt_global( create.hSharedHandle );
+
+    event = CreateEventW( NULL, TRUE, FALSE, L"test_D3DKMTAcquireKeyedMutex" );
+    ok_ptr( event, !=, NULL );
+    winetest_get_mainargs( &argv );
+    sprintf( cmdline, "\"%s\" d3dkmt test_D3DKMTAcquireKeyedMutex %u", argv[0], create.hSharedHandle );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &info );
+    ok( ret, "CreateProcessA failed, error %lu\n", GetLastError() );
+    if (!ret) return;
+    CloseHandle( info.hThread );
+    handles[0] = event;
+    handles[1] = info.hProcess;
+    ret = WaitForMultipleObjects( 2, handles, FALSE, 5000 );
+    ok_u4( ret, ==, WAIT_OBJECT_0 );
+    CloseHandle( event );
+
+    acquire.hKeyedMutex = create.hKeyedMutex;
+    acquire.Key = 0;
+    acquire.FenceValue = 0xdeadbeef;
+    timeout.QuadPart = 100 * -10000;
+    status = D3DKMTAcquireKeyedMutex( &acquire );
+    ok_nt( STATUS_TIMEOUT, status );
+
+    /* a pending acquire returns when the owner is terminated */
+    timeout.QuadPart = 5000 * -10000;
+    thread = CreateThread( NULL, 0, acquire_mutex_thread, &acquire, 0, NULL );
+    ok_ptr( thread, !=, NULL );
+    ret = WaitForSingleObject( thread, 100 );
+    ok_u4( ret, ==, WAIT_TIMEOUT );
+
+    TerminateProcess( info.hProcess, 0 );
+    ret = WaitForSingleObject( info.hProcess, 5000 );
+    ok_u4( ret, ==, WAIT_OBJECT_0 );
+    CloseHandle( info.hProcess );
+    ret = WaitForSingleObject( thread, 5000 );
+    ok_u4( ret, ==, WAIT_OBJECT_0 );
+    code = 0xdeadbeef;
+    GetExitCodeThread( thread, &code );
+    todo_wine ok_nt( STATUS_ABANDONED, code );
+    CloseHandle( thread );
+
+    acquire.FenceValue = 0xdeadbeef;
+    timeout.QuadPart = 100 * -10000;
+    status = D3DKMTAcquireKeyedMutex( &acquire );
+    todo_wine ok_nt( STATUS_ABANDONED, status );
+    ok_x8( acquire.FenceValue, ==, 0 );
+
+    destroy.hKeyedMutex = create.hKeyedMutex;
     status = D3DKMTDestroyKeyedMutex( &destroy );
     ok_nt( STATUS_SUCCESS, status );
 }
@@ -6929,6 +7022,8 @@ START_TEST( d3dkmt )
         return test_D3DKMTCreateSynchronizationObject_process( argv[3] );
     if (argc > 3 && !strcmp( argv[2], "test_escape" ))
         return test_escape_process( argv[3] );
+    if (argc > 3 && !strcmp( argv[2], "test_D3DKMTAcquireKeyedMutex" ))
+        return test_D3DKMTAcquireKeyedMutex_process( argv[3] );
 
     test_D3DKMTOpenAdapterFromGdiDisplayName();
     test_D3DKMTOpenAdapterFromHdc();
