@@ -3224,6 +3224,19 @@ static void test_create_texture2d(void)
 
     refcount = ID3D11Device_Release(device);
     ok(!refcount, "Device has %lu references left.\n", refcount);
+
+    /* A texture may outlive the application's last reference to its device. */
+    device = create_device(NULL);
+    ok(!!device, "Failed to create device.\n");
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = 0;
+    hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &texture);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ID3D11Device_Release(device);
+    refcount = ID3D11Texture2D_Release(texture);
+    ok(!refcount, "Texture has %lu references left.\n", refcount);
 }
 
 static void test_texture2d_interfaces(void)
