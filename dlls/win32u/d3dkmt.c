@@ -154,7 +154,6 @@ struct d3dkmt_object
 struct d3dkmt_mutex
 {
     struct d3dkmt_object obj;
-    BOOL owned;
 };
 
 struct d3dkmt_sync
@@ -1736,27 +1735,12 @@ NTSTATUS WINAPI NtGdiDdDDICreateKeyedMutex( D3DKMT_CREATEKEYEDMUTEX *params )
 NTSTATUS d3dkmt_destroy_mutex( D3DKMT_HANDLE local )
 {
     struct d3dkmt_mutex *mutex;
-    BOOL owned;
 
     TRACE( "local %#x\n", local );
 
     if (!(mutex = get_d3dkmt_mutex( local ))) return STATUS_INVALID_PARAMETER;
 
-    pthread_mutex_lock( &d3dkmt_lock );
-    owned = mutex->owned;
-    pthread_mutex_unlock( &d3dkmt_lock );
-
-    if (owned)
-    {
-        SERVER_START_REQ( d3dkmt_mutex_release )
-        {
-            req->mutex = mutex->obj.global;
-            req->abandon = 1;
-            wine_server_call( req );
-        }
-        SERVER_END_REQ;
-    }
-
+    /* the server abandons the mutex if this handle owns it */
     d3dkmt_mutex_free( mutex );
     return STATUS_SUCCESS;
 }
@@ -1854,7 +1838,7 @@ NTSTATUS WINAPI NtGdiDdDDIAcquireKeyedMutex2( D3DKMT_ACQUIREKEYEDMUTEX2 *params 
         if (wait_handle) status = NtWaitForSingleObject( wait_handle, FALSE, timeout );
         SERVER_START_REQ( d3dkmt_mutex_acquire )
         {
-            req->mutex = mutex->obj.global;
+            req->handle = wine_server_obj_handle( mutex->obj.handle );
             req->key_value = params->Key;
             req->wait_handle = wine_server_obj_handle( wait_handle );
             req->wait_status = status;
@@ -1870,12 +1854,6 @@ NTSTATUS WINAPI NtGdiDdDDIAcquireKeyedMutex2( D3DKMT_ACQUIREKEYEDMUTEX2 *params 
         SERVER_END_REQ;
     } while (status == STATUS_PENDING);
 
-    if (!status)
-    {
-        pthread_mutex_lock( &d3dkmt_lock );
-        mutex->owned = TRUE;
-        pthread_mutex_unlock( &d3dkmt_lock );
-    }
     return status;
 }
 
@@ -1915,20 +1893,13 @@ NTSTATUS WINAPI NtGdiDdDDIReleaseKeyedMutex2( D3DKMT_RELEASEKEYEDMUTEX2 *params 
 
     SERVER_START_REQ( d3dkmt_mutex_release )
     {
-        req->mutex = mutex->obj.global;
+        req->handle = wine_server_obj_handle( mutex->obj.handle );
         req->key_value = params->Key;
         req->fence_value = params->FenceValue;
         if (runtime) wine_server_add_data( req, runtime, params->PrivateRuntimeDataSize );
         status = wine_server_call( req );
     }
     SERVER_END_REQ;
-
-    if (!status)
-    {
-        pthread_mutex_lock( &d3dkmt_lock );
-        mutex->owned = FALSE;
-        pthread_mutex_unlock( &d3dkmt_lock );
-    }
 
     return status;
 }

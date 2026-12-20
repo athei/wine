@@ -6231,7 +6231,7 @@ struct d3dkmt_object_open_name_reply
 struct d3dkmt_mutex_acquire_request
 {
     struct request_header __header;
-    d3dkmt_handle_t     mutex;
+    obj_handle_t        handle;
     unsigned int        key_value;
     obj_handle_t        wait_handle;
     unsigned int        wait_status;
@@ -6251,9 +6251,9 @@ struct d3dkmt_mutex_acquire_reply
 struct d3dkmt_mutex_release_request
 {
     struct request_header __header;
-    d3dkmt_handle_t     mutex;
-    int                 abandon;
+    obj_handle_t        handle;
     unsigned int        key_value;
+    char __pad_20[4];
     unsigned __int64    fence_value;
     data_size_t         runtime_size;
     /* VARARG(runtime,bytes); */
@@ -7258,6 +7258,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 997
+#define SERVER_PROTOCOL_VERSION 998
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
