@@ -2315,6 +2315,25 @@ static DWORD WINAPI acquire_mutex_thread( void *arg )
     return D3DKMTAcquireKeyedMutex( arg );
 }
 
+static DWORD WINAPI release_mutex_thread( void *arg )
+{
+    return D3DKMTReleaseKeyedMutex( arg );
+}
+
+static NTSTATUS run_in_thread( LPTHREAD_START_ROUTINE proc, void *arg )
+{
+    DWORD ret, code = 0xdeadbeef;
+    HANDLE thread;
+
+    thread = CreateThread( NULL, 0, proc, arg, 0, NULL );
+    ok_ptr( thread, !=, NULL );
+    ret = WaitForSingleObject( thread, 5000 );
+    ok_u4( ret, ==, WAIT_OBJECT_0 );
+    GetExitCodeThread( thread, &code );
+    CloseHandle( thread );
+    return code;
+}
+
 static void test_D3DKMTAcquireKeyedMutex_process( const char *arg )
 {
     D3DKMT_ACQUIREKEYEDMUTEX acquire = {0};
@@ -2525,6 +2544,64 @@ static void test_D3DKMTAcquireKeyedMutex( void )
     ok_x8( acquire.FenceValue, ==, 0 );
 
     destroy.hKeyedMutex = create.hKeyedMutex;
+    status = D3DKMTDestroyKeyedMutex( &destroy );
+    ok_nt( STATUS_SUCCESS, status );
+
+
+    /* the handle that acquired the mutex owns it, not the thread */
+    create.hKeyedMutex = create.hSharedHandle = 0x1eadbeed;
+    status = D3DKMTCreateKeyedMutex( &create );
+    ok_nt( STATUS_SUCCESS, status );
+    check_d3dkmt_local( create.hKeyedMutex, &next_local );
+    check_d3dkmt_global( create.hSharedHandle );
+    open.hSharedHandle = create.hSharedHandle;
+    open.hKeyedMutex = 0xdeadbeef;
+    status = D3DKMTOpenKeyedMutex( &open );
+    ok_nt( STATUS_SUCCESS, status );
+    check_d3dkmt_local( open.hKeyedMutex, &next_local );
+
+    acquire.hKeyedMutex = create.hKeyedMutex;
+    acquire.Key = 0;
+    timeout.QuadPart = 100 * -10000;
+    status = D3DKMTAcquireKeyedMutex( &acquire );
+    ok_nt( STATUS_SUCCESS, status );
+
+    /* another handle cannot release it, even on the acquiring thread */
+    release.hKeyedMutex = open.hKeyedMutex;
+    release.Key = 1;
+    release.FenceValue = 0;
+    status = D3DKMTReleaseKeyedMutex( &release );
+    todo_wine ok_nt( STATUS_INVALID_PARAMETER, status );
+
+    /* the acquiring handle can release it from another thread */
+    release.hKeyedMutex = create.hKeyedMutex;
+    status = run_in_thread( release_mutex_thread, &release );
+    todo_wine ok_nt( STATUS_SUCCESS, status );
+
+    /* a thread that acquired the mutex and ended does not abandon it */
+    acquire.hKeyedMutex = open.hKeyedMutex;
+    acquire.Key = 1;
+    status = run_in_thread( acquire_mutex_thread, &acquire );
+    ok_nt( STATUS_SUCCESS, status );
+    release.hKeyedMutex = open.hKeyedMutex;
+    release.Key = 2;
+    status = D3DKMTReleaseKeyedMutex( &release );
+    todo_wine ok_nt( STATUS_SUCCESS, status );
+    acquire.hKeyedMutex = create.hKeyedMutex;
+    acquire.Key = 2;
+    status = D3DKMTAcquireKeyedMutex( &acquire );
+    todo_wine ok_nt( STATUS_SUCCESS, status );
+
+    /* destroying the owning handle abandons the mutex */
+    destroy.hKeyedMutex = create.hKeyedMutex;
+    status = D3DKMTDestroyKeyedMutex( &destroy );
+    ok_nt( STATUS_SUCCESS, status );
+    acquire.hKeyedMutex = open.hKeyedMutex;
+    acquire.Key = 2;
+    status = D3DKMTAcquireKeyedMutex( &acquire );
+    todo_wine ok_nt( STATUS_ABANDONED, status );
+
+    destroy.hKeyedMutex = open.hKeyedMutex;
     status = D3DKMTDestroyKeyedMutex( &destroy );
     ok_nt( STATUS_SUCCESS, status );
 }
