@@ -85,20 +85,22 @@ struct d3dkmt_mutex
     unsigned __int64     key_value;      /* last released key value */
     unsigned __int64     fence_value;    /* last released fence value */
     bool                 abandoned;      /* mutex has been abandonned */
-    struct thread       *owner;          /* current owner thread */
+    struct process      *owner;          /* process of the owner handle */
+    obj_handle_t         owner_handle;   /* handle the mutex was acquired with */
     struct list          waits;          /* list of pending keyed_waits */
-    struct list          entry;          /* entry in owner d3dkmt_mutexes */
 };
 
 static void d3dkmt_mutex_dump( struct object *obj, int verbose );
+static int d3dkmt_mutex_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
 static void d3dkmt_mutex_destroy( struct object *obj );
 
 static const struct object_ops d3dkmt_mutex_ops =
 {
-    .size    = sizeof(struct d3dkmt_mutex),
-    .type    = &no_type,
-    .dump    = d3dkmt_mutex_dump,
-    .destroy = d3dkmt_mutex_destroy,
+    .size         = sizeof(struct d3dkmt_mutex),
+    .type         = &no_type,
+    .dump         = d3dkmt_mutex_dump,
+    .close_handle = d3dkmt_mutex_close_handle,
+    .destroy      = d3dkmt_mutex_destroy,
 };
 
 struct d3dkmt_sync
@@ -418,6 +420,7 @@ static struct d3dkmt_object *d3dkmt_mutex_create( unsigned __int64 key_value, da
     object->fence_value          = 0;
     object->abandoned            = false;
     object->owner                = NULL;
+    object->owner_handle         = 0;
     list_init( &object->waits );
 
     if (!(object->base.runtime = memdup( runtime, runtime_size )) ||
@@ -470,11 +473,10 @@ static void keyed_wait_release( struct list *waits, unsigned __int64 key )
     }
 }
 
-static void mutex_grab( struct d3dkmt_mutex *mutex )
+static void mutex_grab( struct d3dkmt_mutex *mutex, obj_handle_t handle )
 {
-    grab_object( mutex );
-    list_add_tail( &current->d3dkmt_mutexes, &mutex->entry );
-    mutex->owner = current;
+    mutex->owner = current->process;
+    mutex->owner_handle = handle;
 }
 
 static void mutex_release( struct d3dkmt_mutex *mutex, bool abandon )
@@ -492,16 +494,17 @@ static void mutex_release( struct d3dkmt_mutex *mutex, bool abandon )
     if (abandon) mutex->abandoned = true;
 
     mutex->owner = NULL;
-    list_remove( &mutex->entry );
-    release_object( mutex );
+    mutex->owner_handle = 0;
 }
 
-void abandon_d3dkmt_mutexes( struct thread *thread )
+static int d3dkmt_mutex_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
 {
-    struct d3dkmt_mutex *mutex, *next;
+    struct d3dkmt_mutex *mutex = (struct d3dkmt_mutex *)obj;
+    assert( obj->ops == &d3dkmt_mutex_ops );
 
-    LIST_FOR_EACH_ENTRY_SAFE( mutex, next, &thread->d3dkmt_mutexes, struct d3dkmt_mutex, entry )
-        mutex_release( mutex, true );
+    /* closing the handle that owns the mutex abandons it */
+    if (mutex->owner == process && mutex->owner_handle == handle) mutex_release( mutex, true );
+    return 1;
 }
 
 static void d3dkmt_sync_dump( struct object *obj, int verbose )
@@ -791,14 +794,14 @@ DECL_HANDLER(d3dkmt_mutex_acquire)
     struct d3dkmt_mutex *mutex;
     struct object *wait;
 
-    if (!(mutex = d3dkmt_object_open( req->mutex, D3DKMT_MUTEX ))) return;
+    if (!(mutex = (struct d3dkmt_mutex *)get_handle_obj( current->process, req->handle, 0, &d3dkmt_mutex_ops ))) return;
 
     if (req->wait_status) set_error( req->wait_status );
     else if (mutex->abandoned) set_error( STATUS_ABANDONED );
     else if (mutex->key_value == req->key_value && !mutex->owner)
     {
         reply->fence_value = mutex->fence_value;
-        mutex_grab( mutex );
+        mutex_grab( mutex, req->handle );
     }
     else if ((reply->wait_handle = req->wait_handle)) set_error( STATUS_PENDING );
     else if ((wait = keyed_wait_grab( &mutex->waits, req->key_value )))
@@ -821,17 +824,17 @@ DECL_HANDLER(d3dkmt_mutex_release)
     const void *runtime = get_req_data();
     struct d3dkmt_mutex *mutex;
 
-    if (!(mutex = d3dkmt_object_open( req->mutex, D3DKMT_MUTEX ))) return;
+    if (!(mutex = (struct d3dkmt_mutex *)get_handle_obj( current->process, req->handle, 0, &d3dkmt_mutex_ops ))) return;
 
     if (mutex->abandoned) set_error( STATUS_ABANDONED );
-    else if (mutex->owner != current) set_error( STATUS_INVALID_PARAMETER );
+    else if (mutex->owner != current->process || mutex->owner_handle != req->handle) set_error( STATUS_INVALID_PARAMETER );
     else if (runtime && get_req_data_size() != mutex->base.runtime_size) set_error( STATUS_INVALID_PARAMETER );
     else
     {
         mutex->key_value = req->key_value;
         mutex->fence_value = req->fence_value;
         if (runtime) memcpy( mutex->base.runtime, runtime, mutex->base.runtime_size );
-        mutex_release( mutex, req->abandon );
+        mutex_release( mutex, false );
     }
 
     release_object( mutex );
