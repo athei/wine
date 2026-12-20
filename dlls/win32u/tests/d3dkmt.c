@@ -2534,13 +2534,13 @@ static void test_D3DKMTAcquireKeyedMutex( void )
     ok_u4( ret, ==, WAIT_OBJECT_0 );
     code = 0xdeadbeef;
     GetExitCodeThread( thread, &code );
-    todo_wine ok_nt( STATUS_ABANDONED, code );
+    ok_nt( STATUS_ABANDONED, code );
     CloseHandle( thread );
 
     acquire.FenceValue = 0xdeadbeef;
     timeout.QuadPart = 100 * -10000;
     status = D3DKMTAcquireKeyedMutex( &acquire );
-    todo_wine ok_nt( STATUS_ABANDONED, status );
+    ok_nt( STATUS_ABANDONED, status );
     ok_x8( acquire.FenceValue, ==, 0 );
 
     destroy.hKeyedMutex = create.hKeyedMutex;
@@ -2571,12 +2571,12 @@ static void test_D3DKMTAcquireKeyedMutex( void )
     release.Key = 1;
     release.FenceValue = 0;
     status = D3DKMTReleaseKeyedMutex( &release );
-    todo_wine ok_nt( STATUS_INVALID_PARAMETER, status );
+    ok_nt( STATUS_INVALID_PARAMETER, status );
 
     /* the acquiring handle can release it from another thread */
     release.hKeyedMutex = create.hKeyedMutex;
     status = run_in_thread( release_mutex_thread, &release );
-    todo_wine ok_nt( STATUS_SUCCESS, status );
+    ok_nt( STATUS_SUCCESS, status );
 
     /* a thread that acquired the mutex and ended does not abandon it */
     acquire.hKeyedMutex = open.hKeyedMutex;
@@ -2586,11 +2586,11 @@ static void test_D3DKMTAcquireKeyedMutex( void )
     release.hKeyedMutex = open.hKeyedMutex;
     release.Key = 2;
     status = D3DKMTReleaseKeyedMutex( &release );
-    todo_wine ok_nt( STATUS_SUCCESS, status );
+    ok_nt( STATUS_SUCCESS, status );
     acquire.hKeyedMutex = create.hKeyedMutex;
     acquire.Key = 2;
     status = D3DKMTAcquireKeyedMutex( &acquire );
-    todo_wine ok_nt( STATUS_SUCCESS, status );
+    ok_nt( STATUS_SUCCESS, status );
 
     /* destroying the owning handle abandons the mutex */
     destroy.hKeyedMutex = create.hKeyedMutex;
@@ -2599,7 +2599,7 @@ static void test_D3DKMTAcquireKeyedMutex( void )
     acquire.hKeyedMutex = open.hKeyedMutex;
     acquire.Key = 2;
     status = D3DKMTAcquireKeyedMutex( &acquire );
-    todo_wine ok_nt( STATUS_ABANDONED, status );
+    ok_nt( STATUS_ABANDONED, status );
 
     destroy.hKeyedMutex = open.hKeyedMutex;
     status = D3DKMTDestroyKeyedMutex( &destroy );
