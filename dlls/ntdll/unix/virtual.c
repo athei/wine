@@ -137,7 +137,7 @@ struct file_view
 #define VPROT_PLACEHOLDER      0x0400
 #define VPROT_FREE_PLACEHOLDER 0x0800
 #define VPROT_JIT              0x1000  /* W^X hosts: view backed by MAP_JIT memory */
-#define VPROT_SHARED_WRITE     0x2000  /* view of a file another mapping can write, see MemoryWineSharedWrite */
+#define VPROT_SHARED_WRITE     0x2000  /* view another mapping may write, see MemoryWineSharedWrite */
 
 /* Conversion from VPROT_* to Win32 flags */
 static const BYTE VIRTUAL_Win32Flags[16] =
@@ -3743,8 +3743,9 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     if (res) goto done;
     /* The server opens a section's file for writing only when the file handle the section was made
      * from can write it, and every view of the section, in any process, maps that file. Another view
-     * can write the pages then, as one of a section without a file always can. Left out: writes to
-     * the file through another handle, or a section made from one. */
+     * can write the pages then, as one of a section without a file always can as long as that section
+     * exists, see get_shared_write(). Left out: writes to the file through another handle, or a section
+     * made from one. */
     if ((fcntl( unix_handle, F_GETFL ) & O_ACCMODE) != O_RDONLY) view->protect |= VPROT_SHARED_WRITE;
 
     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
@@ -3761,6 +3762,8 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
             req->base    = wine_server_client_ptr( view->base );
             req->size    = size;
             req->start   = offset.QuadPart;
+            /* map_file_into_view() maps such a view, and no other, with private pages */
+            req->copy    = (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) == VPROT_WRITECOPY;
             res = wine_server_call( req );
         }
         SERVER_END_REQ;
@@ -6601,8 +6604,11 @@ static unsigned int get_memory_image_info( HANDLE process, LPCVOID addr, MEMORY_
 
 
 /* MemoryWineSharedWrite: whether a mapping other than the view at addr can write its pages, here or
- * in another process. An x86 emulator then can't find writes to the code it compiled from the view
- * by write-protecting it. 0 for a private allocation or an image. */
+ * in another process, now or later. An x86 emulator then can't find writes to the code it compiled
+ * from the view by write-protecting it. 0 for a private allocation or an image. For a section without
+ * a file the server knows whether the section is gone and no other view of these pages is left. That
+ * is final, so the view loses its flag and is not asked about again. The answer and the unmap of
+ * another view in this process both hold virtual_mutex. */
 static NTSTATUS get_shared_write( const void *addr, ULONG *ret )
 {
     struct file_view *view;
@@ -6611,8 +6617,21 @@ static NTSTATUS get_shared_write( const void *addr, ULONG *ret )
     sigset_t sigset;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if ((view = find_view( addr, 0 ))) shared = !!(view->protect & VPROT_SHARED_WRITE);
-    else status = STATUS_INVALID_ADDRESS;
+    if (!(view = find_view( addr, 0 ))) status = STATUS_INVALID_ADDRESS;
+    else if (view->protect & VPROT_SHARED_WRITE)
+    {
+        shared = 1;
+        if (!(view->protect & SEC_FILE))
+        {
+            SERVER_START_REQ( get_view_shared_write )
+            {
+                req->base = wine_server_client_ptr( view->base );
+                if (!wine_server_call( req )) shared = reply->shared;
+            }
+            SERVER_END_REQ;
+            if (!shared) view->protect &= ~VPROT_SHARED_WRITE;
+        }
+    }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     if (!status) *ret = shared;
     return status;
@@ -6944,6 +6963,19 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
 
 
 /***********************************************************************
+ *             free_section_view
+ *
+ * Free the memory of a section view, or turn it into a placeholder.
+ * virtual_mutex must be held by caller.
+ */
+static void free_section_view( struct file_view *view, ULONG flags )
+{
+    if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
+    else delete_view( view );
+}
+
+
+/***********************************************************************
  *             unmap_view_of_section
  *
  * NtUnmapViewOfSection[Ex] implementation.
@@ -6954,6 +6986,8 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     struct file_view *view;
     unsigned int status = STATUS_NOT_MAPPED_VIEW;
     sigset_t sigset;
+    void *base;
+    BOOL image;
 
     if (process != NtCurrentProcess())
     {
@@ -6991,19 +7025,24 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
         }
     }
 
+    /* Once the server has dropped the last view that can write a section, it tells other processes
+     * that nothing writes it, see get_shared_write(), so no thread may write this one then. */
+    base = view->base;
+    image = !!(view->protect & SEC_IMAGE);
+    if (!image) free_section_view( view, flags );
+
     SERVER_START_REQ( unmap_view )
     {
-        req->base = wine_server_client_ptr( view->base );
+        req->base = wine_server_client_ptr( base );
         status = wine_server_call( req );
     }
     SERVER_END_REQ;
-    if (!status)
+    if (status) FIXME( "failed to unmap %p %x\n", base, status );
+    else if (image)
     {
-        if (view->protect & SEC_IMAGE) released = release_builtin_module( view->base );
-        if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
-        else delete_view( view );
+        released = release_builtin_module( base );
+        free_section_view( view, flags );
     }
-    else FIXME( "failed to unmap %p %x\n", view->base, status );
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     if (released) free_builtin_module( released );

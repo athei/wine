@@ -943,6 +943,7 @@ static void dump_map_view_request( const struct map_view_request *req )
     dump_uint64( ", base=", &req->base );
     dump_uint64( ", size=", &req->size );
     dump_uint64( ", start=", &req->start );
+    fprintf( stderr, ", copy=%d", req->copy );
 }
 
 static void dump_map_image_view_request( const struct map_image_view_request *req )
@@ -976,6 +977,16 @@ static void dump_get_image_view_info_reply( const struct get_image_view_info_rep
 static void dump_unmap_view_request( const struct unmap_view_request *req )
 {
     dump_uint64( " base=", &req->base );
+}
+
+static void dump_get_view_shared_write_request( const struct get_view_shared_write_request *req )
+{
+    dump_uint64( " base=", &req->base );
+}
+
+static void dump_get_view_shared_write_reply( const struct get_view_shared_write_reply *req )
+{
+    fprintf( stderr, " shared=%d", req->shared );
 }
 
 static void dump_get_mapping_committed_range_request( const struct get_mapping_committed_range_request *req )
@@ -3634,6 +3645,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_map_builtin_view_request,
     (dump_func)dump_get_image_view_info_request,
     (dump_func)dump_unmap_view_request,
+    (dump_func)dump_get_view_shared_write_request,
     (dump_func)dump_get_mapping_committed_range_request,
     (dump_func)dump_add_mapping_committed_range_request,
     (dump_func)dump_is_same_mapping_request,
@@ -3948,6 +3960,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_image_view_info_reply,
     NULL,
+    (dump_func)dump_get_view_shared_write_reply,
     (dump_func)dump_get_mapping_committed_range_reply,
     NULL,
     NULL,
@@ -4262,6 +4275,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "map_builtin_view",
     "get_image_view_info",
     "unmap_view",
+    "get_view_shared_write",
     "get_mapping_committed_range",
     "add_mapping_committed_range",
     "is_same_mapping",
