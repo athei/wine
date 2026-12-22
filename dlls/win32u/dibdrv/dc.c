@@ -610,6 +610,20 @@ void dibdrv_set_window_surface( DC *dc, struct window_surface *surface )
     }
 }
 
+/* get the window surface that a DC draws into, NULL if it has none, from any thread */
+struct window_surface *get_dc_window_surface( HDC hdc )
+{
+    struct window_surface *surface = NULL;
+    PHYSDEV windev;
+    DC *dc;
+
+    if (!(dc = GDI_GetObjPtr( hdc, NTGDI_OBJ_DC ))) return NULL;
+    if ((windev = find_dc_driver( dc, &window_driver )) && (surface = get_windrv_physdev( windev )->surface))
+        window_surface_add_ref( surface );
+    GDI_ReleaseObj( hdc );
+    return surface;
+}
+
 static BOOL windrv_AlphaBlend( PHYSDEV dst_dev, struct bitblt_coords *dst,
                                PHYSDEV src_dev, struct bitblt_coords *src, BLENDFUNCTION func )
 {
