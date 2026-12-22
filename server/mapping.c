@@ -94,6 +94,24 @@ static const struct object_ops shared_map_ops =
 
 static struct list shared_map_list = LIST_INIT( shared_map_list );
 
+/* the views of a section without a file, shared by the section and its views */
+struct section_views
+{
+    struct object   obj;             /* object header */
+    struct list     views;           /* views that write the section, or could after a protection change */
+    unsigned int    open : 1;        /* the section exists, so it can get more views */
+    unsigned int    exited : 1;      /* a process ended with such a view, and may not have stopped yet */
+};
+
+static void section_views_dump( struct object *obj, int verbose );
+
+static const struct object_ops section_views_ops =
+{
+    .size    = sizeof(struct section_views),
+    .type    = &no_type,
+    .dump    = section_views_dump,
+};
+
 /* memory view mapped in client address space */
 struct memory_view
 {
@@ -102,6 +120,8 @@ struct memory_view
     struct fd      *fd;              /* fd for mapped file */
     struct ranges  *committed;       /* list of committed ranges in this mapping */
     struct shared_map *shared;       /* temp file for shared PE mapping */
+    struct section_views *section;   /* views of the section, NULL if anything else may write it */
+    struct list     section_entry;   /* entry in the section's list of views, not for copy-on-write views */
     struct pe_image_info image;      /* image info (for PE image mapping) */
     unsigned int    flags;           /* SEC_* flags */
     client_ptr_t    base;            /* view base address (in process addr space) */
@@ -135,6 +155,7 @@ struct mapping
     struct pe_image_info image;      /* image info (for PE image mapping) */
     struct ranges       *committed;  /* list of committed ranges in this mapping */
     struct shared_map   *shared;     /* temp file for shared PE mapping */
+    struct section_views *views;     /* views of the section, NULL if anything else may write it */
     char                *exp_name;   /* export name (for PE image mapping) */
     void                *ver_res;    /* version resource (for PE image mapping) */
     data_size_t          exp_len;    /* length of export name (for PE image mapping) */
@@ -273,6 +294,12 @@ static void shared_map_dump( struct object *obj, int verbose )
 {
     struct shared_map *shared = (struct shared_map *)obj;
     fprintf( stderr, "Shared mapping fd=%p file=%p\n", shared->fd, shared->file );
+}
+
+static void section_views_dump( struct object *obj, int verbose )
+{
+    struct section_views *section = (struct section_views *)obj;
+    fprintf( stderr, "Section views open=%u exited=%u\n", section->open, section->exited );
 }
 
 static void shared_map_destroy( struct object *obj )
@@ -499,6 +526,11 @@ static void free_memory_view( struct memory_view *view )
     if (view->fd) release_object( view->fd );
     if (view->committed) release_object( view->committed );
     if (view->shared) release_object( view->shared );
+    if (view->section)
+    {
+        list_remove( &view->section_entry );
+        release_object( view->section );
+    }
     if (view->flags & SEC_IMAGE) list_remove( &view->entry );
     free( view );
 }
@@ -509,8 +541,41 @@ void free_mapped_views( struct process *process )
     struct rb_entry *ptr, *next;
 
     RB_FOR_EACH_DESTRUCTOR( ptr, next, &process->views_tree )
-        free_memory_view( RB_ENTRY_VALUE( ptr, struct memory_view, rb_entry ));
+    {
+        struct memory_view *view = RB_ENTRY_VALUE( ptr, struct memory_view, rb_entry );
+
+        /* the unix process may still run for a moment and write the view */
+        if (view->section && !list_empty( &view->section_entry )) view->section->exited = 1;
+        free_memory_view( view );
+    }
     process->views_tree.root = NULL;
+}
+
+/* check whether the pages of a view can be written other than through the view itself, now or later;
+ * once this returns 0 nothing can: only a handle to the section, which is gone, makes more views.
+ * The exception is a program that closes the last handle while another thread maps it: the client
+ * maps the file before it sends map_view, so if the handle value names another section by then, the
+ * view is added to that section, and is missing here. */
+static int is_view_shared_write( const struct memory_view *view )
+{
+    const struct section_views *section = view->section;
+    const struct memory_view *other;
+    file_pos_t start, end;
+
+    if (!section || section->open || section->exited) return 1;
+
+    /* a view reaches to the end of its last host page */
+    start = view->start & ~(file_pos_t)host_page_mask;
+    end = round_size( view->start + view->size, host_page_mask );
+
+    /* The access that a view was mapped with does not matter. Where read-only views are shared
+     * mappings, setting one to PAGE_WRITECOPY, as WriteProcessMemory does, lets it write the section. */
+    LIST_FOR_EACH_ENTRY( other, &section->views, struct memory_view, section_entry )
+    {
+        if (other == view) continue;
+        if (other->start < end && round_size( other->start + other->size, host_page_mask ) > start) return 1;
+    }
+    return 0;
 }
 
 /* find the shared PE mapping for a given mapping */
@@ -1135,6 +1200,24 @@ static struct ranges *create_ranges(void)
     return ranges;
 }
 
+static struct section_views *create_section_views(void)
+{
+    struct section_views *section = alloc_object( &section_views_ops );
+
+    if (!section) return NULL;
+    list_init( &section->views );
+    section->open   = 1;
+    section->exited = 0;
+    return section;
+}
+
+/* a section that the server maps itself can always be written */
+static void set_server_written( struct mapping *mapping )
+{
+    release_object( mapping->views );
+    mapping->views = NULL;
+}
+
 static unsigned int get_mapping_flags( obj_handle_t handle, unsigned int flags )
 {
     switch (flags & (SEC_IMAGE | SEC_RESERVE | SEC_COMMIT | SEC_FILE))
@@ -1167,6 +1250,7 @@ static bool mapping_init( struct object *obj, const void *init_data )
     mapping->flags       = data->flags;
     mapping->fd          = NULL;
     mapping->shared      = NULL;
+    mapping->views       = NULL;
     mapping->committed   = NULL;
     mapping->exp_name    = NULL;
     mapping->ver_res     = NULL;
@@ -1228,6 +1312,7 @@ static bool mapping_init( struct object *obj, const void *init_data )
             return false;
         }
         if ((data->flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) return false;
+        if (!(mapping->views = create_section_views())) goto error;
         mapping->size = round_size( mapping->size, page_mask );
         if ((unix_fd = create_temp_file( mapping->size )) == -1) goto error;
         if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, unix_fd, &mapping->obj,
@@ -1240,6 +1325,7 @@ static bool mapping_init( struct object *obj, const void *init_data )
     if (mapping->fd) release_object( mapping->fd );
     if (mapping->committed) release_object( mapping->committed );
     if (mapping->shared) release_object( mapping->shared );
+    if (mapping->views) release_object( mapping->views );
     return false;
 }
 
@@ -1329,6 +1415,11 @@ static void mapping_destroy( struct object *obj )
     if (mapping->fd) release_object( mapping->fd );
     if (mapping->committed) release_object( mapping->committed );
     if (mapping->shared) release_object( mapping->shared );
+    if (mapping->views)
+    {
+        mapping->views->open = 0;
+        release_object( mapping->views );
+    }
     free( mapping->exp_name );
     free( mapping->ver_res );
 }
@@ -1467,6 +1558,7 @@ void set_session_mapping( struct mapping *mapping )
     block->used_size = sizeof(*shared_session);
     block->block_size = size;
 
+    set_server_written( mapping );
     shared_session = tmp;
     session_mapping = mapping;
     list_add_tail( &session.blocks, &block->entry );
@@ -1604,6 +1696,7 @@ struct object *create_user_data_mapping( struct object *root, struct unicode_str
     if (!(mapping = create_named_object( &params ))) return NULL;
     ptr = mmap( NULL, mapping->size, PROT_WRITE, MAP_SHARED, get_unix_fd( mapping->fd ), 0 );
     if (ptr != MAP_FAILED) user_shared_data = ptr;
+    set_server_written( mapping );
     return &mapping->obj;
 }
 
@@ -1771,6 +1864,9 @@ DECL_HANDLER(map_view)
         view->fd        = !is_fd_removable( mapping->fd ) ? (struct fd *)grab_object( mapping->fd ) : NULL;
         view->committed = mapping->committed ? (struct ranges *)grab_object( mapping->committed ) : NULL;
         view->shared    = NULL;
+        view->section   = mapping->views ? (struct section_views *)grab_object( mapping->views ) : NULL;
+        list_init( &view->section_entry );
+        if (view->section && !req->copy) list_add_tail( &view->section->views, &view->section_entry );
         add_process_view( current, view );
     }
 
@@ -1807,6 +1903,7 @@ DECL_HANDLER(map_image_view)
         view->namelen   = 0;
         view->fd        = !is_fd_removable( mapping->fd ) ? (struct fd *)grab_object( mapping->fd ) : NULL;
         view->committed = NULL;
+        view->section   = NULL;
         view->shared    = mapping->shared ? (struct shared_map *)grab_object( mapping->shared ) : NULL;
         view->image     = mapping->image;
         if (add_process_view( current, view ))
@@ -1891,6 +1988,14 @@ DECL_HANDLER(get_image_view_info)
     }
 
     release_object( process );
+}
+
+/* check whether the pages of a view can be written other than through that view */
+DECL_HANDLER(get_view_shared_write)
+{
+    struct memory_view *view = find_mapped_view( current->process, req->base );
+
+    if (view) reply->shared = is_view_shared_write( view );
 }
 
 /* get a range of committed pages in a file mapping */

@@ -731,6 +731,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
         break;
     }
     case MemoryWineUnloadUnixLib:
+    case MemoryWineSharedWrite:
         status = NtQueryVirtualMemory( handle, addr, class, ptr, len, &res_len );
         break;
 

@@ -1933,6 +1933,7 @@ enum server_fd_type
     client_ptr_t base;          /* view base address (page-aligned) */
     mem_size_t   size;          /* view size */
     file_pos_t   start;         /* start offset in mapping */
+    int          copy;          /* copy-on-write view, its writes stay private */
 @END
 
 
@@ -1967,6 +1968,14 @@ enum server_fd_type
 /* Unmap a memory view from the current process */
 @REQ(unmap_view)
     client_ptr_t base;          /* view base address */
+@END
+
+
+/* Check whether the pages of a file mapping view can be written other than through that view */
+@REQ(get_view_shared_write)
+    client_ptr_t base;          /* view base address */
+@REPLY
+    int          shared;        /* whether something else can write them, now or later */
 @END
 
 
