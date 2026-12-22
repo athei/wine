@@ -2100,6 +2100,45 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
 
 
 /***********************************************************************
+ *           make_pages_private
+ *
+ * Replace the shared pages in a range of a view without write access with a private copy-on-write
+ * mapping of the same pages. virtual_mutex must be held by caller.
+ */
+static BOOL make_pages_private( void *base, size_t size )
+{
+#ifdef __APPLE__
+    char *start, *addr = ROUND_ADDR( base, host_page_mask );
+    char *end = addr + ROUND_SIZE( base, size, host_page_mask );
+    kern_return_t kr;
+
+    while (addr < end)
+    {
+        /* VM_PROT_COPY loses writes that other threads make to the page during the call. A page that is
+         * copy-on-write already is private and may be written, any other page of such a view is not
+         * writable. */
+        for (start = addr; addr < end; addr += host_page_size)
+            if (get_host_page_vprot( addr ) & VPROT_WRITECOPY) break;
+
+        if (start == addr)
+        {
+            addr += host_page_size;
+            continue;
+        }
+        if ((kr = mach_vm_protect( mach_task_self(), (mach_vm_address_t)start, addr - start, FALSE,
+                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY )))
+        {
+            ERR( "failed to make %p-%p private, error %d\n", start, addr, kr );
+            mprotect_range( base, size, 0, 0 );
+            return FALSE;
+        }
+    }
+#endif
+    return TRUE;
+}
+
+
+/***********************************************************************
  *           set_protection
  *
  * Set page protections on a range of pages
@@ -2121,6 +2160,11 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
     }
 
     if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+    /* map_file_into_view() may have mapped a view without write access shared, and a write to its
+     * copy-on-write pages would then reach the file and the other views */
+    if ((vprot & VPROT_WRITECOPY) && !(view->protect & (VPROT_WRITE | VPROT_WRITECOPY)) &&
+        !make_pages_private( base, size ))
+        return STATUS_ACCESS_DENIED;
     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
     return STATUS_SUCCESS;
 }

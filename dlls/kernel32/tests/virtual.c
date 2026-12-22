@@ -4520,6 +4520,198 @@ static void test_mappings(void)
     test_mapping( INVALID_HANDLE_VALUE, SEC_COMMIT, FALSE );
 }
 
+/* writes to a view that was mapped without write access and then made copy-on-write */
+static void test_view_writecopy(void)
+{
+    static const struct
+    {
+        DWORD file_access, map_prot, view_access, prot;
+    }
+    tests[] =
+    {
+        { GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE, FILE_MAP_READ, PAGE_WRITECOPY },
+        { GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE, PAGE_EXECUTE_READWRITE,
+          FILE_MAP_READ | FILE_MAP_EXECUTE, PAGE_WRITECOPY },
+        { GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE, PAGE_EXECUTE_READWRITE,
+          FILE_MAP_READ | FILE_MAP_EXECUTE, PAGE_EXECUTE_WRITECOPY },
+        /* no VirtualProtect, WriteProcessMemory sets the protection */
+        { GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE, PAGE_EXECUTE_READWRITE,
+          FILE_MAP_READ | FILE_MAP_EXECUTE, 0 },
+        /* copy-on-write from the start */
+        { GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE, FILE_MAP_COPY, 0 },
+        { GENERIC_READ, PAGE_READONLY, FILE_MAP_READ, PAGE_WRITECOPY },
+    };
+    char path[MAX_PATH], file_name[MAX_PATH], buffer[4];
+    DWORD page = si.dwPageSize, old_prot, prot, size, i, j;
+    char *view, *other;
+    HANDLE file, map;
+    SIZE_T written;
+    BOOL ret;
+
+    GetTempPathA( MAX_PATH, path );
+    GetTempFileNameA( path, "map", 0, file_name );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        BOOL writable = tests[i].file_access & GENERIC_WRITE;
+
+        winetest_push_context( "%lu", i );
+
+        file = CreateFileA( file_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
+        ok( file != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
+        for (j = 0; j < 4; j++)
+        {
+            SetFilePointer( file, j * page, NULL, FILE_BEGIN );
+            ret = WriteFile( file, "file", 4, &size, NULL );
+            ok( ret, "WriteFile error %lu\n", GetLastError() );
+        }
+        SetFilePointer( file, 4 * page, NULL, FILE_BEGIN );
+        SetEndOfFile( file );
+        CloseHandle( file );
+
+        file = CreateFileA( file_name, tests[i].file_access, 0, NULL, OPEN_EXISTING, 0, 0 );
+        ok( file != INVALID_HANDLE_VALUE, "CreateFile error %lu\n", GetLastError() );
+        map = CreateFileMappingA( file, NULL, tests[i].map_prot, 0, 0, NULL );
+        ok( map != NULL, "CreateFileMapping error %lu\n", GetLastError() );
+        view = MapViewOfFile( map, tests[i].view_access, 0, 0, 0 );
+        ok( view != NULL, "MapViewOfFile error %lu\n", GetLastError() );
+        other = MapViewOfFile( map, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, 0 );
+        ok( other != NULL, "MapViewOfFile error %lu\n", GetLastError() );
+
+        /* write the second page only */
+        prot = 0;
+        ret = TRUE;
+        if (tests[i].prot) ret = VirtualProtect( view + page, page, tests[i].prot, &prot );
+        ok( ret, "VirtualProtect error %lu\n", GetLastError() );
+        if (ret)
+        {
+            if (tests[i].view_access & FILE_MAP_EXECUTE && !tests[i].prot)
+            {
+                ret = WriteProcessMemory( GetCurrentProcess(), view + page, "view", 4, &written );
+                ok( ret, "WriteProcessMemory error %lu\n", GetLastError() );
+            }
+            else memcpy( view + page, "view", 4 );
+
+            ok( !memcmp( view + page, "view", 4 ), "got %.4s in the view\n", view + page );
+            ok( !memcmp( other + page, "file", 4 ), "got %.4s in the other view\n", other + page );
+
+            /* it stays private under its old protection, and when it is made copy-on-write again */
+            if (tests[i].prot)
+            {
+                ret = VirtualProtect( view + page, page, prot, &old_prot );
+                ok( ret, "VirtualProtect error %lu\n", GetLastError() );
+                ok( !memcmp( view + page, "view", 4 ), "got %.4s in the view\n", view + page );
+                ret = VirtualProtect( view + page, page, tests[i].prot, &old_prot );
+                ok( ret, "VirtualProtect error %lu\n", GetLastError() );
+                ok( !memcmp( view + page, "view", 4 ), "got %.4s in the view\n", view + page );
+                memcpy( view + page, "copy", 4 );
+                ok( !memcmp( view + page, "copy", 4 ), "got %.4s in the view\n", view + page );
+                ok( !memcmp( other + page, "file", 4 ), "got %.4s in the other view\n", other + page );
+            }
+        }
+
+        /* the pages next to it still follow the file, which needs host pages of the same size */
+        if (writable && tests[i].view_access != FILE_MAP_COPY)
+        {
+            memcpy( other, "next", 4 );
+            memcpy( other + 2 * page, "next", 4 );
+            ok( !memcmp( view, "next", 4 ), "got %.4s in the first page\n", view );
+            ok( !memcmp( view + 2 * page, "next", 4 ), "got %.4s in the third page\n", view + 2 * page );
+        }
+
+        UnmapViewOfFile( other );
+        UnmapViewOfFile( view );
+        CloseHandle( map );
+
+        SetFilePointer( file, page, NULL, FILE_BEGIN );
+        ret = ReadFile( file, buffer, 4, &size, NULL );
+        ok( ret, "ReadFile error %lu\n", GetLastError() );
+        ok( !memcmp( buffer, "file", 4 ), "got %.4s in the file\n", buffer );
+        CloseHandle( file );
+
+        winetest_pop_context();
+    }
+    DeleteFileA( file_name );
+}
+
+struct writecopy_writer
+{
+    volatile LONG *ptr;
+    volatile LONG stop;
+    LONG writes, lost;
+};
+
+static DWORD WINAPI writecopy_writer_thread( void *arg )
+{
+    struct writecopy_writer *writer = arg;
+    unsigned int i;
+
+    while (!writer->stop)
+    {
+        *writer->ptr = ++writer->writes;
+        for (i = 0; i < 20; i++)
+        {
+            if (*writer->ptr == writer->writes) continue;
+            writer->lost++;
+            break;
+        }
+    }
+    return 0;
+}
+
+/* making a page copy-on-write again must not lose what another thread writes to it */
+static void test_view_writecopy_race(void)
+{
+    static const struct
+    {
+        DWORD access, prot;
+    }
+    tests[] =
+    {
+        { FILE_MAP_READ, PAGE_WRITECOPY },
+        { FILE_MAP_READ | FILE_MAP_EXECUTE, PAGE_EXECUTE_WRITECOPY },
+    };
+    struct writecopy_writer writer;
+    DWORD page = si.dwPageSize, old_prot, start, calls, failed, i;
+    HANDLE map, thread;
+    char *view;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%lu", i );
+
+        map = CreateFileMappingA( INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 4 * page, NULL );
+        ok( map != NULL, "CreateFileMapping error %lu\n", GetLastError() );
+        view = MapViewOfFile( map, tests[i].access, 0, 0, 0 );
+        ok( view != NULL, "MapViewOfFile error %lu\n", GetLastError() );
+        ret = VirtualProtect( view + page, page, tests[i].prot, &old_prot );
+        ok( ret, "VirtualProtect error %lu\n", GetLastError() );
+
+        memset( &writer, 0, sizeof(writer) );
+        writer.ptr = (LONG *)(view + page);
+        thread = CreateThread( NULL, 0, writecopy_writer_thread, &writer, 0, NULL );
+        ok( thread != NULL, "CreateThread error %lu\n", GetLastError() );
+
+        /* the other pages are not copy-on-write yet the first time */
+        calls = failed = 0;
+        for (start = GetTickCount(); GetTickCount() - start < 200; calls++)
+            if (!VirtualProtect( view, 4 * page, tests[i].prot, &old_prot )) failed++;
+
+        writer.stop = 1;
+        WaitForSingleObject( thread, INFINITE );
+        CloseHandle( thread );
+        ok( !failed, "%lu of %lu VirtualProtect calls failed\n", failed, calls );
+        ok( writer.writes, "nothing was written\n" );
+        ok( !writer.lost, "lost %ld of %ld writes in %lu VirtualProtect calls\n",
+            writer.lost, writer.writes, calls );
+
+        UnmapViewOfFile( view );
+        CloseHandle( map );
+        winetest_pop_context();
+    }
+}
+
 static void test_shared_memory(BOOL is_child)
 {
     HANDLE mapping;
@@ -4937,6 +5129,8 @@ START_TEST(virtual)
     test_shared_memory_ro(FALSE, FILE_MAP_COPY);
     test_shared_memory_ro(FALSE, FILE_MAP_COPY|FILE_MAP_WRITE);
     test_mappings();
+    test_view_writecopy();
+    test_view_writecopy_race();
     test_CreateFileMapping_protection();
     test_VirtualAlloc_protection();
     test_VirtualProtect();

@@ -568,8 +568,8 @@ static int is_view_shared_write( const struct memory_view *view )
     start = view->start & ~(file_pos_t)host_page_mask;
     end = round_size( view->start + view->size, host_page_mask );
 
-    /* The access that a view was mapped with does not matter. Where read-only views are shared
-     * mappings, setting one to PAGE_WRITECOPY, as WriteProcessMemory does, lets it write the section. */
+    /* Any view counts, whatever access it was mapped with. One without write access can't write the
+     * section, as its pages get private before they become copy-on-write, but is not told apart. */
     LIST_FOR_EACH_ENTRY( other, &section->views, struct memory_view, section_entry )
     {
         if (other == view) continue;
