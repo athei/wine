@@ -841,6 +841,8 @@ HWND get_desktop_window(void)
         PEB *peb = RtlGetCurrentPeb();
         HANDLE process = 0, thread;
         unsigned int status;
+        /* explorer serves every process on the desktop, so it doesn't belong in a job of this one */
+        ULONG flags = PROCESS_CREATE_FLAGS_WINE_NO_PARENT_JOB;
 
         SERVER_START_REQ( set_user_object_info )
         {
@@ -882,17 +884,16 @@ HWND get_desktop_window(void)
         {
             NtCurrentTeb64()->TlsSlots[WOW64_TLS_FILESYSREDIR] = TRUE;
             status = NtCreateUserProcess( &process, &thread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS,
-                                          NULL, NULL, 0, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, &params,
+                                          NULL, NULL, flags, 0, &params,
                                           &create_info, ps_attr );
             NtCurrentTeb64()->TlsSlots[WOW64_TLS_FILESYSREDIR] = FALSE;
         }
         else
             status = NtCreateUserProcess( &process, &thread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS,
-                                          NULL, NULL, 0, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, &params,
+                                          NULL, NULL, flags, 0, &params,
                                           &create_info, ps_attr );
         if (!status)
         {
-            NtResumeThread( thread, NULL );
             TRACE_(win)( "started explorer\n" );
             NtUserWaitForInputIdle( process, 10000, FALSE );
             NtClose( thread );

@@ -29,6 +29,7 @@
 #define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
+#include "wingdi.h"
 #include "winuser.h"
 #include "wincon.h"
 #include "winnls.h"
@@ -3041,6 +3042,48 @@ static void test_CompletionPort(void)
     CloseHandle(port);
 }
 
+static void test_job_desktop(void)
+{
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT port_info;
+    STARTUPINFOA si = { sizeof(si) };
+    char name[] = "winetest_job_desktop";
+    char buffer[MAX_PATH + 26];
+    PROCESS_INFORMATION pi;
+    HANDLE job, port;
+    HDESK desktop;
+    BOOL ret;
+
+    job = pCreateJobObjectW(NULL, NULL);
+    ok(job != NULL, "CreateJobObject error %lu\n", GetLastError());
+    port = pCreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    ok(port != NULL, "CreateIoCompletionPort error %lu\n", GetLastError());
+    port_info.CompletionKey = job;
+    port_info.CompletionPort = port;
+    ret = pSetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &port_info, sizeof(port_info));
+    ok(ret, "SetInformationJobObject error %lu\n", GetLastError());
+
+    /* a process that is the first one to use a desktop is still alone in its job */
+    desktop = CreateDesktopA(name, NULL, NULL, 0, GENERIC_ALL, NULL);
+    ok(!!desktop, "CreateDesktop error %lu\n", GetLastError());
+    si.lpDesktop = name;
+    sprintf(buffer, "\"%s\" process desktop", selfname);
+    ret = CreateProcessA(NULL, buffer, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    ok(ret, "CreateProcess error %lu\n", GetLastError());
+    ret = pAssignProcessToJobObject(job, pi.hProcess);
+    ok(ret, "AssignProcessToJobObject error %lu\n", GetLastError());
+    ResumeThread(pi.hThread);
+    wait_child_process(&pi);
+
+    test_completion(port, JOB_OBJECT_MSG_NEW_PROCESS, (DWORD_PTR)job, pi.dwProcessId, 0);
+    test_completion(port, JOB_OBJECT_MSG_EXIT_PROCESS, (DWORD_PTR)job, pi.dwProcessId, 100);
+    test_completion(port, JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO, (DWORD_PTR)job, 0, 100);
+    test_accounting(job, 1, 0, 0);
+
+    CloseDesktop(desktop);
+    CloseHandle(job);
+    CloseHandle(port);
+}
+
 static void test_KillOnJobClose(void)
 {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit_info;
@@ -5746,6 +5789,11 @@ START_TEST(process)
         {
             return;
         }
+        else if (!strcmp(myARGV[2], "desktop"))
+        {
+            ok(!!GetDesktopWindow(), "GetDesktopWindow failed\n");
+            return;
+        }
         else if (!strcmp(myARGV[2], "nested") && myARGC >= 4)
         {
             char                buffer[MAX_PATH + 26];
@@ -5856,6 +5904,7 @@ START_TEST(process)
     test_TerminateJobObject();
     test_QueryInformationJobObject();
     test_CompletionPort();
+    test_job_desktop();
     test_KillOnJobClose();
     test_WaitForJobObject();
     test_nested_jobs();

@@ -1341,7 +1341,7 @@ DECL_HANDLER(new_process)
     process->machine = req->machine;
     process->startup_info = (struct startup_info *)grab_object( info );
 
-    job = parent->job;
+    job = (req->flags & PROCESS_CREATE_FLAGS_WINE_NO_PARENT_JOB) ? NULL : parent->job;
     while (job)
     {
         if (!(job->limit_flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)

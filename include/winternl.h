@@ -4124,6 +4124,8 @@ typedef struct _RTL_PROCESS_MODULES
 #define PROCESS_CREATE_FLAGS_INHERIT_FROM_PARENT    0x00000100
 #define PROCESS_CREATE_FLAGS_SUSPENDED              0x00000200
 #define PROCESS_CREATE_FLAGS_EXTENDED_UNKNOWN       0x00000400
+/* this one is Wine specific: don't add the process to the jobs of its parent */
+#define PROCESS_CREATE_FLAGS_WINE_NO_PARENT_JOB     0x80000000
 
 typedef struct _RTL_PROCESS_MODULE_INFORMATION_EX
 {
