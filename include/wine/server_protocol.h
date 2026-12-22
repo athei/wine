@@ -2346,6 +2346,8 @@ struct map_view_request
     client_ptr_t base;
     mem_size_t   size;
     file_pos_t   start;
+    int          copy;
+    char __pad_52[4];
 };
 struct map_view_reply
 {
@@ -2410,6 +2412,21 @@ struct unmap_view_request
 struct unmap_view_reply
 {
     struct reply_header __header;
+};
+
+
+
+struct get_view_shared_write_request
+{
+    struct request_header __header;
+    char __pad_12[4];
+    client_ptr_t base;
+};
+struct get_view_shared_write_reply
+{
+    struct reply_header __header;
+    int          shared;
+    char __pad_12[4];
 };
 
 
@@ -6389,6 +6406,7 @@ enum request
     REQ_map_builtin_view,
     REQ_get_image_view_info,
     REQ_unmap_view,
+    REQ_get_view_shared_write,
     REQ_get_mapping_committed_range,
     REQ_add_mapping_committed_range,
     REQ_is_same_mapping,
@@ -6706,6 +6724,7 @@ union generic_request
     struct map_builtin_view_request map_builtin_view_request;
     struct get_image_view_info_request get_image_view_info_request;
     struct unmap_view_request unmap_view_request;
+    struct get_view_shared_write_request get_view_shared_write_request;
     struct get_mapping_committed_range_request get_mapping_committed_range_request;
     struct add_mapping_committed_range_request add_mapping_committed_range_request;
     struct is_same_mapping_request is_same_mapping_request;
@@ -7021,6 +7040,7 @@ union generic_reply
     struct map_builtin_view_reply map_builtin_view_reply;
     struct get_image_view_info_reply get_image_view_info_reply;
     struct unmap_view_reply unmap_view_reply;
+    struct get_view_shared_write_reply get_view_shared_write_reply;
     struct get_mapping_committed_range_reply get_mapping_committed_range_reply;
     struct add_mapping_committed_range_reply add_mapping_committed_range_reply;
     struct is_same_mapping_reply is_same_mapping_reply;
@@ -7258,6 +7278,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 998
+#define SERVER_PROTOCOL_VERSION 999
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
