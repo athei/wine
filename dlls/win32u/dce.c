@@ -202,11 +202,15 @@ static BOOL scaled_surface_flush( struct window_surface *window_surface, const R
 
     if (shape_changed)
     {
+        COLORREF color_key = window_surface->color_key;
         HRGN hrgn = map_dpi_region( window_surface->shape_region, surface->dpi * surface->scale.den, surface->scale.num );
+
+        /* the surface has the key as a pixel value */
+        if (color_key != CLR_INVALID) color_key = RGB( color_key >> 16, color_key >> 8, color_key );
         window_surface_set_shape( surface->target_surface, hrgn );
         if (hrgn) NtGdiDeleteObjectApp( hrgn );
 
-        window_surface_set_layered( surface->target_surface, window_surface->color_key,
+        window_surface_set_layered( surface->target_surface, color_key,
                                     window_surface->alpha_bits, window_surface->alpha_mask );
     }
 
