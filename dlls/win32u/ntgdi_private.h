@@ -198,6 +198,7 @@ extern void DC_UpdateXforms( DC * dc );
 /* dib.c */
 extern BOOL fill_color_table_from_pal_colors( BITMAPINFO *info, HDC hdc );
 extern const RGBQUAD *get_default_color_table( int bpp );
+extern HBITMAP create_memory_bitmap( void *bits, UINT width, UINT height );
 extern void fill_default_color_table( BITMAPINFO *info );
 extern void get_ddb_bitmapinfo( BITMAPOBJ *bmp, BITMAPINFO *info );
 extern BITMAPINFO *copy_packed_dib( const BITMAPINFO *src_info, UINT usage );
@@ -225,6 +226,7 @@ extern UINT get_dib_dc_color_table( HDC hdc, UINT startpos, UINT entries,
                                     RGBQUAD *colors );
 extern UINT set_dib_dc_color_table( HDC hdc, UINT startpos, UINT entries,
                                     const RGBQUAD *colors );
+extern struct window_surface *get_dc_window_surface( HDC hdc );
 extern void dibdrv_set_window_surface( DC *dc, struct window_surface *surface );
 
 /* driver.c */

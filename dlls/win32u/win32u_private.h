@@ -48,6 +48,8 @@ extern struct window_surface dummy_surface;
 extern void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, struct ratio scale,
                                    struct window_surface **window_surface );
 extern struct window_surface *get_driver_window_surface( struct window_surface *surface, struct ratio scale );
+extern D3DKMT_HANDLE get_shared_surface_handle( struct window_surface *surface );
+extern const WCHAR shared_surface_propW[];
 extern void erase_now( HWND hwnd, UINT rdw_flags );
 extern void flush_window_surfaces( BOOL idle );
 extern void move_window_bits( HWND hwnd, const struct window_rects *rects, const RECT *valid_rects );
@@ -346,6 +348,14 @@ extern void set_window_normal_placement( HWND hwnd, RECT rect );
 extern BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y );
 extern UINT set_window_style_bits( HWND hwnd, UINT set_bits, UINT clear_bits );
 extern void update_window_state( HWND hwnd );
+extern LRESULT share_window_surface( HWND hwnd, BOOL repaint );
+extern void flush_shared_window_surface( HWND hwnd, WPARAM wparam, LPARAM lparam );
+
+/* how long a process waits for the surface of another process's window, in ms */
+#define SURFACE_SHARE_TIMEOUT 100
+/* states of a window besides the global handle of its surface, which never has these values */
+#define SURFACE_SHARE_REFUSED 1  /* it has no surface to share */
+#define SURFACE_SHARE_PENDING 2  /* its thread did not answer yet, a posted message asks it */
 extern HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest );
 extern HWND get_shell_window(void);
 extern HWND get_progman_window(void);

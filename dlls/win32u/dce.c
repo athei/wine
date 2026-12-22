@@ -24,7 +24,12 @@
 #endif
 
 #include <assert.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "ntstatus.h"
 #include "ntgdi_private.h"
 #include "ntuser_private.h"
@@ -45,6 +50,7 @@ struct dce
     UINT        flags;
     LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
                                   always >= 1 for class DCEs */
+    HWND        remote_top;    /* toplevel of another process whose surface the DC draws into */
 };
 
 static struct list dce_list = LIST_INIT(dce_list);
@@ -144,12 +150,118 @@ static void create_offscreen_window_surface( HWND hwnd, const RECT *surface_rect
     if (previous) window_surface_release( previous );
 }
 
+/*******************************************************************
+ * Window surface memory shared between processes.
+ *
+ * A process that draws into a window of another one asks the window's thread for
+ * the surface (WM_WINE_SURFACE_SHARE), if the driver cannot draw without one. The
+ * window's process then keeps the surface in shared memory, which a D3DKMT resource
+ * hands over, and the drawing process tells it what it drew (WM_WINE_SURFACE_FLUSH).
+ * From then on the window's process publishes each surface of the window, or that it
+ * has none to share, in a window property, so that nobody has to ask it again. While
+ * the thread does not answer, the property says so, and nobody waits for it again.
+ */
+
+const WCHAR shared_surface_propW[] =
+    {'_','_','w','i','n','e','_','s','h','a','r','e','d','_','s','u','r','f','a','c','e',0};
+
+struct shared_surface
+{
+    LONG valid;  /* cleared once the window has another surface */
+    UINT hwnd;   /* the window */
+    RECT rect;   /* rect of the window surface */
+};
+
+#define SHARED_SURFACE_BITS 64  /* offset of the bits, 32-bit and top-down */
+
+C_ASSERT( sizeof(struct shared_surface) <= SHARED_SURFACE_BITS );
+
+static size_t get_shared_surface_size( const RECT *rect )
+{
+    return SHARED_SURFACE_BITS + (size_t)rect->right * rect->bottom * 4;
+}
+
+static struct shared_surface *map_shared_surface( int fd, size_t size )
+{
+    void *ptr = mmap( NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+    return ptr == MAP_FAILED ? NULL : ptr;
+}
+
+static HBITMAP create_shared_surface_bitmap( struct shared_surface *shared, const RECT *rect )
+{
+    return create_memory_bitmap( (char *)shared + SHARED_SURFACE_BITS, rect->right, rect->bottom );
+}
+
+static struct shared_surface *create_shared_surface( HWND hwnd, const RECT *rect, D3DKMT_HANDLE *local,
+                                                     D3DKMT_HANDLE *global )
+{
+    static LONG counter;
+    struct fd_desc desc = {.type = FD_OPAQUE};
+    size_t size = get_shared_surface_size( rect );
+    struct shared_surface *shared = NULL;
+    char name[32];
+    int fd;
+
+    snprintf( name, sizeof(name), "/wine-%x-%x", getpid(), (UINT)InterlockedIncrement( &counter ) );
+    if ((fd = shm_open( name, O_RDWR | O_CREAT | O_EXCL, 0600 )) == -1) return NULL;
+    shm_unlink( name );
+
+    if (!ftruncate( fd, size ) && (shared = map_shared_surface( fd, size )))
+    {
+        shared->hwnd = HandleToUlong( hwnd );
+        shared->rect = *rect;
+        shared->valid = TRUE;
+        *global = 0;
+        *local = d3dkmt_create_resource( fd, desc, global );
+        if (!*global)
+        {
+            munmap( shared, size );
+            shared = NULL;
+        }
+    }
+    close( fd );
+    return shared;
+}
+
+/* the mapping can be larger than the surface, as the host may round its size up */
+static struct shared_surface *open_shared_surface( HWND hwnd, D3DKMT_HANDLE global, RECT *rect, size_t *size )
+{
+    D3DKMT_ESCAPE escape = {.Type = D3DKMT_ESCAPE_GET_UNIX_FD_WINE};
+    struct shared_surface *shared = NULL;
+    struct fd_desc desc = {0};
+    struct stat st;
+    int fd = -1;
+
+    escape.hContext = d3dkmt_open_resource( global, NULL, &desc, NULL, NULL );
+    if (desc.type != FD_OPAQUE) return NULL;
+    escape.PrivateDriverDataSize = sizeof(fd);
+    escape.pPrivateDriverData = &fd;
+    if (!NtGdiDdDDIEscape( &escape ) && !fstat( fd, &st ) && (*size = st.st_size) > SHARED_SURFACE_BITS &&
+        (shared = map_shared_surface( fd, *size )))
+    {
+        *rect = shared->rect;
+        if (!ReadAcquire( &shared->valid ) || shared->hwnd != HandleToUlong( hwnd ) ||
+            rect->left < 0 || rect->top < 0 || rect->right <= rect->left || rect->bottom <= rect->top ||
+            get_shared_surface_size( rect ) > *size)
+        {
+            munmap( shared, *size );
+            shared = NULL;
+        }
+    }
+    if (fd != -1) close( fd );
+    d3dkmt_destroy_resource( escape.hContext );
+    return shared;
+}
+
 struct scaled_surface
 {
     struct window_surface  header;
     struct window_surface *target_surface;
     UINT                   dpi;
     struct ratio           scale;
+    struct shared_surface *shared;  /* memory of the bits, if other processes draw into them */
+    D3DKMT_HANDLE          local;   /* handles of the shared memory */
+    D3DKMT_HANDLE          global;
 };
 
 static struct scaled_surface *get_scaled_surface( struct window_surface *window_surface )
@@ -222,6 +334,12 @@ static void scaled_surface_destroy( struct window_surface *window_surface )
 {
     struct scaled_surface *surface = get_scaled_surface( window_surface );
     window_surface_release( surface->target_surface );
+    if (surface->shared)
+    {
+        InterlockedExchange( &surface->shared->valid, FALSE );
+        munmap( surface->shared, get_shared_surface_size( &window_surface->rect ) );
+        d3dkmt_destroy_resource( surface->local );
+    }
 }
 
 static const struct window_surface_funcs scaled_surface_funcs =
@@ -240,12 +358,15 @@ static void scaled_surface_set_target( struct scaled_surface *surface, struct wi
 }
 
 static struct window_surface *scaled_surface_create( HWND hwnd, const RECT *surface_rect, UINT dpi, struct ratio scale,
-                                                     struct window_surface *target_surface )
+                                                     struct window_surface *target_surface, BOOL share )
 {
     char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
     BITMAPINFO *info = (BITMAPINFO *)buffer;
     struct window_surface *window_surface;
+    struct shared_surface *shared = NULL;
+    D3DKMT_HANDLE local = 0, global = 0;
     struct scaled_surface *surface;
+    HBITMAP bitmap = 0;
 
     memset( info, 0, sizeof(*info) );
     info->bmiHeader.biSize        = sizeof(info->bmiHeader);
@@ -256,14 +377,54 @@ static struct window_surface *scaled_surface_create( HWND hwnd, const RECT *surf
     info->bmiHeader.biSizeImage   = get_dib_image_size( info );
     info->bmiHeader.biCompression = BI_RGB;
 
-    if ((window_surface = window_surface_create( &scaled_surface_funcs, hwnd, surface_rect, info, 0 )))
+    if (share)
+    {
+        if (!(shared = create_shared_surface( hwnd, surface_rect, &local, &global ))) return NULL;
+        if (!(bitmap = create_shared_surface_bitmap( shared, surface_rect ))) goto failed;
+    }
+
+    if ((window_surface = window_surface_create( &scaled_surface_funcs, hwnd, surface_rect, info, bitmap )))
     {
         surface = get_scaled_surface( window_surface );
         surface->dpi = dpi;
+        surface->shared = shared;
+        surface->local = local;
+        surface->global = global;
         scaled_surface_set_target( surface, target_surface, scale );
+        return window_surface;
     }
+    if (bitmap) NtGdiDeleteObjectApp( bitmap );
 
-    return window_surface;
+failed:
+    if (shared)
+    {
+        munmap( shared, get_shared_surface_size( surface_rect ) );
+        d3dkmt_destroy_resource( local );
+    }
+    return NULL;
+}
+
+/* copy the bits and the pending bounds between surfaces of the same size */
+static void copy_window_surface( struct window_surface *dst, struct window_surface *src )
+{
+    HDC hdc_dst = NtGdiCreateCompatibleDC( 0 ), hdc_src = NtGdiCreateCompatibleDC( 0 );
+
+    window_surface_lock( src );
+    NtGdiSelectBitmap( hdc_src, src->color_bitmap );
+    NtGdiSelectBitmap( hdc_dst, dst->color_bitmap );
+    NtGdiStretchBlt( hdc_dst, 0, 0, dst->rect.right, dst->rect.bottom,
+                     hdc_src, 0, 0, src->rect.right, src->rect.bottom, SRCCOPY, 0 );
+    dst->bounds = src->bounds;
+    window_surface_unlock( src );
+
+    NtGdiDeleteObjectApp( hdc_dst );
+    NtGdiDeleteObjectApp( hdc_src );
+}
+
+D3DKMT_HANDLE get_shared_surface_handle( struct window_surface *surface )
+{
+    if (!surface || surface->funcs != &scaled_surface_funcs) return 0;
+    return get_scaled_surface( surface )->global;
 }
 
 static RECT get_surface_rect( RECT rect )
@@ -281,8 +442,10 @@ static RECT get_surface_rect( RECT rect )
 void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, struct ratio scale,
                             struct window_surface **window_surface )
 {
-    struct window_surface *previous, *driver_surface;
+    struct window_surface *previous, *driver_surface, *shared_surface;
+    BOOL share = !create_layered && (win_get_flags( hwnd ) & WIN_SHARED_SURFACE);
     UINT dpi = get_dpi_for_window( hwnd );
+    BOOL is_scaled = dpi != scale.num || scale.den != 1;
     RECT monitor_rect;
 
     monitor_rect = get_surface_rect( map_dpi_rect( *surface_rect, dpi * scale.den, scale.num ) );
@@ -304,7 +467,19 @@ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_
         return;
     }
 
-    if (!driver_surface || (dpi == scale.num && scale.den == 1))
+    previous = *window_surface;
+    if (share && driver_surface && driver_surface != &dummy_surface && !get_shared_surface_handle( previous ) &&
+        (shared_surface = scaled_surface_create( hwnd, surface_rect, dpi, scale, driver_surface, TRUE )))
+    {
+        if (previous && previous != &dummy_surface) copy_window_surface( shared_surface, previous );
+        else if (!is_scaled) copy_window_surface( shared_surface, driver_surface );
+        if (previous) window_surface_release( previous );
+        window_surface_release( driver_surface );
+        *window_surface = shared_surface;
+        return;
+    }
+
+    if (!driver_surface || (!is_scaled && !get_shared_surface_handle( previous )))
     {
         if (*window_surface) window_surface_release( *window_surface );
         *window_surface = driver_surface;
@@ -312,7 +487,7 @@ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_
     }
 
     /* reuse previous scaling surface, update its target to the driver surface */
-    if ((previous = *window_surface) && previous->funcs == &scaled_surface_funcs)
+    if (previous && previous->funcs == &scaled_surface_funcs)
     {
         struct scaled_surface *surface = get_scaled_surface( previous );
         scaled_surface_set_target( surface, driver_surface, scale );
@@ -321,7 +496,7 @@ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_
     }
     if (previous) window_surface_release( previous );
 
-    *window_surface = scaled_surface_create( hwnd, surface_rect, dpi, scale, driver_surface );
+    *window_surface = scaled_surface_create( hwnd, surface_rect, dpi, scale, driver_surface, FALSE );
     window_surface_release( driver_surface );
 }
 
@@ -557,8 +732,8 @@ static void *window_surface_get_color( struct window_surface *surface, BITMAPINF
     return gdi_bits.ptr;
 }
 
-struct window_surface *window_surface_create( const struct window_surface_funcs *funcs, HWND hwnd,
-                                              const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
+static struct window_surface *alloc_window_surface( const struct window_surface_funcs *funcs, HWND hwnd,
+                                                    const RECT *rect, HBITMAP bitmap )
 {
     struct window_surface *surface;
 
@@ -570,16 +745,25 @@ struct window_surface *window_surface_create( const struct window_surface_funcs 
     surface->color_key = CLR_INVALID;
     surface->alpha_bits = -1;
     surface->alpha_mask = 0;
+    surface->color_bitmap = bitmap;
     reset_bounds( &surface->bounds );
+    pthread_mutex_init( &surface->mutex, NULL );
+    return surface;
+}
 
-    if (!bitmap) bitmap = NtGdiCreateDIBSection( 0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, NULL );
-    if (!(surface->color_bitmap = bitmap))
+struct window_surface *window_surface_create( const struct window_surface_funcs *funcs, HWND hwnd,
+                                              const RECT *rect, BITMAPINFO *info, HBITMAP bitmap )
+{
+    struct window_surface *surface;
+    HBITMAP new_bitmap = 0;
+
+    if (!bitmap && !(bitmap = new_bitmap = NtGdiCreateDIBSection( 0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, NULL )))
+        return NULL;
+    if (!(surface = alloc_window_surface( funcs, hwnd, rect, bitmap )))
     {
-        free( surface );
+        if (new_bitmap) NtGdiDeleteObjectApp( new_bitmap );
         return NULL;
     }
-
-    pthread_mutex_init( &surface->mutex, NULL );
 
     memset( window_surface_get_color( surface, info ), 0xff, info->bmiHeader.biSizeImage );
 
@@ -750,7 +934,12 @@ void register_window_surface( struct window_surface *old, struct window_surface 
     if (new == &dummy_surface) new = NULL;
     if (old == new) return;
     pthread_mutex_lock( &surfaces_lock );
-    if (old) list_remove( &old->entry );
+    if (old)
+    {
+        list_remove( &old->entry );
+        if (get_shared_surface_handle( old ))
+            InterlockedExchange( &get_scaled_surface( old )->shared->valid, FALSE );
+    }
     if (new) list_add_tail( &window_surfaces, &new->entry );
     pthread_mutex_unlock( &surfaces_lock );
 }
@@ -776,6 +965,232 @@ void flush_window_surfaces( BOOL idle )
         window_surface_flush( surface );
 done:
     pthread_mutex_unlock( &surfaces_lock );
+}
+
+/*******************************************************************
+ * Window surface of another process.
+ */
+
+struct remote_surface
+{
+    struct window_surface  header;
+    struct shared_surface *shared;
+    size_t                 size;    /* size of the mapping */
+    LONG                   lost;    /* did not fit the window, which was asked to paint */
+};
+
+static struct remote_surface *get_remote_surface( struct window_surface *window_surface )
+{
+    return CONTAINING_RECORD( window_surface, struct remote_surface, header );
+}
+
+static BOOL is_remote_surface_valid( struct window_surface *window_surface )
+{
+    return ReadAcquire( &get_remote_surface( window_surface )->shared->valid );
+}
+
+static void make_dc_dirty( struct dce *dce );
+
+/* have the DCs that draw into the toplevel of another process look up its surface again */
+static void invalidate_remote_dces( HWND toplevel )
+{
+    struct dce *dce;
+
+    user_lock();
+    LIST_FOR_EACH_ENTRY( dce, &dce_list, struct dce, entry )
+        if (dce->hwnd && dce->remote_top == toplevel) make_dc_dirty( dce );
+    user_unlock();
+}
+
+/* Have the thread of the toplevel share its surface and paint the window, as a drawing was lost. */
+static BOOL request_remote_repaint( HWND toplevel )
+{
+    TRACE( "window %p\n", toplevel );
+    return NtUserPostMessage( toplevel, WM_WINE_SURFACE_SHARE, TRUE, 0 );
+}
+
+static void remote_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
+{
+}
+
+static BOOL remote_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+                                  const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                  const BITMAPINFO *shape_info, const void *shape_bits )
+{
+    if (!is_remote_surface_valid( window_surface ))
+    {
+        /* the window has another surface by now */
+        invalidate_remote_dces( window_surface->hwnd );
+        request_remote_repaint( window_surface->hwnd );
+    }
+    else NtUserPostMessage( window_surface->hwnd, WM_WINE_SURFACE_FLUSH, MAKELONG( dirty->left, dirty->top ),
+                            MAKELONG( dirty->right, dirty->bottom ) );
+    return TRUE;
+}
+
+static void remote_surface_destroy( struct window_surface *window_surface )
+{
+    struct remote_surface *surface = get_remote_surface( window_surface );
+    munmap( surface->shared, surface->size );
+}
+
+static const struct window_surface_funcs remote_surface_funcs =
+{
+    .size = sizeof(struct remote_surface),
+    .set_clip = remote_surface_set_clip,
+    .flush = remote_surface_flush,
+    .destroy = remote_surface_destroy
+};
+
+static struct window_surface *remote_surface_open( HWND toplevel, D3DKMT_HANDLE global )
+{
+    struct window_surface *window_surface;
+    struct shared_surface *shared;
+    HBITMAP bitmap;
+    size_t size;
+    RECT rect;
+
+    if (!(shared = open_shared_surface( toplevel, global, &rect, &size ))) return NULL;
+    if ((bitmap = create_shared_surface_bitmap( shared, &rect )))
+    {
+        if ((window_surface = alloc_window_surface( &remote_surface_funcs, toplevel, &rect, bitmap )))
+        {
+            get_remote_surface( window_surface )->shared = shared;
+            get_remote_surface( window_surface )->size = size;
+            return window_surface;
+        }
+        NtGdiDeleteObjectApp( bitmap );
+    }
+    munmap( shared, size );
+    return NULL;
+}
+
+/* find an open surface of the toplevel of another process, surfaces_lock must be held */
+static struct window_surface *find_remote_surface( HWND toplevel )
+{
+    struct window_surface *surface;
+
+    LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
+    {
+        if (surface->funcs != &remote_surface_funcs || surface->hwnd != toplevel) continue;
+        if (!is_remote_surface_valid( surface )) continue;
+        window_surface_add_ref( surface );
+        return surface;
+    }
+    return NULL;
+}
+
+/* close the surfaces that their windows no longer use */
+static void close_unused_remote_surfaces(void)
+{
+    struct window_surface *surface, *next;
+    struct list unused = LIST_INIT( unused );
+
+    pthread_mutex_lock( &surfaces_lock );
+    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &window_surfaces, struct window_surface, entry )
+    {
+        if (surface->funcs != &remote_surface_funcs) continue;
+        if (is_remote_surface_valid( surface ) && is_window( surface->hwnd )) continue;
+        list_remove( &surface->entry );
+        list_add_tail( &unused, &surface->entry );
+    }
+    pthread_mutex_unlock( &surfaces_lock );
+
+    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &unused, struct window_surface, entry )
+    {
+        list_remove( &surface->entry );
+        invalidate_remote_dces( surface->hwnd );
+        window_surface_flush( surface );  /* what is pending is lost, and the window has to know */
+        window_surface_release( surface );
+    }
+}
+
+/* Open the surface that the toplevel of another process has published. Return FALSE if its
+ * thread has to be asked, as nobody did yet or the surface is being replaced. */
+static BOOL open_published_surface( HWND toplevel, struct window_surface **surface )
+{
+    ULONG_PTR state = (ULONG_PTR)NtUserGetProp( toplevel, shared_surface_propW );
+
+    *surface = NULL;
+    if (state == SURFACE_SHARE_REFUSED || state == SURFACE_SHARE_PENDING) return TRUE;
+    return state && (*surface = remote_surface_open( toplevel, state ));
+}
+
+/* ask the thread of the toplevel for its surface, unless its state is known */
+static struct window_surface *request_remote_surface( HWND toplevel )
+{
+    struct window_surface *surface;
+    LRESULT state;
+
+    if (open_published_surface( toplevel, &surface )) return surface;
+
+    /* SMTO_BLOCK, as programs do not expect GetDC to call their window procedures */
+    if ((state = send_message_timeout( toplevel, WM_WINE_SURFACE_SHARE, FALSE, 0,
+                                       SMTO_ABORTIFHUNG | SMTO_BLOCK, SURFACE_SHARE_TIMEOUT, FALSE )))
+        return state == SURFACE_SHARE_REFUSED ? NULL : remote_surface_open( toplevel, state );
+    if (open_published_surface( toplevel, &surface )) return surface;
+
+    /* The server drops a sent message that timed out. What is drawn until the thread answers is
+     * lost, so post one that has the window painted then. The thread always publishes a state
+     * when it gets to the message, so set this one before. */
+    NtUserSetProp( toplevel, shared_surface_propW, (HANDLE)SURFACE_SHARE_PENDING );
+    if (!request_remote_repaint( toplevel )) NtUserRemoveProp( toplevel, shared_surface_propW );
+    return NULL;
+}
+
+/* Get the surface of the toplevel of another process, NULL if it does not share one. The
+ * caller must not hold the user lock. */
+static struct window_surface *get_remote_window_surface( HWND toplevel, const RECT *top_rect )
+{
+    struct window_surface *surface, *other;
+
+    pthread_mutex_lock( &surfaces_lock );
+    surface = find_remote_surface( toplevel );
+    pthread_mutex_unlock( &surfaces_lock );
+
+    if (!surface)
+    {
+        close_unused_remote_surfaces();
+        if (!(surface = request_remote_surface( toplevel ))) return NULL;
+
+        pthread_mutex_lock( &surfaces_lock );
+        if (!(other = find_remote_surface( toplevel )))
+        {
+            window_surface_add_ref( surface );
+            list_add_tail( &window_surfaces, &surface->entry );
+        }
+        pthread_mutex_unlock( &surfaces_lock );
+        if (other)
+        {
+            window_surface_release( surface );
+            surface = other;
+        }
+        else invalidate_remote_dces( toplevel );  /* some may have got no surface before */
+        TRACE( "using surface %p %s of window %p\n", surface, wine_dbgstr_rect( &surface->rect ), toplevel );
+    }
+
+    if (surface->rect.right - surface->rect.left == top_rect->right - top_rect->left &&
+        surface->rect.bottom - surface->rect.top == top_rect->bottom - top_rect->top) return surface;
+
+    WARN( "surface %p %s of window %p does not match %s\n", surface, wine_dbgstr_rect( &surface->rect ),
+          toplevel, wine_dbgstr_rect( top_rect ) );
+    if (!InterlockedExchange( &get_remote_surface( surface )->lost, TRUE )) request_remote_repaint( toplevel );
+    window_surface_release( surface );
+    return NULL;
+}
+
+/* Get the surface of another process that a DC has drawn into. The window may have another
+ * one by now: flushing this one then has the window painted. */
+static struct window_surface *get_remote_dc_surface( const struct dce *dce )
+{
+    return dce->remote_top ? get_dc_window_surface( dce->hdc ) : NULL;
+}
+
+static void flush_remote_dc_surface( struct window_surface *surface )
+{
+    if (!surface) return;
+    window_surface_flush( surface );
+    window_surface_release( surface );
 }
 
 /***********************************************************************
@@ -831,8 +1246,11 @@ static void update_visible_region( struct dce *dce )
     DWORD flags = dce->flags;
     DWORD paint_flags = 0;
     size_t size = 256;
-    RECT win_rect, top_rect;
+    RECT win_rect, top_rect, rect;
     WND *win;
+
+    flush_remote_dc_surface( get_remote_dc_surface( dce ) );
+    dce->remote_top = 0;
 
     /* don't clip siblings if using parent clip region */
     if (flags & DCX_PARENTCLIP) flags &= ~DCX_CLIPSIBLINGS;
@@ -882,6 +1300,12 @@ static void update_visible_region( struct dce *dce )
             if (surface) window_surface_add_ref( surface );
             release_win_ptr( win );
         }
+        else if (win == WND_OTHER_PROCESS && !user_driver->dc_funcs.pPutImage)
+        {
+            dce->remote_top = top_win;
+            if (NtGdiGetRgnBox( vis_rgn, &rect ) > NULLREGION)
+                surface = get_remote_window_surface( top_win, &top_rect );
+        }
     }
 
     if (surface)
@@ -920,6 +1344,7 @@ static void release_dce( struct dce *dce )
     if (dce->clip_rgn) NtGdiDeleteObjectApp( dce->clip_rgn );
     dce->clip_rgn = 0;
     dce->hwnd     = 0;
+    dce->remote_top = 0;
     dce->flags   &= DCX_CACHE;
 }
 
@@ -1001,6 +1426,7 @@ static struct dce *alloc_dce(void)
     dce->clip_rgn  = 0;
     dce->flags     = 0;
     dce->count     = 1;
+    dce->remote_top = 0;
 
     set_dc_dce( dce->hdc, dce );
     return dce;
@@ -1254,6 +1680,7 @@ void invalidate_dce( WND *win, const RECT *old_rect )
 static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
 {
     struct list drawables = LIST_INIT( drawables );
+    struct window_surface *remote_surface = NULL;
     struct dce *dce;
     BOOL ret = FALSE;
 
@@ -1271,10 +1698,12 @@ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
             set_dc_pixel_format_internal( hdc, 0, &drawables );
             set_dce_flags( dce->hdc, DCHF_DISABLEDC );
         }
+        remote_surface = get_remote_dc_surface( dce );
         ret = TRUE;
     }
     user_unlock();
 
+    flush_remote_dc_surface( remote_surface );
     release_opengl_drawables( &drawables );
     return ret;
 }
@@ -1414,7 +1843,7 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
     dce->flags = (dce->flags & ~user_flags) | (flags & user_flags);
 
     /* cross-process invalidation is not supported yet, so always update the vis rgn */
-    if (!is_current_process_window( hwnd )) update_vis_rgn = TRUE;
+    if (!is_current_process_window( hwnd ) || dce->remote_top) update_vis_rgn = TRUE;
 
     if (set_dce_flags( dce->hdc, DCHF_VALIDATEVISRGN )) update_vis_rgn = TRUE;  /* DC was dirty */
 

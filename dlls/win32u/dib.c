@@ -1597,6 +1597,32 @@ static const struct gdi_obj_funcs memory_dib_funcs =
     .pDeleteObject = memory_dib_DeleteObject,
 };
 
+/* create a top-down 32-bit bitmap over memory that the caller keeps mapped */
+HBITMAP create_memory_bitmap( void *bits, UINT width, UINT height )
+{
+    BITMAPOBJ *bmp;
+    HBITMAP bitmap;
+
+    if (!(bmp = calloc( 1, sizeof(*bmp) ))) return 0;
+
+    bmp->dib.dsBm.bmWidth      = width;
+    bmp->dib.dsBm.bmHeight     = height;
+    bmp->dib.dsBm.bmWidthBytes = get_dib_stride( width, 32 );
+    bmp->dib.dsBm.bmPlanes     = 1;
+    bmp->dib.dsBm.bmBitsPixel  = 32;
+    bmp->dib.dsBm.bmBits       = bits;
+
+    bmp->dib.dsBmih.biSize        = sizeof(bmp->dib.dsBmih);
+    bmp->dib.dsBmih.biWidth       = width;
+    bmp->dib.dsBmih.biHeight      = -(LONG)height;
+    bmp->dib.dsBmih.biPlanes      = 1;
+    bmp->dib.dsBmih.biBitCount    = 32;
+    bmp->dib.dsBmih.biCompression = BI_RGB;
+
+    if (!(bitmap = alloc_gdi_handle( &bmp->obj, NTGDI_OBJ_BITMAP, &memory_dib_funcs ))) free( bmp );
+    return bitmap;
+}
+
 /***********************************************************************
  *           NtGdiDdDDICreateDCFromMemory    (win32u.@)
  */

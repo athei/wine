@@ -2369,6 +2369,37 @@ static BOOL is_fullscreen( const MONITORINFO *info, const RECT *rect )
            rect->top <= info->rcMonitor.top && rect->bottom >= info->rcMonitor.bottom;
 }
 
+/* Get the surface of a window of the current process that other processes can draw into, with
+ * its shared handle, 0 if it is not shared. */
+static struct window_surface *get_shareable_window_surface( HWND hwnd, D3DKMT_HANDLE *global )
+{
+    struct window_surface *surface = NULL;
+    WND *win;
+
+    *global = 0;
+    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return NULL;
+    if (win->surface && win->surface != &dummy_surface && !win->surface->alpha_mask)
+    {
+        window_surface_add_ref( (surface = win->surface) );
+        *global = get_shared_surface_handle( surface );
+    }
+    release_win_ptr( win );
+    return surface;
+}
+
+/* Tell the processes that draw into a window which surface it has now. */
+static ULONG_PTR publish_shared_surface( HWND hwnd )
+{
+    struct window_surface *surface;
+    D3DKMT_HANDLE global;
+    ULONG_PTR state;
+
+    if ((surface = get_shareable_window_surface( hwnd, &global ))) window_surface_release( surface );
+    state = global ? global : SURFACE_SHARE_REFUSED;
+    NtUserSetProp( hwnd, shared_surface_propW, (HANDLE)state );
+    return state;
+}
+
 /***********************************************************************
  *           apply_window_pos
  *
@@ -2382,7 +2413,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
     HWND owner_hint, surface_win = 0, toplevel;
     struct ratio scale;
     UINT dpi = get_thread_dpi();
-    BOOL ret, is_layered, is_child, need_icons = FALSE;
+    BOOL ret, is_layered, is_child, is_shared, need_icons = FALSE;
     struct window_rects old_rects;
     RECT extra_rects[3];
     struct window_surface *old_surface;
@@ -2401,6 +2432,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
 
     if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
     old_surface = win->surface;
+    is_shared = !!(win->flags & WIN_SHARED_SURFACE);
     if (old_surface != new_surface) swp_flags |= SWP_FRAMECHANGED;  /* force refreshing non-client area */
 
     if (new_surface == &dummy_surface) swp_flags |= SWP_NOREDRAW;
@@ -2541,6 +2573,9 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
                 move_window_bits( hwnd, new_rects, valid_rects );
             }
         }
+
+        /* not before the bits have moved, or they could end up over a drawing of another process */
+        if (is_shared && old_surface != new_surface) publish_shared_surface( hwnd );
 
         if (need_icons && (icon = get_window_icon_info( hwnd, ICON_BIG, icon, &ii )))
         {
@@ -5021,12 +5056,9 @@ UINT WINAPI NtUserArrangeIconicWindows( HWND parent )
     return count;
 }
 
-/*******************************************************************
- *           update_window_state
- *
- * Trigger an update of the window's driver state and surface.
- */
-void update_window_state( HWND hwnd )
+/* Update the driver state and surface of a window of the current thread. A new surface
+ * of the size of kept_rect already has the bits of the previous one. */
+static void refresh_window_state( HWND hwnd, const RECT *kept_rect )
 {
     static const UINT swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE |
                                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
@@ -5035,21 +5067,79 @@ void update_window_state( HWND hwnd )
     struct window_surface *surface;
     struct window_rects new_rects;
 
-    if (!is_current_thread_window( hwnd ))
-    {
-        NtUserPostMessage( hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
-        return;
-    }
-
     context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
     get_window_rects( hwnd, COORDS_PARENT, &new_rects, get_thread_dpi() );
     valid_rects[0] = valid_rects[1] = new_rects.client;
 
     surface = get_window_surface( hwnd, swp_flags, FALSE, &new_rects, &surface_rect );
+    if (kept_rect && surface && EqualRect( &surface->rect, kept_rect )) memset( valid_rects, 0, sizeof(valid_rects) );
     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, valid_rects );
     if (surface) window_surface_release( surface );
 
     set_thread_dpi_awareness_context( context );
+}
+
+/*******************************************************************
+ *           update_window_state
+ *
+ * Trigger an update of the window's driver state and surface.
+ */
+void update_window_state( HWND hwnd )
+{
+    if (is_current_thread_window( hwnd )) refresh_window_state( hwnd, NULL );
+    else NtUserPostMessage( hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0 );
+}
+
+/*******************************************************************
+ *           share_window_surface
+ *
+ * Move the window surface into memory shared with other processes, for one that
+ * draws into the window, and return its global handle, or SURFACE_SHARE_REFUSED.
+ * The surfaces that follow it are shared as well. Repaint the window if the other
+ * process lost what it drew.
+ */
+LRESULT share_window_surface( HWND hwnd, BOOL repaint )
+{
+    struct window_surface *surface;
+    D3DKMT_HANDLE global;
+    ULONG_PTR state;
+
+    win_set_flags( hwnd, WIN_SHARED_SURFACE, 0 );
+    if ((surface = get_shareable_window_surface( hwnd, &global )))
+    {
+        if (!global) refresh_window_state( hwnd, &surface->rect );
+        window_surface_release( surface );
+    }
+    state = publish_shared_surface( hwnd );
+    TRACE( "hwnd %p, state %#lx, repaint %d\n", hwnd, state, repaint );
+
+    if (repaint && state != SURFACE_SHARE_REFUSED)
+        NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ALLCHILDREN );
+    return state;
+}
+
+/*******************************************************************
+ *           flush_shared_window_surface
+ *
+ * Add the rect that another process drew into the window surface to its dirty area.
+ */
+void flush_shared_window_surface( HWND hwnd, WPARAM wparam, LPARAM lparam )
+{
+    RECT rect = {LOWORD(wparam), HIWORD(wparam), LOWORD(lparam), HIWORD(lparam)};
+    struct window_surface *surface;
+    D3DKMT_HANDLE global;
+
+    if (!(surface = get_shareable_window_surface( hwnd, &global ))) return;
+    if (global)
+    {
+        RECT bounds = {0, 0, surface->rect.right, surface->rect.bottom};
+
+        window_surface_lock( surface );
+        if (intersect_rect( &rect, &rect, &bounds )) add_bounds_rect( &surface->bounds, &rect );
+        window_surface_unlock( surface );
+    }
+    window_surface_release( surface );
+    flush_window_surfaces( FALSE );
 }
 
 /***********************************************************************

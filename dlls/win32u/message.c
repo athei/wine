@@ -2281,6 +2281,11 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     case WM_WINE_SETPIXELFORMAT:
         set_window_pixel_format( hwnd, wparam, lparam );
         return 0;
+    case WM_WINE_SURFACE_SHARE:
+        return share_window_surface( hwnd, wparam );
+    case WM_WINE_SURFACE_FLUSH:
+        flush_shared_window_surface( hwnd, wparam, lparam );
+        return 0;
     case WM_WINE_TRACKMOUSEEVENT:
     {
         TRACKMOUSEEVENT info;
