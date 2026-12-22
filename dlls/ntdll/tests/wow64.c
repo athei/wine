@@ -2132,13 +2132,35 @@ static void test_cross_process_work_list(void)
     ok( !list->work_list.first, "list not empty %x\n", list->work_list.first );
     ok( !ptr, "got ptr %p\n", ptr );
 
+    /* entries added after a flush request on an empty list */
+    res = pRtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+    ok( res == TRUE, "RtlWow64RequestCrossProcessHeavyFlush failed\n" );
+    for (i = 0; i < 2; i++)
+    {
+        ptr = pRtlWow64PopCrossProcessWorkFromFreeList( &list->free_list );
+        ptr->addr = 0x1000 + i;
+        res = pRtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, ptr, (void **)&ret );
+        ok( res == TRUE, "RtlWow64PushCrossProcessWorkOntoWorkList failed\n" );
+        ok( list->work_list.first & CROSS_PROCESS_LIST_FLUSH, "flush flag not set %x\n", list->work_list.first );
+    }
+    flush = 0xcc;
+    ptr = pRtlWow64PopAllCrossProcessWorkFromWorkList( &list->work_list, &flush );
+    ok( flush == TRUE, "RtlWow64PopAllCrossProcessWorkFromWorkList flush not set\n" );
+    ok( list->work_list.counter == 13, "wrong counter %u\n", list->work_list.counter );
+    ok( !list->work_list.first, "list not empty %x\n", list->work_list.first );
+    ok( ptr->addr == 0x1000, "wrong addr %s\n", wine_dbgstr_longlong(ptr->addr) );
+    ok( ptr->next, "next not set\n" );
+    ptr = CROSS_PROCESS_LIST_ENTRY( &list->work_list, ptr->next );
+    ok( ptr->addr == 0x1001, "wrong addr %s\n", wine_dbgstr_longlong(ptr->addr) );
+    ok( !ptr->next, "list not terminated %x\n", ptr->next );
+
     for (i = 0; i < count; i++)
     {
         ptr = pRtlWow64PopCrossProcessWorkFromFreeList( &list->free_list );
         if (!ptr) break;
-        ok( list->free_list.counter == count + 3 + i, "wrong counter %u\n", list->free_list.counter );
+        ok( list->free_list.counter == count + 5 + i, "wrong counter %u\n", list->free_list.counter );
     }
-    ok( list->free_list.counter == count + 2 + i, "wrong counter %u\n", list->free_list.counter );
+    ok( list->free_list.counter == count + 4 + i, "wrong counter %u\n", list->free_list.counter );
     ok( !list->free_list.first, "first still set %x\n", list->free_list.first );
 
     free( list );

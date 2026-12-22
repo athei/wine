@@ -451,7 +451,8 @@ BOOLEAN WINAPI RtlWow64PushCrossProcessWorkOntoWorkList( CROSS_PROCESS_WORK_HDR 
     do
     {
         prev.hdr = list->hdr;
-        entry->next = prev.first;
+        /* the flag of an empty list would make the header look like one more entry */
+        entry->next = prev.first & ~CROSS_PROCESS_LIST_FLUSH;
         new.first = ((char *)entry - (char *)list) | (prev.first & CROSS_PROCESS_LIST_FLUSH);
         new.counter = prev.counter + 1;
     } while (InterlockedCompareExchange64( &list->hdr, new.hdr, prev.hdr ) != prev.hdr);
