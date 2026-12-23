@@ -95,6 +95,7 @@ enum {
     NSTimeInterval cursorReassertTime;
     NSTimeInterval lastCursorReassertMoveTime;
     BOOL        cursorReassertScheduled;
+    BOOL        hiddenCursorCheckScheduled;
 
     NSTimeInterval lastSetCursorPositionTime;
 
