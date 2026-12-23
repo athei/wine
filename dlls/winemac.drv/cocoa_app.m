@@ -55,6 +55,9 @@ static NSString* const WineActivatingAppConfigDirKey = @"ActivatingAppConfigDir"
 static const NSTimeInterval WineCursorReassertInterval = 0.5;
 static const NSTimeInterval WineCursorReassertMoveSpacing = 0.05;
 
+/* How often the cursor on the screen is checked while the program hides it. */
+static const NSTimeInterval WineHiddenCursorCheckInterval = 0.25;
+
 
 #if !defined(MAC_OS_VERSION_14_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_14_0
 @interface NSApplication (CooperativeActivationSelectorsForOldSDKs)
@@ -1203,12 +1206,51 @@ static NSString* WineLocalizedString(unsigned int stringID)
         });
     }
 
+    /* Whether the window server shows blank_cursor().  No system cursor has
+       that size.  +[NSCursor currentSystemCursor] is deprecated and documented
+       to return nil in a future macOS.  That counts as not blank, so the
+       caller then sets the cursor at every check. */
+    - (BOOL) screenShowsBlankCursor
+    {
+        NSImage* shown = [[NSCursor currentSystemCursor] image];
+        return shown && NSEqualSizes([shown size], [[blank_cursor() image] size]);
+    }
+
+    /* The window server can show the arrow while AppKit still records the
+       blank cursor (see updateCursor:), also with the pointer at rest and with
+       no event that tells us.  So the cursor on the screen is checked for as
+       long as the program hides it and no other application is active.
+       hideCursor and applicationDidBecomeActive: start the checks. */
+    - (void) checkHiddenCursor
+    {
+        if (hiddenCursorCheckScheduled || !clientWantsCursorHidden || ![NSApp isActive]) return;
+
+        hiddenCursorCheckScheduled = TRUE;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(WineHiddenCursorCheckInterval * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            hiddenCursorCheckScheduled = FALSE;
+            /* The run loop's own pool can wait for the next event, and there
+               may be none for as long as the game is played with a gamepad. */
+            @autoreleasepool
+            {
+                if (clientWantsCursorHidden && [NSApp isActive] && ![self screenShowsBlankCursor] &&
+                    [self wineWindowUnderPoint:[NSEvent mouseLocation]])
+                {
+                    TRACE("setting the blank cursor again\n");
+                    [self updateCursor:TRUE];
+                }
+            }
+            [self checkHiddenCursor];
+        });
+    }
+
     - (void) hideCursor
     {
         if (!clientWantsCursorHidden)
         {
             clientWantsCursorHidden = TRUE;
             [self updateCursor:TRUE];
+            [self checkHiddenCursor];
         }
     }
 
@@ -2623,6 +2665,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
            elsewhere, such as over the Dock, put the arrow back. */
         lastTargetWindow = [self wineWindowUnderPoint:[NSEvent mouseLocation]];
         [self updateCursor:lastTargetWindow != nil];
+        [self checkHiddenCursor];
         [self updateCursorLocationAssistance];
     }
 
