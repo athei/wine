@@ -1443,6 +1443,31 @@ static const char *init_server_dir( dev_t dev, ino_t ino )
 
 
 /***********************************************************************
+ *           check_c_drive_link
+ *
+ * Exit if the C: drive is a link whose target is not a directory, for instance
+ * on a disk that is not connected. A missing link is no error: another process
+ * may be creating the prefix. It creates the target before the link, so look
+ * at the target once more after the link was there.
+ */
+static void check_c_drive_link(void)
+{
+    char target[PATH_MAX];
+    struct stat st;
+    ssize_t len = readlink( "dosdevices/c:", target, sizeof(target) - 1 );
+
+    if (len == -1) return;
+    if (!stat( "dosdevices/c:", &st ))
+    {
+        if (S_ISDIR( st.st_mode )) return;
+        errno = ENOTDIR;
+    }
+    target[len] = 0;
+    fatal_error( "the C: drive '%s/dosdevices/c:' points to '%s': %s\n", config_dir, target, strerror( errno ));
+}
+
+
+/***********************************************************************
  *           setup_config_dir
  *
  * Setup the wine configuration dir.
@@ -1482,6 +1507,7 @@ static int setup_config_dir(void)
         symlink( "/", "dosdevices/z:" );
     }
     else if (errno != EEXIST) fatal_perror( "cannot create %s/dosdevices", config_dir );
+    else if (stat( "dosdevices/c:", &st ) == -1 || !S_ISDIR( st.st_mode )) check_c_drive_link();
 
     if (fd_cwd == -1) fd_cwd = open( "dosdevices/c:", O_RDONLY );
     fcntl( fd_cwd, F_SETFD, FD_CLOEXEC );
