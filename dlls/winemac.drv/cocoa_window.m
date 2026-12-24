@@ -4469,15 +4469,12 @@ static void set_offscreen_layer_bounds(CAMetalLayer *layer, CGRect bounds)
         return nil;
     }
 
+    /* This is the renderer's thread, which has no run loop to commit the
+     * implicit transaction that making the layer and setting its properties
+     * opens. Left open, it keeps every layer the thread changes later. */
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     offscreen_layer = [[WineOffscreenMetalLayer alloc] init];
-    if (!offscreen_layer)
-    {
-        macdrv_release_metal_device(device);
-        device = NULL;
-        [self release];
-        return nil;
-    }
-
     offscreen_layer.device = (id<MTLDevice>)device;
     offscreen_layer.framebufferOnly = YES;
     offscreen_layer.magnificationFilter = kCAFilterNearest;
@@ -4485,6 +4482,14 @@ static void set_offscreen_layer_bounds(CAMetalLayer *layer, CGRect bounds)
     offscreen_layer.contentsScale = retina_on ? 2.0 : 1.0;
     [offscreen_layer setBounds:cgrect_mac_from_win(bounds)];
     [offscreen_layer setAnchorPoint:CGPointMake(0, 0)];
+    [CATransaction commit];
+    if (!offscreen_layer)
+    {
+        macdrv_release_metal_device(device);
+        device = NULL;
+        [self release];
+        return nil;
+    }
     if (follow) offscreen_layer->follow_hwnd = hwnd;
 
     /* Export the CAMetalLayer from the rendering process, then have the
