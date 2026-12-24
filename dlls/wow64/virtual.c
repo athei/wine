@@ -759,11 +759,6 @@ NTSTATUS WINAPI wow64_NtReadVirtualMemory( UINT *args )
     NTSTATUS status;
 
     status = NtReadVirtualMemory( process, addr, buffer, size, &ret_size );
-    if (retry_with_guest_buffer( status, buffer, size ))
-    {
-        status = NtReadVirtualMemory( process, addr, buffer, size, &ret_size );
-        p__wine_notify_memory_write( buffer, size, TRUE );
-    }
     put_size( retlen, ret_size );
     return status;
 }
