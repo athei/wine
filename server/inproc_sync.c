@@ -327,14 +327,25 @@ void reset_inproc_sync( struct inproc_sync *sync )
 static int inproc_sync_signal( struct object *obj, unsigned int access, int signal )
 {
     struct inproc_sync *sync = (struct inproc_sync *)obj;
+    unsigned int status = 0;
     assert( obj->ops == &inproc_sync_ops );
 
-    assert( sync->type == INPROC_SYNC_INTERNAL || sync->type == INPROC_SYNC_EVENT ); /* never called for mutex / semaphore */
-    assert( signal == 0 || signal == 1 ); /* never called from signal_object */
-
-    if (signal) signal_inproc_sync( sync );
-    else reset_inproc_sync( sync );
-    return 1;
+    switch (sync->type)
+    {
+    case INPROC_SYNC_MUTEX:
+        /* from signal_object, for a wait on an object that only the server knows */
+        status = msync_release_mutex( sync->msync, current->id );
+        break;
+    case INPROC_SYNC_SEMAPHORE:
+        status = msync_release_semaphore( sync->msync );
+        break;
+    default:
+        if (signal) signal_inproc_sync( sync );
+        else reset_inproc_sync( sync );
+        break;
+    }
+    if (status) set_error( status );
+    return !status;
 }
 
 static void inproc_sync_destroy( struct object *obj )
@@ -357,7 +368,7 @@ static int get_obj_inproc_sync( struct object *obj, int *type )
     int shm_idx = -1;
 
     if (!do_msync()) return -1;
-    if (!(sync = get_obj_sync( obj ))) return -1;
+    if (!(sync = get_keyed_event_wait_sync( obj )) && !(sync = get_obj_sync( obj ))) return -1;
     if (sync->ops == &inproc_sync_ops)
     {
         struct inproc_sync *inproc = (struct inproc_sync *)sync;

@@ -209,6 +209,55 @@ static DWORD WINAPI keyed_event_thread( void *arg )
     return 0;
 }
 
+/* a wait without a key on a keyed event succeeds at once, also together with other objects */
+static void test_keyed_event_plain_waits( HANDLE keyed )
+{
+    HANDLE event, mutex, semaphore, objects[2];
+    ULONG count;
+    DWORD ret;
+
+    event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    mutex = CreateMutexW( NULL, TRUE, NULL );
+    semaphore = CreateSemaphoreW( NULL, 0, 1, NULL );
+
+    objects[0] = event;
+    objects[1] = keyed;
+    ret = WaitForMultipleObjects( 2, objects, FALSE, 1000 );
+    ok( ret == WAIT_OBJECT_0 + 1, "got %#lx\n", ret );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 0 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+    SetEvent( event );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 1000 );
+    ok( ret == WAIT_OBJECT_0, "got %#lx\n", ret );
+    ret = WaitForSingleObject( event, 0 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+
+    ret = SignalObjectAndWait( event, keyed, 1000, FALSE );
+    ok( !ret, "got %#lx\n", ret );
+    ret = WaitForSingleObject( event, 0 );
+    ok( !ret, "got %#lx\n", ret );
+
+    ret = SignalObjectAndWait( mutex, keyed, 1000, FALSE );
+    ok( !ret, "got %#lx\n", ret );
+    ret = SignalObjectAndWait( mutex, keyed, 1000, FALSE );
+    ok( ret == WAIT_FAILED && GetLastError() == ERROR_NOT_OWNER, "got %#lx, error %lu\n", ret, GetLastError() );
+
+    ret = SignalObjectAndWait( semaphore, keyed, 1000, FALSE );
+    ok( !ret, "got %#lx\n", ret );
+    ret = SignalObjectAndWait( semaphore, keyed, 1000, FALSE );
+    ok( ret == WAIT_FAILED && GetLastError() == ERROR_TOO_MANY_POSTS, "got %#lx, error %lu\n", ret, GetLastError() );
+    ret = pNtReleaseSemaphore( semaphore, 1, &count );
+    ok( ret == STATUS_SEMAPHORE_LIMIT_EXCEEDED, "got %#lx\n", ret );
+
+    /* it cannot be signaled that way */
+    ret = SignalObjectAndWait( keyed, event, 0, FALSE );
+    ok( ret == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE, "got %#lx, error %lu\n", ret, GetLastError() );
+
+    CloseHandle( event );
+    CloseHandle( mutex );
+    CloseHandle( semaphore );
+}
+
 static void test_keyed_events(void)
 {
     OBJECT_ATTRIBUTES attr;
@@ -232,6 +281,7 @@ static void test_keyed_events(void)
 
     status = WaitForSingleObject( handle, 1000 );
     ok( status == 0, "WaitForSingleObject %lx\n", status );
+    test_keyed_event_plain_waits( handle );
 
     timeout.QuadPart = -100000;
     status = pNtWaitForKeyedEvent( handle, (void *)255, 0, &timeout );

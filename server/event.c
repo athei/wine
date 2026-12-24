@@ -186,19 +186,24 @@ struct type_descr keyed_event_type =
 struct keyed_event
 {
     struct object  obj;             /* object header */
+    struct object *wait_sync;       /* sync object for waits without a key */
 };
 
 static void keyed_event_dump( struct object *obj, int verbose );
+static bool keyed_event_init( struct object *obj, const void *init_data );
 static int keyed_event_signaled( struct object *obj, struct wait_queue_entry *entry );
+static void keyed_event_destroy( struct object *obj );
 
 static const struct object_ops keyed_event_ops =
 {
     .size         = sizeof(struct keyed_event),
     .type         = &keyed_event_type,
     .dump         = keyed_event_dump,
+    .init         = keyed_event_init,
     .add_queue    = add_queue,
     .remove_queue = remove_queue,
     .signaled     = keyed_event_signaled,
+    .destroy      = keyed_event_destroy,
 };
 
 
@@ -256,7 +261,6 @@ static int event_signal( struct object *obj, unsigned int access, int signal )
     struct event *event = (struct event *)obj;
     assert( obj->ops == &event_ops );
 
-    assert( event->sync->ops == &event_sync_ops ); /* never called with inproc syncs */
     assert( signal == -1 ); /* always called from signal_object */
 
     if (!(access & EVENT_MODIFY_STATE))
@@ -265,7 +269,7 @@ static int event_signal( struct object *obj, unsigned int access, int signal )
         return 0;
     }
 
-    return event_sync_signal( event->sync, 0, 1 );
+    return event->sync->ops->signal( event->sync, 0, 1 );
 }
 
 static struct list *event_get_kernel_obj_list( struct object *obj )
@@ -299,6 +303,33 @@ struct keyed_event *get_keyed_event_obj( struct process *process, obj_handle_t h
 static void keyed_event_dump( struct object *obj, int verbose )
 {
     fputs( "Keyed event\n", stderr );
+}
+
+static bool keyed_event_init( struct object *obj, const void *init_data )
+{
+    struct keyed_event *event = (struct keyed_event *)obj;
+
+    event->wait_sync = NULL;
+    return true;
+}
+
+static void keyed_event_destroy( struct object *obj )
+{
+    struct keyed_event *event = (struct keyed_event *)obj;
+    assert( obj->ops == &keyed_event_ops );
+    if (event->wait_sync) release_object( event->wait_sync );
+}
+
+/* A wait without a key on a keyed event always succeeds, see
+ * keyed_event_signaled(). Return a sync object that does the same, for clients
+ * that wait without the server; NULL if the object is not a keyed event. */
+struct object *get_keyed_event_wait_sync( struct object *obj )
+{
+    struct keyed_event *event = (struct keyed_event *)obj;
+
+    if (obj->ops != &keyed_event_ops) return NULL;
+    if (!event->wait_sync && !(event->wait_sync = create_internal_sync( 1, 1 ))) return NULL;
+    return grab_object( event->wait_sync );
 }
 
 static enum select_opcode matching_op( enum select_opcode op )
@@ -355,7 +386,12 @@ DECL_HANDLER(event_op)
     struct event *event;
 
     if (!(event = get_event_obj( current->process, req->handle, EVENT_MODIFY_STATE ))) return;
-    assert( event->sync->ops == &event_sync_ops ); /* never called with inproc syncs */
+    if (event->sync->ops != &event_sync_ops) /* the client does this for inproc syncs */
+    {
+        set_error( STATUS_OBJECT_TYPE_MISMATCH );
+        release_object( event );
+        return;
+    }
     sync = (struct event_sync *)event->sync;
 
     reply->state = sync->signaled;
@@ -385,7 +421,12 @@ DECL_HANDLER(query_event)
     struct event *event;
 
     if (!(event = get_event_obj( current->process, req->handle, EVENT_QUERY_STATE ))) return;
-    assert( event->sync->ops == &event_sync_ops ); /* never called with inproc syncs */
+    if (event->sync->ops != &event_sync_ops) /* the client does this for inproc syncs */
+    {
+        set_error( STATUS_OBJECT_TYPE_MISMATCH );
+        release_object( event );
+        return;
+    }
     sync = (struct event_sync *)event->sync;
 
     reply->manual_reset = sync->manual;
