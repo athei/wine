@@ -446,6 +446,7 @@ extern WineWindow *macdrv_create_cocoa_window(const struct macdrv_window_feature
         CGRect frame, void* hwnd, WineEventQueue *queue);
 extern void macdrv_destroy_cocoa_window(WineWindow *window);
 extern void* macdrv_get_window_hwnd(WineWindow *window);
+extern bool macdrv_holds_win_data(void);
 extern void macdrv_set_cocoa_window_features(WineWindow *window,
         const struct macdrv_window_features* wf);
 extern void macdrv_set_cocoa_window_state(WineWindow *window,

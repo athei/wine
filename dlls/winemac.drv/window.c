@@ -35,6 +35,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
 static pthread_mutex_t win_data_mutex;
 static CFMutableDictionaryRef win_datas;
+/* how many times this thread holds the window data */
+static __thread unsigned int win_data_locks;
 
 static unsigned int activate_on_focus_time;
 
@@ -171,6 +173,7 @@ static struct macdrv_win_data *alloc_win_data(HWND hwnd)
     {
         data->hwnd = hwnd;
         pthread_mutex_lock(&win_data_mutex);
+        win_data_locks++;
         if (!win_datas)
             win_datas = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
         CFDictionarySetValue(win_datas, hwnd, data);
@@ -191,7 +194,10 @@ struct macdrv_win_data *get_win_data(HWND hwnd)
     if (!hwnd) return NULL;
     pthread_mutex_lock(&win_data_mutex);
     if (win_datas && (data = (struct macdrv_win_data*)CFDictionaryGetValue(win_datas, hwnd)))
+    {
+        win_data_locks++;
         return data;
+    }
     pthread_mutex_unlock(&win_data_mutex);
     return NULL;
 }
@@ -204,7 +210,22 @@ struct macdrv_win_data *get_win_data(HWND hwnd)
  */
 void release_win_data(struct macdrv_win_data *data)
 {
-    if (data) pthread_mutex_unlock(&win_data_mutex);
+    if (!data) return;
+    win_data_locks--;
+    pthread_mutex_unlock(&win_data_mutex);
+}
+
+
+/***********************************************************************
+ *              macdrv_holds_win_data
+ *
+ * Whether the calling thread is between get_win_data and
+ * release_win_data, where it must not run the program's code: that can
+ * wait for a thread that needs the window data, such as one presenting.
+ */
+bool macdrv_holds_win_data(void)
+{
+    return win_data_locks != 0;
 }
 
 
@@ -3891,14 +3912,16 @@ void macdrv_app_quit_requested(const macdrv_event *event)
 bool query_resize_size(HWND hwnd, macdrv_query *query)
 {
     struct macdrv_win_data *data = get_win_data(hwnd);
+    struct window_rects rects;
     RECT rect;
     int corner;
-    bool ret = false;
 
     if (!data) return false;
+    rects = data->rects;
+    release_win_data(data);
 
     rect = rect_from_cgrect(query->resize_size.rect);
-    rect = window_rect_from_visible(&data->rects, rect);
+    rect = window_rect_from_visible(&rects, rect);
 
     if (query->resize_size.from_left)
     {
@@ -3912,15 +3935,11 @@ bool query_resize_size(HWND hwnd, macdrv_query *query)
     else
         corner = WMSZ_BOTTOMRIGHT;
 
-    if (send_message(hwnd, WM_SIZING, corner, (LPARAM)&rect))
-    {
-        rect = visible_rect_from_window(&data->rects, rect);
-        query->resize_size.rect = cgrect_from_rect(rect);
-        ret = true;
-    }
+    if (!send_message(hwnd, WM_SIZING, corner, (LPARAM)&rect)) return false;
 
-    release_win_data(data);
-    return ret;
+    rect = visible_rect_from_window(&rects, rect);
+    query->resize_size.rect = cgrect_from_rect(rect);
+    return true;
 }
 
 

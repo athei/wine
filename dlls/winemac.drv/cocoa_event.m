@@ -436,7 +436,8 @@ static const OSType WineHotKeySignature = 'Wine';
  *              run_on_main_thread
  *
  * Run a block on the main thread synchronously, handling the queries of
- * this thread's event queue while waiting if handle_queries is set.
+ * this thread's event queue while waiting if handle_queries is set and
+ * the thread does not hold the window data.
  */
 static void run_on_main_thread(dispatch_block_t block, BOOL handle_queries)
 {
@@ -458,7 +459,7 @@ static void run_on_main_thread(dispatch_block_t block, BOOL handle_queries)
 
     /* Wait without handling queries.  The pending ones stay queued, and
        so do the bytes signaling them, for the next event processing. */
-    if (!handle_queries)
+    if (!handle_queries || macdrv_holds_win_data())
         queue = nil;
 
     if (!queue)

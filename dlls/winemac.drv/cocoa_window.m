@@ -1543,8 +1543,12 @@ static inline BOOL stage_manager_enabled(void)
             maximized = state->maximized;
             [self adjustFeaturesForState];
 
+            /* Not before this request is done: the window's thread waits
+               for it without handling queries. */
             if (!maximized && [self inLiveResize] && !liveResizeForScreen)
-                [self sendResizeStartQuery];
+                OnMainThreadAsync(^{
+                    [self sendResizeStartQuery];
+                });
         }
 
         behavior = NSWindowCollectionBehaviorDefault;
