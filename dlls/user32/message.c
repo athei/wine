@@ -43,7 +43,7 @@ static inline void *unpack_ptr( ULONGLONG ptr64 )
     return (void *)(ULONG_PTR)ptr64;
 }
 
-static struct wm_char_mapping_data *get_wmchar_data(void)
+struct wm_char_mapping_data *get_wmchar_data(void)
 {
     return (struct wm_char_mapping_data *)(UINT_PTR)NtUserGetThreadInfo()->wmchar_data;
 }

@@ -25,6 +25,7 @@
 #include "dbt.h"
 #include "wine/asm.h"
 #include "wine/debug.h"
+#include "wine/exception.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msg);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
@@ -97,6 +98,60 @@ static WPARAM map_wparam_char_WtoA( WPARAM wParam, DWORD len )
         return MAKEWPARAM( (ch[0] << 8) | ch[1], HIWORD(wParam) );
     else
         return MAKEWPARAM( ch[0], HIWORD(wParam) );
+}
+
+static void CALLBACK restore_ansi_char( BOOL normal, void *prev )
+{
+    get_wmchar_data()->ansi_char = *(struct ansi_char_msg *)prev;
+}
+
+/* Call an ANSI window procedure with a character message that was converted from Unicode, and
+ * remember the original for map_ansi_char() while the procedure runs. */
+static LRESULT call_ansi_char_proc( winproc_callback_t callback, HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+                                    LRESULT *result, void *arg, WPARAM wparamW, BOOL is_lead, BYTE lead_byte )
+{
+    struct ansi_char_msg prev, ansi_char = { hwnd, msg, wparam, lparam, wparamW, is_lead, lead_byte };
+    struct wm_char_mapping_data *data = get_wmchar_data();
+    LRESULT ret;
+
+    if (!data)
+    {
+        if (!(data = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*data) )))
+            return callback( hwnd, msg, wparam, lparam, result, arg );
+        NtUserGetThreadInfo()->wmchar_data = (UINT_PTR)data;
+    }
+
+    prev = data->ansi_char;
+    data->ansi_char = ansi_char;
+    __TRY
+    {
+        ret = callback( hwnd, msg, wparam, lparam, result, arg );
+    }
+    __FINALLY_CTX( restore_ansi_char, &prev )
+    return ret;
+}
+
+/* An ANSI procedure that subclasses a Unicode one passes its messages on with CallWindowProcA().
+ * If this is the message that the ANSI procedure is being called with, use its original character,
+ * which the ANSI code page may not have. Both bytes of a DBCS character have to come back for that.
+ * Otherwise the same as map_wparam_AtoW(). */
+static BOOL map_ansi_char( HWND hwnd, UINT msg, WPARAM *wparam, LPARAM lparam, enum wm_char_mapping mapping )
+{
+    struct wm_char_mapping_data *data = get_wmchar_data();
+    const struct ansi_char_msg *ansi_char;
+
+    if (mapping != WMCHAR_MAP_CALLWINDOWPROC || !data) return map_wparam_AtoW( msg, wparam, mapping );
+
+    ansi_char = &data->ansi_char;
+    if (ansi_char->msg != msg || ansi_char->hwnd != hwnd ||
+        ansi_char->wparam != *wparam || ansi_char->lparam != lparam ||
+        (msg == WM_CHAR && ansi_char->lead_byte != data->lead_byte[mapping]))
+        return map_wparam_AtoW( msg, wparam, mapping );
+
+    if (msg == WM_CHAR) data->lead_byte[mapping] = ansi_char->is_lead ? *wparam : 0;
+    if (ansi_char->is_lead) return FALSE;
+    *wparam = ansi_char->wparamW;
+    return TRUE;
 }
 
 /* call a 32-bit window procedure */
@@ -374,14 +429,18 @@ LRESULT WINPROC_CallProcAtoW( winproc_callback_t callback, HWND hwnd, UINT msg, 
         else ret = callback( hwnd, msg, wParam, lParam, result, arg );
         break;
 
+    case WM_CHAR:
+    case WM_IME_CHAR:
+        if (map_ansi_char( hwnd, msg, &wParam, lParam, mapping ))
+            ret = callback( hwnd, msg, wParam, lParam, result, arg );
+        break;
+
     case WM_CHARTOITEM:
     case WM_MENUCHAR:
-    case WM_CHAR:
     case WM_DEADCHAR:
     case WM_SYSCHAR:
     case WM_SYSDEADCHAR:
     case EM_SETPASSWORDCHAR:
-    case WM_IME_CHAR:
         if (map_wparam_AtoW( msg, &wParam, mapping ))
             ret = callback( hwnd, msg, wParam, lParam, result, arg );
         break;
@@ -662,8 +721,9 @@ static LRESULT WINPROC_CallProcWtoA( winproc_callback_t callback, HWND hwnd, UIN
             char ch[2];
             DWORD cp = get_input_codepage();
             DWORD len = WideCharToMultiByte( cp, 0, &wch, 1, ch, 2, NULL, NULL );
-            ret = callback( hwnd, msg, (BYTE)ch[0], lParam, result, arg );
-            if (len == 2) ret = callback( hwnd, msg, (BYTE)ch[1], lParam, result, arg );
+            ret = call_ansi_char_proc( callback, hwnd, msg, (BYTE)ch[0], lParam, result, arg, wParam, len == 2, 0 );
+            if (len == 2)
+                ret = call_ansi_char_proc( callback, hwnd, msg, (BYTE)ch[1], lParam, result, arg, wParam, FALSE, ch[0] );
         }
         break;
 
@@ -677,7 +737,8 @@ static LRESULT WINPROC_CallProcWtoA( winproc_callback_t callback, HWND hwnd, UIN
         break;
 
     case WM_IME_CHAR:
-        ret = callback( hwnd, msg, map_wparam_char_WtoA(wParam,2), lParam, result, arg );
+        ret = call_ansi_char_proc( callback, hwnd, msg, map_wparam_char_WtoA(wParam,2), lParam,
+                                   result, arg, wParam, FALSE, 0 );
         break;
 
     case WM_PAINTCLIPBOARD:
