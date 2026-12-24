@@ -2441,6 +2441,92 @@ static void test_wait_all_contended(void)
     for (i = 0; i < ARRAY_SIZE(wait_all_objects); i++) CloseHandle( wait_all_objects[i] );
 }
 
+static DWORD WINAPI abandon_mutex_thread( void *mutex )
+{
+    return WaitForSingleObject( mutex, 1000 );
+}
+
+static void abandon_mutex( HANDLE mutex )
+{
+    HANDLE thread = CreateThread( NULL, 0, abandon_mutex_thread, mutex, 0, NULL );
+    DWORD ret;
+
+    ret = WaitForSingleObject( thread, 5000 );
+    ok( !ret, "got %lu\n", ret );
+    GetExitCodeThread( thread, &ret );
+    ok( !ret, "got %lu\n", ret );
+    CloseHandle( thread );
+}
+
+static void test_wait_all_abandoned(void)
+{
+    unsigned int i, timeouts = 0;
+    HANDLE objects[2], thread;
+    DWORD ret, end;
+    BOOL res;
+
+    objects[0] = CreateMutexW( NULL, FALSE, NULL );
+    objects[1] = CreateEventW( NULL, FALSE, FALSE, NULL );
+
+    abandon_mutex( objects[0] );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 0 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 50 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+
+    /* the waits that timed out left the mutex abandoned */
+    SetEvent( objects[1] );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 1000 );
+    ok( ret == WAIT_ABANDONED_0, "got %#lx\n", ret );
+    ret = WaitForSingleObject( objects[1], 0 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+
+    /* the thread owns it once, and it is not abandoned any more */
+    res = ReleaseMutex( objects[0] );
+    ok( res, "got error %lu\n", GetLastError() );
+    res = ReleaseMutex( objects[0] );
+    ok( !res, "the mutex is still owned\n" );
+    SetEvent( objects[1] );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 1000 );
+    ok( ret == WAIT_OBJECT_0, "got %#lx\n", ret );
+    ReleaseMutex( objects[0] );
+
+    CloseHandle( objects[0] );
+    CloseHandle( objects[1] );
+
+    /* also when the last event is there only for a moment */
+    wait_all_stop = 0;
+    wait_all_objects[0] = CreateMutexW( NULL, FALSE, NULL );
+    for (i = 1; i < 4; i++) wait_all_objects[i] = CreateEventW( NULL, FALSE, i < 3, NULL );
+    thread = CreateThread( NULL, 0, wait_all_toggle_thread, NULL, 0, NULL );
+    end = GetTickCount() + 500;
+    while ((int)(end - GetTickCount()) > 0)
+    {
+        abandon_mutex( wait_all_objects[0] );
+        ret = WaitForMultipleObjects( 4, wait_all_objects, TRUE, 1 );
+        if (ret == WAIT_TIMEOUT)
+        {
+            timeouts++;
+            ret = WaitForSingleObject( wait_all_objects[0], 0 );
+            ok( ret == WAIT_ABANDONED, "got %#lx\n", ret );
+        }
+        else
+        {
+            ok( ret >= WAIT_ABANDONED_0 && ret < WAIT_ABANDONED_0 + 4, "got %#lx\n", ret );
+            SetEvent( wait_all_objects[1] );
+            SetEvent( wait_all_objects[2] );
+        }
+        res = ReleaseMutex( wait_all_objects[0] );
+        ok( res, "got error %lu\n", GetLastError() );
+    }
+    trace( "%u waits timed out\n", timeouts );
+    InterlockedExchange( &wait_all_stop, 1 );
+    ret = WaitForSingleObject( thread, 5000 );
+    ok( !ret, "got %lu\n", ret );
+    CloseHandle( thread );
+    for (i = 0; i < ARRAY_SIZE(wait_all_objects); i++) CloseHandle( wait_all_objects[i] );
+}
+
 static void test_initonce(void)
 {
     INIT_ONCE initonce;
@@ -4380,6 +4466,7 @@ START_TEST(sync)
     test_WaitForSingleObject();
     test_WaitForMultipleObjects();
     test_wait_all_contended();
+    test_wait_all_abandoned();
     test_initonce();
     test_condvars_base(&aligned_cv);
     test_condvars_base(&unaligned_cv.cv);
