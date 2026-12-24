@@ -89,12 +89,13 @@ static ULONGLONG deadline_now( BOOL monotonic )
     return now.QuadPart;
 }
 
+/* the time left, limited so that it can be converted to ns */
 static LONGLONG update_timeout( const struct deadline *deadline )
 {
     LONGLONG timeleft = deadline->end - deadline_now( deadline->monotonic );
 
     if (timeleft < 0) timeleft = 0;
-    return timeleft;
+    return min( timeleft, MAXLONGLONG / 100 );
 }
 
 #define UL_COMPARE_AND_WAIT_SHARED  0x3
@@ -1484,7 +1485,8 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
         else
         {
             end.monotonic = TRUE;
-            end.end = deadline_now( TRUE ) - timeout->QuadPart;
+            /* the time left has to fit into a LONGLONG */
+            end.end = deadline_now( TRUE ) - max( timeout->QuadPart, -MAXLONGLONG );
         }
     }
 
