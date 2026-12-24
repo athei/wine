@@ -83,6 +83,7 @@ struct alpc_port_init_data
 
 static void alpc_port_dump( struct object *obj, int verbose );
 static bool alpc_port_init( struct object *obj, const void *init_data );
+static int alpc_port_signaled( struct object *obj, struct wait_queue_entry *entry );
 static void alpc_port_destroy( struct object *obj );
 
 static const struct object_ops alpc_port_ops =
@@ -93,6 +94,7 @@ static const struct object_ops alpc_port_ops =
     .init         = alpc_port_init,
     .add_queue    = add_queue,
     .remove_queue = remove_queue,
+    .signaled     = alpc_port_signaled,
     .destroy      = alpc_port_destroy
 };
 
@@ -114,6 +116,12 @@ static bool alpc_port_init( struct object *obj, const void *init_data )
     port->status      = UNINITIALIZED;
     port->thread      = (struct thread *)grab_object( current );
     return true;
+}
+
+static int alpc_port_signaled( struct object *obj, struct wait_queue_entry *entry )
+{
+    assert( obj->ops == &alpc_port_ops );
+    return 0;  /* messages are not implemented, so none can be pending */
 }
 
 static void alpc_port_destroy( struct object *obj )

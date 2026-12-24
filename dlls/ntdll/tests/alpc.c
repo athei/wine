@@ -473,6 +473,51 @@ static void test_NtAlpcCreatePort(void)
     }
 }
 
+/* a wait on a port without a message times out, also after another object was signaled */
+static void test_port_wait(void)
+{
+    HANDLE port, event, mutex, semaphore;
+    NTSTATUS status;
+    DWORD ret;
+
+    if (!pNtAlpcCreatePort) return;
+
+    status = pNtAlpcCreatePort(&port, NULL, NULL);
+    ok(status == STATUS_SUCCESS, "Got unexpected status %#lx.\n", status);
+    event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    mutex = CreateMutexW(NULL, TRUE, NULL);
+    semaphore = CreateSemaphoreW(NULL, 0, 1, NULL);
+
+    ret = WaitForSingleObject(port, 0);
+    ok(ret == WAIT_TIMEOUT, "Got unexpected ret %#lx.\n", ret);
+    ret = WaitForSingleObject(port, 50);
+    ok(ret == WAIT_TIMEOUT, "Got unexpected ret %#lx.\n", ret);
+
+    ret = SignalObjectAndWait(event, port, 50, FALSE);
+    ok(ret == WAIT_TIMEOUT, "Got unexpected ret %#lx.\n", ret);
+    ret = WaitForSingleObject(event, 0);
+    ok(ret == WAIT_OBJECT_0, "Got unexpected ret %#lx.\n", ret);
+
+    ret = SignalObjectAndWait(mutex, port, 50, FALSE);
+    ok(ret == WAIT_TIMEOUT, "Got unexpected ret %#lx.\n", ret);
+    ret = SignalObjectAndWait(mutex, port, 50, FALSE);
+    ok(ret == WAIT_FAILED && GetLastError() == ERROR_NOT_OWNER, "Got unexpected ret %#lx, error %lu.\n",
+       ret, GetLastError());
+
+    ret = SignalObjectAndWait(semaphore, port, 50, FALSE);
+    ok(ret == WAIT_TIMEOUT, "Got unexpected ret %#lx.\n", ret);
+    ret = SignalObjectAndWait(semaphore, port, 50, FALSE);
+    ok(ret == WAIT_FAILED && GetLastError() == ERROR_TOO_MANY_POSTS, "Got unexpected ret %#lx, error %lu.\n",
+       ret, GetLastError());
+    ret = WaitForSingleObject(semaphore, 0);
+    ok(ret == WAIT_OBJECT_0, "Got unexpected ret %#lx.\n", ret);
+
+    CloseHandle(semaphore);
+    CloseHandle(mutex);
+    CloseHandle(event);
+    CloseHandle(port);
+}
+
 START_TEST(alpc)
 {
     init_functions();
@@ -481,4 +526,5 @@ START_TEST(alpc)
     test_AlpcGetMessageAttribute();
     test_AlpcInitializeMessageAttribute();
     test_NtAlpcCreatePort();
+    test_port_wait();
 }
