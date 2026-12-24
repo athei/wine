@@ -48,7 +48,6 @@
 #include <mach/semaphore.h>
 #include <mach/mach_error.h>
 #include <servers/bootstrap.h>
-#include <dispatch/dispatch.h>
 #include <os/lock.h>
 #include <AvailabilityMacros.h>
 #include <dlfcn.h>
@@ -1140,42 +1139,6 @@ void msync_close( int obj )
         ERR( "Failed to send message to server to close msync object %d: %#x\n", obj, mr );
 }
 
-/* Runs on a libdispatch thread, not a Wine thread, so it must not use the
- * TEB, debug channels included. */
-static void server_port_dead( void *arg )
-{
-    /* The wineserver is gone. A thread that talks to it then finds the
-     * connection closed and exits, and the process with its last thread,
-     * but a thread in an msync wait sleeps on shared memory and would never
-     * notice; end the process as those threads would. */
-    abort_process( 0 );
-}
-
-/* Have the kernel tell us when wineserver's port dies, which it does
- * whenever the wineserver process ends, however it ends. */
-static void watch_server_port(void)
-{
-    dispatch_queue_t queue;
-    dispatch_source_t source = NULL;
-
-    /* A private serial queue runs on an overcommit thread, which the limit
-     * of the process's dispatch worker pool does not hold back; the handler
-     * has to run even when other code has used up that pool. */
-    queue = dispatch_queue_create( "wine-msync-server-watch",
-                                   dispatch_queue_attr_make_with_qos_class( DISPATCH_QUEUE_SERIAL,
-                                                                            QOS_CLASS_UTILITY, 0 ));
-    if (queue)
-        source = dispatch_source_create( DISPATCH_SOURCE_TYPE_MACH_SEND, server_port,
-                                         DISPATCH_MACH_SEND_DEAD, queue );
-    if (!source)
-    {
-        ERR( "cannot watch the wineserver port; this process will not notice when wineserver ends\n" );
-        return;
-    }
-    dispatch_source_set_event_handler_f( source, server_port_dead );
-    dispatch_resume( source );
-}
-
 void msync_init(void)
 {
     struct stat st;
@@ -1225,8 +1188,6 @@ void msync_init(void)
              "set WINEMSYNC=0 for wineserver to turn it off\n", message_port_name );
         exit(1);
     }
-
-    watch_server_port();
 
     shm_tid_map = request_shm_from_server( 0, 1 );
 
