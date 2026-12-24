@@ -52,13 +52,7 @@ static struct __wine_debug_channel *debug_options;
 
 static inline struct debug_info *get_info(void)
 {
-    unsigned int offset;
-#ifdef _WIN64
-    offset = NtCurrentTeb()->WowTebOffset ? NtCurrentTeb()->WowTebOffset + page_size : 2 * page_size;
-#else
-    offset = page_size;
-#endif
-    return (struct debug_info *)((char *)NtCurrentTeb() + offset);
+    return (struct debug_info *)get_debug_page();
 }
 
 static void init_options(void)

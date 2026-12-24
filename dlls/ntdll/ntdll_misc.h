@@ -106,6 +106,25 @@ static inline TEB64 *NtCurrentTeb64(void) { return NULL; }
 static inline TEB64 *NtCurrentTeb64(void) { return (TEB64 *)NtCurrentTeb()->GdiBatchCount; }
 #endif
 
+/* the page behind the TEBs of a thread: its debug_info, then the counts of get_stack_users() */
+static inline char *get_debug_page(void)
+{
+#ifdef _WIN64
+    if (!NtCurrentTeb()->WowTebOffset) return (char *)NtCurrentTeb() + 2 * page_size;
+    return (char *)NtCurrentTeb() + NtCurrentTeb()->WowTebOffset + page_size;
+#else
+    return (char *)NtCurrentTeb() + page_size;
+#endif
+}
+
+/* Raised while other threads may follow a pointer into the stack of this one.
+ * If it is killed then, virtual_can_free_thread_data() on the Unix side keeps
+ * the stack. The 64-bit and the 32-bit ntdll of a process have one each. */
+static inline volatile LONG *get_stack_users(void)
+{
+    return (volatile LONG *)(get_debug_page() + 0x800) + (sizeof(void *) == sizeof(int));
+}
+
 static inline void *get_rva( HMODULE module, DWORD va )
 {
     return (void *)((char *)module + va);

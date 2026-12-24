@@ -110,6 +110,14 @@ static inline ULONG_PTR get_system_affinity_mask(void)
 
 /* per-thread data for the Unix side, stored at the bottom of the signal stack */
 
+/* what a killed thread was in, for signal_can_free_thread_data() */
+enum killed_in
+{
+    KILLED_IN_CALL,       /* see its syscall frame */
+    KILLED_IN_CALLBACK,   /* a user mode callback of win32u or a unix library */
+    KILLED_IN_USER_MODE,
+};
+
 struct thread_data
 {
     TEB         *teb;               /* TEB */
@@ -135,6 +143,11 @@ struct thread_data
     int          msync_deferred;    /* signal that came meanwhile, see msync_defer_signal() */
     void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
     BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
+    enum killed_in killed_in;
+    BOOL         async_io;          /* the thread has started asynchronous I/O */
+    void        *stack;             /* stacks from NtCreateThreadEx(), the TEB can name others later */
+    void        *wow_stack;
+    struct list  killed_entry;      /* entry in killed_threads */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -355,6 +368,8 @@ extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
 struct thread_data *virtual_alloc_thread_data(void);
 extern void virtual_free_thread_data( struct thread_data *data );
 extern void virtual_abort_thread(void);
+extern BOOL virtual_can_free_thread_data( struct thread_data *data );
+extern BOOL signal_can_free_thread_data( struct thread_data *data );
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
 extern void virtual_finish_msync_changes(void);
 extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
@@ -540,6 +555,8 @@ static inline struct async_data server_async( HANDLE handle, struct async_fileio
                                               PIO_APC_ROUTINE apc, void *apc_context, client_ptr_t iosb )
 {
     struct async_data async;
+
+    get_thread_data()->async_io = TRUE;
     async.handle      = wine_server_obj_handle( handle );
     async.user        = wine_server_client_ptr( user );
     async.iosb        = iosb;

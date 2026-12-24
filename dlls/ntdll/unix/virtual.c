@@ -4721,6 +4721,29 @@ void virtual_abort_thread(void)
 
 
 /***********************************************************************
+ *           virtual_can_free_thread_data
+ *
+ * Check whether the stacks of a thread that is killed can be freed. They
+ * must be the ones NtCreateThreadEx() gave it, as a fiber or a coroutine
+ * library puts stacks of its own into the TEB, and no other thread may have
+ * a pointer into them: the thread that completes a request of asynchronous
+ * I/O writes the IOSB, also after it was cancelled at the kill.
+ */
+BOOL virtual_can_free_thread_data( struct thread_data *data )
+{
+    TEB *teb = data->teb;
+    WOW_TEB *wow_teb;
+
+    if (!teb || !data->stack || data->async_io) return FALSE;
+    if (teb->HasFiberData || teb->DeallocationStack != data->stack) return FALSE;
+    if ((wow_teb = get_wow_teb( teb )) &&
+        (wow_teb->HasFiberData || ULongToPtr( wow_teb->DeallocationStack ) != data->wow_stack)) return FALSE;
+    /* the counts of get_stack_users() on the PE side */
+    return !*(ULONG64 *)((char *)teb + teb_block_size - page_size + 0x800);
+}
+
+
+/***********************************************************************
  *           virtual_free_thread_data
  */
 void virtual_free_thread_data( struct thread_data *data )
@@ -4741,7 +4764,7 @@ void virtual_free_thread_data( struct thread_data *data )
         NtFreeVirtualMemory( GetCurrentProcess(), &teb->DeallocationStack, &size, MEM_RELEASE );
     }
 #ifdef __aarch64__
-    if (teb->ChpeV2CpuAreaInfo)
+    if (is_arm64ec() && teb->ChpeV2CpuAreaInfo)
     {
         size = 0;
         NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
