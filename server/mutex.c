@@ -224,7 +224,6 @@ static int mutex_signal( struct object *obj, unsigned int access, int signal )
     struct mutex *mutex = (struct mutex *)obj;
     assert( obj->ops == &mutex_ops );
 
-    assert( mutex->sync->ops == &mutex_sync_ops ); /* never called with inproc syncs */
     assert( signal == -1 ); /* always called from signal_object */
 
     if (!(access & SYNCHRONIZE))
@@ -232,6 +231,7 @@ static int mutex_signal( struct object *obj, unsigned int access, int signal )
         set_error( STATUS_ACCESS_DENIED );
         return 0;
     }
+    if (mutex->sync->ops != &mutex_sync_ops) return mutex->sync->ops->signal( mutex->sync, 0, signal );
     return do_release( (struct mutex_sync *)mutex->sync, current, 1 );
 }
 
@@ -269,10 +269,13 @@ DECL_HANDLER(release_mutex)
                                                  0, &mutex_ops )))
     {
         struct mutex_sync *sync = (struct mutex_sync *)mutex->sync;
-        assert( mutex->sync->ops == &mutex_sync_ops ); /* never called with inproc syncs */
 
-        reply->prev_count = sync->count;
-        do_release( sync, current, 1 );
+        if (mutex->sync->ops == &mutex_sync_ops)
+        {
+            reply->prev_count = sync->count;
+            do_release( sync, current, 1 );
+        }
+        else set_error( STATUS_OBJECT_TYPE_MISMATCH ); /* the client does this for inproc syncs */
         release_object( mutex );
     }
 }
@@ -286,12 +289,14 @@ DECL_HANDLER(query_mutex)
                                                  MUTANT_QUERY_STATE, &mutex_ops )))
     {
         struct mutex_sync *sync = (struct mutex_sync *)mutex->sync;
-        assert( mutex->sync->ops == &mutex_sync_ops ); /* never called with inproc syncs */
 
-        reply->count = sync->count;
-        reply->owned = (sync->owner == current);
-        reply->abandoned = sync->abandoned;
-
+        if (mutex->sync->ops == &mutex_sync_ops)
+        {
+            reply->count = sync->count;
+            reply->owned = (sync->owner == current);
+            reply->abandoned = sync->abandoned;
+        }
+        else set_error( STATUS_OBJECT_TYPE_MISMATCH ); /* the client does this for inproc syncs */
         release_object( mutex );
     }
 }

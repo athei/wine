@@ -204,6 +204,8 @@ extern void msync_grab_object( struct msync *msync, unsigned int pid );
 extern void msync_destroy( struct msync *msync );
 extern void msync_set_event( struct msync *msync );
 extern void msync_reset_event( struct msync *msync );
+extern unsigned int msync_release_mutex( struct msync *msync, thread_id_t tid );
+extern unsigned int msync_release_semaphore( struct msync *msync );
 extern void msync_abandon_mutexes( thread_id_t tid );
 extern void msync_abandon_waits( thread_id_t tid );
 

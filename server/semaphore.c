@@ -183,7 +183,6 @@ static int semaphore_signal( struct object *obj, unsigned int access, int signal
     struct semaphore *sem = (struct semaphore *)obj;
     assert( obj->ops == &semaphore_ops );
 
-    assert( sem->sync->ops == &semaphore_sync_ops ); /* never called with inproc syncs */
     assert( signal == -1 ); /* always called from signal_object */
 
     if (!(access & SEMAPHORE_MODIFY_STATE))
@@ -191,6 +190,7 @@ static int semaphore_signal( struct object *obj, unsigned int access, int signal
         set_error( STATUS_ACCESS_DENIED );
         return 0;
     }
+    if (sem->sync->ops != &semaphore_sync_ops) return sem->sync->ops->signal( sem->sync, 0, signal );
     return release_semaphore( (struct semaphore_sync *)sem->sync, 1, NULL );
 }
 
@@ -234,9 +234,9 @@ DECL_HANDLER(release_semaphore)
                                                    SEMAPHORE_MODIFY_STATE, &semaphore_ops )))
     {
         struct semaphore_sync *sync = (struct semaphore_sync *)sem->sync;
-        assert( sem->sync->ops == &semaphore_sync_ops ); /* never called with inproc syncs */
 
-        release_semaphore( sync, req->count, &reply->prev_count );
+        if (sem->sync->ops == &semaphore_sync_ops) release_semaphore( sync, req->count, &reply->prev_count );
+        else set_error( STATUS_OBJECT_TYPE_MISMATCH ); /* the client does this for inproc syncs */
         release_object( sem );
     }
 }
@@ -250,10 +250,13 @@ DECL_HANDLER(query_semaphore)
                                                    SEMAPHORE_QUERY_STATE, &semaphore_ops )))
     {
         struct semaphore_sync *sync = (struct semaphore_sync *)sem->sync;
-        assert( sem->sync->ops == &semaphore_sync_ops ); /* never called with inproc syncs */
 
-        reply->current = sync->count;
-        reply->max = sync->max;
+        if (sem->sync->ops == &semaphore_sync_ops)
+        {
+            reply->current = sync->count;
+            reply->max = sync->max;
+        }
+        else set_error( STATUS_OBJECT_TYPE_MISMATCH ); /* the client does this for inproc syncs */
         release_object( sem );
     }
 }

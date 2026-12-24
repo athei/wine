@@ -1194,6 +1194,44 @@ struct mutex
     int multiple_waiters;
 };
 
+/* as msync_release_mutex_obj() in ntdll, for a thread that waits for the server */
+unsigned int msync_release_mutex( struct msync *msync, thread_id_t tid )
+{
+    struct mutex *mutex = get_shm( msync->shm_idx );
+
+    if (__atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST ) != tid) return STATUS_MUTANT_NOT_OWNED;
+    if (!--mutex->count)
+    {
+        __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
+        signal_all( msync->shm_idx, (int *)mutex );
+    }
+    return STATUS_SUCCESS;
+}
+
+struct semaphore
+{
+    int count;
+    int max;
+    unsigned short msync_type;
+    unsigned short refcount;
+    int multiple_waiters;
+};
+
+/* as msync_release_semaphore_obj() in ntdll, by one */
+unsigned int msync_release_semaphore( struct msync *msync )
+{
+    struct semaphore *semaphore = get_shm( msync->shm_idx );
+    int count = __atomic_load_n( &semaphore->count, __ATOMIC_SEQ_CST );
+
+    do
+    {
+        if (count >= semaphore->max) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+    } while (!__atomic_compare_exchange_n( &semaphore->count, &count, count + 1,
+                                            0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+    signal_all( msync->shm_idx, (int *)semaphore );
+    return STATUS_SUCCESS;
+}
+
 static void abandon_mutex( struct msync *msync, thread_id_t tid )
 {
     struct mutex *mutex = get_shm( msync->shm_idx );
