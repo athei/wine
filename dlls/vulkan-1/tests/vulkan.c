@@ -1507,6 +1507,45 @@ static void test_external_memory(VkInstance vk_instance, VkPhysicalDevice vk_phy
     vkDestroyDevice(vk_device, NULL);
 }
 
+static void test_external_semaphore_properties(VkPhysicalDevice vk_physical_device)
+{
+    VkPhysicalDeviceExternalSemaphoreInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
+    VkExternalSemaphoreProperties semaphore_props = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    unsigned int i;
+
+    static const VkExternalSemaphoreHandleTypeFlagBits semaphore_types[] =
+    {
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT,
+    };
+
+    for (i = 0; i < ARRAY_SIZE(semaphore_types); ++i)
+    {
+        winetest_push_context("semaphore type %#x", semaphore_types[i]);
+
+        semaphore_info.handleType = semaphore_types[i];
+        semaphore_props.exportFromImportedHandleTypes = 0xdeadbeef;
+        semaphore_props.compatibleHandleTypes = 0xdeadbeef;
+        semaphore_props.externalSemaphoreFeatures = 0xdeadbeef;
+        vkGetPhysicalDeviceExternalSemaphoreProperties(vk_physical_device, &semaphore_info, &semaphore_props);
+
+        ok(semaphore_props.externalSemaphoreFeatures != 0xdeadbeef, "Features were not set.\n");
+        if (semaphore_props.externalSemaphoreFeatures)
+            ok(semaphore_props.compatibleHandleTypes & semaphore_types[i],
+                    "Got unexpected compatible types %#x.\n", semaphore_props.compatibleHandleTypes);
+        else
+        {
+            ok(!semaphore_props.compatibleHandleTypes,
+                    "Got unexpected compatible types %#x.\n", semaphore_props.compatibleHandleTypes);
+            ok(!semaphore_props.exportFromImportedHandleTypes,
+                    "Got unexpected export types %#x.\n", semaphore_props.exportFromImportedHandleTypes);
+        }
+
+        winetest_pop_context();
+    }
+}
+
 static const char *test_timeline_semaphore_extensions[] =
 {
     "VK_KHR_get_physical_device_properties2",
@@ -1861,6 +1900,7 @@ START_TEST(vulkan)
     test_unsupported_instance_extensions();
     for_each_device(test_unsupported_device_extensions);
     for_each_device(test_private_data);
+    for_each_device(test_external_semaphore_properties);
     for_each_device_instance(ARRAY_SIZE(test_win32_surface_extensions), test_win32_surface_extensions, test_win32_surface, NULL);
     for_each_device_instance(ARRAY_SIZE(test_external_memory_extensions), test_external_memory_extensions, test_external_memory, NULL);
     for_each_device_instance(ARRAY_SIZE(test_timeline_semaphore_extensions), test_timeline_semaphore_extensions, test_timeline_semaphore, NULL);

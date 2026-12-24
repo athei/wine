@@ -2902,8 +2902,16 @@ static void get_physical_device_external_semaphore_properties( struct vulkan_phy
 
     handle_type = semaphore_info->handleType;
     if (semaphore_info->handleType & EXTERNAL_SEMAPHORE_WIN32_BITS) semaphore_info->handleType = get_host_external_semaphore_type();
+    if (!semaphore_info->handleType) /* the host cannot share semaphores, and 0 is not valid in a query */
+    {
+        semaphore_properties->exportFromImportedHandleTypes = 0;
+        semaphore_properties->compatibleHandleTypes = 0;
+        semaphore_properties->externalSemaphoreFeatures = 0;
+        return;
+    }
 
     p_vkGetPhysicalDeviceExternalSemaphoreProperties( physical_device->host.physical_device, semaphore_info, semaphore_properties );
+    if (!semaphore_properties->externalSemaphoreFeatures) handle_type = 0;
     semaphore_properties->compatibleHandleTypes = handle_type;
     semaphore_properties->exportFromImportedHandleTypes = handle_type;
 }
