@@ -1371,6 +1371,7 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
     while (!NtGetNextThread( GetCurrentProcess(), thread, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next ))
     {
         THREAD_BASIC_INFORMATION tbi;
+        void **pointers;
         TEB *teb;
 
         if (thread) NtClose( thread );
@@ -1381,7 +1382,10 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
             continue;
         }
         teb = tbi.TebBaseAddress;
-        if (!teb->ThreadLocalStoragePointer)
+        /* Read it once. A thread terminated from outside leaves it set, and a new
+         * thread that gets the TEB, also meanwhile, clears it without the lock.
+         * The array itself stays, only LdrShutdownThread frees it. */
+        if (!(pointers = ReadPointerNoFence( &teb->ThreadLocalStoragePointer )))
         {
             /* Thread is not initialized by loader yet or already teared down. */
             TRACE( "thread %04lx NULL tls block.\n", HandleToULong(tbi.ClientId.UniqueThread) );
@@ -1390,12 +1394,12 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
 
         if (old_module_count < tls_module_count)
         {
-            void **old = teb->ThreadLocalStoragePointer;
+            void **old = pointers;
             void **new = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, tls_module_count * sizeof(*new));
 
             if (!new) return FALSE;
-            if (old) memcpy( new, old, old_module_count * sizeof(*new) );
-            teb->ThreadLocalStoragePointer = new;
+            memcpy( new, old, old_module_count * sizeof(*new) );
+            teb->ThreadLocalStoragePointer = pointers = new;
             TRACE( "thread %04lx tls block %p -> %p\n", HandleToULong(teb->ClientId.UniqueThread), old, new );
             /* FIXME: can't free old block here, should be freed at thread exit */
         }
@@ -1408,7 +1412,7 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
                HandleToULong(teb->ClientId.UniqueThread), i, size, dir->SizeOfZeroFill, new_ptr );
 
         RtlFreeHeap( GetProcessHeap(), 0,
-                     InterlockedExchangePointer( (void **)teb->ThreadLocalStoragePointer + i, new_ptr ));
+                     InterlockedExchangePointer( pointers + i, new_ptr ));
     }
     if (thread) NtClose( thread );
 

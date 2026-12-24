@@ -83,9 +83,11 @@ DWORD WINAPI RtlRunOnceBeginInitialize( RTL_RUN_ONCE *once, ULONG flags, void **
         case 1:  /* in progress, wait */
             if (flags & RTL_RUN_ONCE_ASYNC) return STATUS_INVALID_PARAMETER;
             next = val & ~3;
+            ++*get_stack_users();
             if (InterlockedCompareExchangePointer( &once->Ptr, (void *)((ULONG_PTR)&next | 1),
                                                    (void *)val ) == (void *)val)
                 NtWaitForKeyedEvent( 0, &next, FALSE, NULL );
+            --*get_stack_users();
             break;
 
         case 2:  /* done */
@@ -899,6 +901,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
 
     if (!queue->queue.next)
         list_init( &queue->queue );
+    ++*get_stack_users();
     list_add_tail( &queue->queue, &entry.entry );
 
     spin_unlock( &queue->lock );
@@ -913,6 +916,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
             list_remove( &entry.entry );
         spin_unlock( &queue->lock );
     }
+    --*get_stack_users();
 
     TRACE("returning %#lx\n", ret);
 
