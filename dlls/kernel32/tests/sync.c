@@ -2296,6 +2296,151 @@ static BOOL CALLBACK initonce_callback(INIT_ONCE *initonce, void *parameter, voi
     return g_initcallback_ret;
 }
 
+/* a wait for all of a lock, two events that stay signaled and one that another thread toggles */
+static HANDLE wait_all_objects[4];
+static LONG wait_all_stop, wait_all_turns, wait_all_lost;
+static BOOL wait_all_mutex;
+
+static void short_delay( unsigned int count )
+{
+    volatile unsigned int i;
+    for (i = 0; i < count; i++) /* nothing */;
+}
+
+static void release_wait_all_lock(void)
+{
+    if (wait_all_mutex) ReleaseMutex( wait_all_objects[0] );
+    else ReleaseSemaphore( wait_all_objects[0], 1, NULL );
+}
+
+static DWORD WINAPI wait_all_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        if (WaitForMultipleObjects( 4, wait_all_objects, TRUE, 50 )) continue;
+        release_wait_all_lock();
+        SetEvent( wait_all_objects[1] );
+        SetEvent( wait_all_objects[2] );
+    }
+    return 0;
+}
+
+static DWORD WINAPI wait_all_lock_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        WaitForSingleObject( wait_all_objects[0], INFINITE );
+        short_delay( 50 );
+        release_wait_all_lock();
+        InterlockedIncrement( &wait_all_turns );
+        short_delay( 50 );
+    }
+    return 0;
+}
+
+static DWORD WINAPI wait_all_try_lock_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        if (WaitForSingleObject( wait_all_objects[0], 0 ) == WAIT_TIMEOUT) continue;
+        InterlockedIncrement( &wait_all_lost );
+        ReleaseMutex( wait_all_objects[0] );
+    }
+    return 0;
+}
+
+static DWORD WINAPI wait_all_toggle_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        SetEvent( wait_all_objects[3] );
+        short_delay( 20 );
+        ResetEvent( wait_all_objects[3] );
+        short_delay( 100 );
+    }
+    return 0;
+}
+
+/* A wait for all of several objects that cannot take one of them leaves the
+ * others as they were, for the threads that wait for them too. */
+static void test_wait_all_contended(void)
+{
+    unsigned int i, j, kind;
+    HANDLE threads[2];
+    DWORD ret, end;
+    LONG turns;
+
+    for (kind = 0; kind < 2; kind++)
+    {
+        winetest_push_context( "%s", kind ? "mutex" : "semaphore" );
+
+        wait_all_mutex = kind;
+        wait_all_stop = wait_all_turns = 0;
+        wait_all_objects[0] = kind ? CreateMutexW( NULL, FALSE, NULL ) : CreateSemaphoreW( NULL, 1, 1, NULL );
+        wait_all_objects[1] = CreateEventW( NULL, FALSE, TRUE, NULL );
+        wait_all_objects[2] = CreateEventW( NULL, FALSE, TRUE, NULL );
+        wait_all_objects[3] = CreateEventW( NULL, FALSE, FALSE, NULL );
+        threads[0] = CreateThread( NULL, 0, wait_all_thread, NULL, 0, NULL );
+        threads[1] = CreateThread( NULL, 0, wait_all_lock_thread, NULL, 0, NULL );
+
+        for (i = 0; i < 2000; i++)
+        {
+            for (j = 0; j < 20; j++)
+            {
+                SetEvent( wait_all_objects[3] );
+                short_delay( 10 * (j % 8) );
+                ResetEvent( wait_all_objects[3] );
+                short_delay( 100 );
+            }
+            /* the wait for all takes nothing now, so the other thread goes on */
+            turns = ReadAcquire( &wait_all_turns );
+            end = GetTickCount() + 1000;
+            while (ReadAcquire( &wait_all_turns ) == turns && (int)(end - GetTickCount()) > 0) SwitchToThread();
+            if (ReadAcquire( &wait_all_turns ) == turns) break;
+        }
+        ok( i == 2000, "the lock's waiter does not run, round %u\n", i );
+
+        InterlockedExchange( &wait_all_stop, 1 );
+        /* wake a waiter that is left behind */
+        ret = WaitForSingleObject( wait_all_objects[0], 1000 );
+        ok( !ret, "got %lu\n", ret );
+        release_wait_all_lock();
+        ret = WaitForMultipleObjects( 2, threads, TRUE, 5000 );
+        ok( !ret, "got %lu\n", ret );
+        for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle( threads[i] );
+        for (i = 0; i < ARRAY_SIZE(wait_all_objects); i++) CloseHandle( wait_all_objects[i] );
+
+        winetest_pop_context();
+    }
+
+    /* a mutex that the thread owned before the wait stays its own */
+    wait_all_stop = wait_all_lost = 0;
+    wait_all_objects[0] = CreateMutexW( NULL, TRUE, NULL );
+    for (i = 1; i < 4; i++) wait_all_objects[i] = CreateEventW( NULL, FALSE, i < 3, NULL );
+    threads[0] = CreateThread( NULL, 0, wait_all_try_lock_thread, NULL, 0, NULL );
+    threads[1] = CreateThread( NULL, 0, wait_all_toggle_thread, NULL, 0, NULL );
+    end = GetTickCount() + 500;
+    while ((int)(end - GetTickCount()) > 0)
+    {
+        if (WaitForMultipleObjects( 4, wait_all_objects, TRUE, 20 )) continue;
+        SetEvent( wait_all_objects[1] );
+        SetEvent( wait_all_objects[2] );
+        ret = ReleaseMutex( wait_all_objects[0] );
+        ok( ret, "got error %lu\n", GetLastError() );
+        if (!ret) break;
+    }
+    InterlockedExchange( &wait_all_stop, 1 );
+    ret = WaitForMultipleObjects( 2, threads, TRUE, 5000 );
+    ok( !ret, "got %lu\n", ret );
+    ok( !wait_all_lost, "another thread took the mutex %ld times\n", wait_all_lost );
+    ret = ReleaseMutex( wait_all_objects[0] );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = ReleaseMutex( wait_all_objects[0] );
+    ok( !ret, "the mutex is still owned\n" );
+    for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle( threads[i] );
+    for (i = 0; i < ARRAY_SIZE(wait_all_objects); i++) CloseHandle( wait_all_objects[i] );
+}
+
 static void test_initonce(void)
 {
     INIT_ONCE initonce;
@@ -4234,6 +4379,7 @@ START_TEST(sync)
     test_timer_queue();
     test_WaitForSingleObject();
     test_WaitForMultipleObjects();
+    test_wait_all_contended();
     test_initonce();
     test_condvars_base(&aligned_cv);
     test_condvars_base(&unaligned_cv.cv);

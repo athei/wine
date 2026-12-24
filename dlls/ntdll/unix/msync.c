@@ -1565,10 +1565,12 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
 
         while (1)
         {
-            BOOL abandoned;
+            /* the mutexes this attempt took, a bit for each; the thread may
+             * have owned others before */
+            uint64_t taken, abandoned;
 
 tryagain:
-            abandoned = FALSE;
+            taken = abandoned = 0;
 
             /* First step: try to wait on each object in sequence. */
 
@@ -1639,8 +1641,9 @@ tryagain:
                     if (__sync_val_compare_and_swap( &mutex->tid, tid, current_tid ) != tid)
                         goto tooslow;
                     mutex->count = 0;
+                    taken |= (uint64_t)1 << i;
                     if (tid == ~0)
-                        abandoned = TRUE;
+                        abandoned |= (uint64_t)1 << i;
                     break;
                 }
                 case MSYNC_SEMAPHORE:
@@ -1693,21 +1696,27 @@ tooslow:
                 case MSYNC_MUTEX:
                 {
                     struct mutex *mutex = (struct mutex *)objs_shm[i];
-                    /* HACK: This won't do the right thing with abandoned
-                     * mutexes, but fixing it is probably more trouble than
-                     * it's worth. */
-                    __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
+                    if (!(taken & ((uint64_t)1 << i)))
+                        break;
+                    __atomic_store_n( &mutex->tid, abandoned & ((uint64_t)1 << i) ? ~0 : 0, __ATOMIC_SEQ_CST );
+                    /* a thread may have started to wait on it since */
+                    signal_all( mutex, objs[i] );
                     break;
                 }
                 case MSYNC_SEMAPHORE:
                 {
                     struct semaphore *semaphore = (struct semaphore *)objs_shm[i];
-                    __sync_fetch_and_add( &semaphore->count, 1 );
+                    int current = __atomic_load_n( &semaphore->count, __ATOMIC_SEQ_CST );
+
+                    /* a release may have filled it up since */
+                    while (current < semaphore->max &&
+                           !__atomic_compare_exchange_n( &semaphore->count, &current, current + 1,
+                                                         0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) {}
+                    signal_all( semaphore, objs[i] );
                     break;
                 }
                 case MSYNC_AUTO_EVENT:
                 case MSYNC_AUTO_SERVER:
-                    /* a thread may have started to wait on it since */
                     msync_set_event_obj( objs[i], NULL );
                     break;
                 default:
