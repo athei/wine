@@ -5239,6 +5239,26 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
 
 
 /***********************************************************************
+ *           kernel_write_may_fail
+ *
+ * Whether the kernel may not be able to write to a range that the application can write to: a page in it
+ * is write-watched, or exec+write, which W^X can map executable at any time. Doesn't take virtual_mutex.
+ */
+static BOOL kernel_write_may_fail( const void *base, size_t size )
+{
+    const char *addr = ROUND_ADDR( base, host_page_mask );
+    const char *end = addr + ROUND_SIZE( base, size, host_page_mask );
+
+    for ( ; addr < end; addr += host_page_size)
+    {
+        BYTE vprot = get_host_page_vprot( addr );
+        if ((vprot & VPROT_WRITEWATCH) || is_vprot_exec_write( vprot )) return TRUE;
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
  *           virtual_locked_server_call
  */
 unsigned int virtual_locked_server_call( void *req_ptr )
@@ -5265,27 +5285,69 @@ unsigned int virtual_locked_server_call( void *req_ptr )
 
 
 /***********************************************************************
+ *           alloc_bounce_buffer
+ *
+ * Allocate memory for a read() or recvmsg() into buffers that the kernel may not be able to write to.
+ * When it can't, the call fails, but what it read is gone from the pipe or socket, and the position of
+ * a file has moved, so the call can't be made again. Returns NULL if the buffers can be used directly.
+ * Called in signal handlers too, so it doesn't use malloc().
+ */
+static void *alloc_bounce_buffer( const struct iovec *iov, int count, size_t *size )
+{
+    static const size_t max_size = 0x100000;  /* more than a pipe or a datagram holds */
+    BOOL needed = FALSE;
+    size_t total = 0;
+    void *ptr;
+    int i;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!needed) needed = kernel_write_may_fail( iov[i].iov_base, iov[i].iov_len );
+        total += min( iov[i].iov_len, max_size );
+    }
+    if (!needed || !total) return NULL;
+    *size = ROUND_SIZE( 0, min( total, max_size ), host_page_mask );
+    if ((ptr = anon_mmap_alloc( *size, PROT_READ | PROT_WRITE )) == MAP_FAILED) return NULL;
+    return ptr;
+}
+
+
+/***********************************************************************
+ *           copy_bounce_buffer
+ *
+ * Copy the result of a call to the buffers it is for and free the bounce buffer. Returns the result.
+ */
+static ssize_t copy_bounce_buffer( const struct iovec *iov, int count, void *bounce, size_t size, ssize_t ret )
+{
+    int i, err = errno;
+    size_t len, pos = 0;
+
+    for (i = 0; ret > 0 && i < count && pos < (size_t)ret; i++, pos += len)
+    {
+        len = min( iov[i].iov_len, (size_t)ret - pos );
+        if (virtual_uninterrupted_write_memory( iov[i].iov_base, (char *)bounce + pos, len ))
+        {
+            ret = -1;
+            err = EFAULT;
+        }
+    }
+    munmap( bounce, size );
+    errno = err;
+    return ret;
+}
+
+
+/***********************************************************************
  *           virtual_locked_read
  */
 ssize_t virtual_locked_read( int fd, void *addr, size_t size )
 {
-    sigset_t sigset;
-    BOOL has_write_watch = FALSE;
-    int err = EFAULT;
+    struct iovec iov = { addr, size };
+    size_t bounce_size;
+    void *bounce;
 
-    ssize_t ret = read( fd, addr, size );
-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
-
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!check_write_access( addr, size, &has_write_watch ))
-    {
-        ret = read( fd, addr, size );
-        err = errno;
-        if (has_write_watch) update_write_watches( addr, size, max( 0, ret ));
-    }
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-    errno = err;
-    return ret;
+    if (!(bounce = alloc_bounce_buffer( &iov, 1, &bounce_size ))) return read( fd, addr, size );
+    return copy_bounce_buffer( &iov, 1, bounce, bounce_size, read( fd, bounce, min( size, bounce_size )));
 }
 
 
@@ -5319,29 +5381,23 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
  */
 ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
 {
-    sigset_t sigset;
-    size_t i;
-    BOOL has_write_watch = FALSE;
-    int err = EFAULT;
+    struct iovec bounce, *iov = hdr->msg_iov;
+    int count = hdr->msg_iovlen;
+    size_t bounce_size;
+    ssize_t ret;
 
-    ssize_t ret = recvmsg( fd, hdr, flags );
-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+    if (!(bounce.iov_base = alloc_bounce_buffer( iov, count, &bounce_size )))
+        return recvmsg( fd, hdr, flags );
 
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    for (i = 0; i < hdr->msg_iovlen; i++)
-        if (check_write_access( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, &has_write_watch ))
-            break;
-    if (i == hdr->msg_iovlen)
-    {
-        ret = recvmsg( fd, hdr, flags );
-        err = errno;
-    }
-    if (has_write_watch)
-        while (i--) update_write_watches( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, 0 );
-
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-    errno = err;
-    return ret;
+    for (bounce.iov_len = 0; count; count--) bounce.iov_len += iov[count - 1].iov_len;
+    bounce.iov_len = min( bounce.iov_len, bounce_size );
+    count = hdr->msg_iovlen;
+    hdr->msg_iov = &bounce;
+    hdr->msg_iovlen = 1;
+    ret = recvmsg( fd, hdr, flags );
+    hdr->msg_iov = iov;
+    hdr->msg_iovlen = count;
+    return copy_bounce_buffer( iov, count, bounce.iov_base, bounce_size, ret );
 }
 
 
