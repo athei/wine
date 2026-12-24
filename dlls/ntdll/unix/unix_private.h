@@ -139,7 +139,7 @@ struct thread_data
     BOOL         fd_cache_locked;   /* the thread holds fd_cache_mutex */
     const struct msync_wait *msync_wait; /* wait the thread has registered with the msync server */
     struct msync_any_wait *msync_any_wait; /* wait in which msync events may count the thread */
-    int          msync_changing;    /* the thread changes its count in an msync event */
+    int          msync_changing;    /* the thread changes an msync object, see defer_signals() */
     int          msync_deferred;    /* signal that came meanwhile, see msync_defer_signal() */
     void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
     BOOL         aborted;           /* the thread was killed and ends when its unix call returns */

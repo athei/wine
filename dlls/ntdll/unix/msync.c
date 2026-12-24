@@ -498,18 +498,20 @@ static BOOL take_auto_event( void *obj_shm )
     return TRUE;
 }
 
-static inline void defer_signals( struct msync_any_wait *any )
+/* Put off the signals that kill or suspend the thread. A thread that ends or
+ * stops between the change of an object and the wake of its waiters would
+ * leave them asleep. Calls can nest. The caller must not touch memory of the
+ * program meanwhile, since a fault there would leave the signals put off. */
+static inline void defer_signals( struct thread_data *data )
 {
-    any->data->msync_changing = TRUE;
+    data->msync_changing++;
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
 }
 
-static inline void allow_signals( struct msync_any_wait *any )
+static inline void allow_signals( struct thread_data *data )
 {
-    struct thread_data *data = any->data;
-
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
-    data->msync_changing = FALSE;
+    if (--data->msync_changing) return;
     __atomic_signal_fence( __ATOMIC_SEQ_CST );
     if (__atomic_load_n( &data->msync_deferred, __ATOMIC_RELAXED ))
         pthread_kill( pthread_self(), __atomic_exchange_n( &data->msync_deferred, 0, __ATOMIC_RELAXED ) );
@@ -540,13 +542,13 @@ static BOOL begin_count_change( struct msync_any_wait *any, int i )
 {
     uint64_t record;
 
-    defer_signals( any );
+    defer_signals( any->data );
     record = count_valid( any, i );
     if (__atomic_compare_exchange_n( &any->counts[i], &record, count_changing( any, i ),
                                      0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
         return TRUE;
     any->counted &= ~(1ull << i);
-    allow_signals( any );
+    allow_signals( any->data );
     return FALSE;
 }
 
@@ -555,7 +557,7 @@ static void clear_count( struct msync_any_wait *any, int i )
 {
     any->counted &= ~(1ull << i);
     __atomic_store_n( &any->counts[i], 0, __ATOMIC_SEQ_CST );
-    allow_signals( any );
+    allow_signals( any->data );
 }
 
 /* A thread that leaves without a release may be the only one that was woken
@@ -584,7 +586,7 @@ static void keep_count( struct msync_any_wait *any, int i )
         while (!change_event_state( any->objs_shm[i], &state, new ));
         wake_for_release( any, i, new );
     }
-    allow_signals( any );
+    allow_signals( any->data );
 }
 
 static BOOL take_any_wait_event( struct msync_any_wait *any, int i )
@@ -647,7 +649,7 @@ static inline BOOL count_waiter( struct msync_any_wait *any, int i, uint64_t *st
      * and its tid, with the records, may be another thread's by then. */
     if (!any->counts || any->data->aborted) return TRUE;
 
-    defer_signals( any );
+    defer_signals( any->data );
     __atomic_store_n( &any->counts[i], count_changing( any, i ), __ATOMIC_SEQ_CST );
     /* once this is set, the server looks at the records for the last time */
     if (__atomic_load_n( shm_tid_map + any->tid + 1, __ATOMIC_SEQ_CST ))
@@ -1255,19 +1257,23 @@ static inline void signal_all( void *shm, unsigned int shm_idx )
 NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
 {
     struct semaphore *semaphore = get_shm( obj );
+    struct thread_data *data = get_thread_data();
     ULONG current;
 
+    defer_signals( data );
     do
     {
         current = semaphore->count;
         if (count + current > semaphore->max)
+        {
+            allow_signals( data );
             return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
-
+        }
     } while (__sync_val_compare_and_swap( &semaphore->count, current, count + current ) != current);
+    signal_all( (void *)semaphore, obj );
+    allow_signals( data );
 
     if (prev_count) *prev_count = current;
-
-    signal_all( (void *)semaphore, obj );
     return STATUS_SUCCESS;
 }
 
@@ -1284,8 +1290,10 @@ NTSTATUS msync_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
 NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
 {
     struct event *event = get_shm( obj );
+    struct thread_data *data = get_thread_data();
     uint64_t new, state;
 
+    defer_signals( data );
     do
     {
         new = state = load_and_store_event_state( event );
@@ -1293,6 +1301,7 @@ NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
         new = is_auto_event( event ) ? msync_set_auto_event( state ) : msync_set_manual_event( state );
     } while (new != state && !change_event_state( event, &state, new ));
     if (new != state) signal_all( (void *)event, obj );
+    allow_signals( data );
 
     if (prev_state) *prev_state = state & MSYNC_EVENT_SIGNALED;
 
@@ -1336,8 +1345,10 @@ NTSTATUS msync_reset_event_obj( int obj, LONG *prev_state )
 NTSTATUS msync_pulse_event_obj( int obj, LONG *prev_state )
 {
     struct event *event = get_shm( obj );
+    struct thread_data *data = get_thread_data();
     LONG current;
 
+    defer_signals( data );
     /* if the event is signaled, the set has released the threads that waited
      * on it, and the pulse only resets it */
     if (is_auto_event( event ))
@@ -1355,6 +1366,7 @@ NTSTATUS msync_pulse_event_obj( int obj, LONG *prev_state )
         __atomic_add_fetch( &event->pulse, 1, __ATOMIC_SEQ_CST );
         signal_all( (void *)event, obj );
     }
+    allow_signals( data );
 
     if (prev_state) *prev_state = current;
 
@@ -1374,10 +1386,15 @@ NTSTATUS msync_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
 NTSTATUS msync_release_mutex_obj( int obj, LONG *prev_count )
 {
     struct mutex *mutex = get_shm( obj );
-    int count = add_mutex_count( mutex, GetCurrentThreadId(), -1 );
+    struct thread_data *data = get_thread_data();
+    int count;
+
+    defer_signals( data );
+    count = add_mutex_count( mutex, GetCurrentThreadId(), -1 );
+    if (!count) signal_all( (void *)mutex, obj );
+    allow_signals( data );
 
     if (count < 0) return STATUS_MUTANT_NOT_OWNED;
-    if (!count) signal_all( (void *)mutex, obj );
 
     /* the previous mutant count, as NtQueryMutant reports it */
     if (prev_count) *prev_count = -count;
@@ -1585,6 +1602,7 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
          * signaled. In either case anyone who tries to wait on A or B will be
          * waiting for an instant while we put things back. */
 
+        struct thread_data *data = get_thread_data();
         NTSTATUS status = STATUS_SUCCESS;
 
         while (1)
@@ -1651,6 +1669,7 @@ tryagain:
             }
 
             /* Yep, still signaled. Now quick, grab everything. */
+            defer_signals( data );
             for (i = 0; i < count; i++)
             {
                 switch (((struct event *)objs_shm[i])->msync_type)
@@ -1696,6 +1715,10 @@ tryagain:
                 }
             }
 
+            /* If the thread was killed meanwhile, the server has abandoned
+             * its mutexes already. Keep none that it took since. */
+            if (__atomic_load_n( &data->msync_deferred, __ATOMIC_RELAXED ) == SIGQUIT) goto tooslow;
+
             /* If we got here, we successfully waited on every object.
              * Count the mutexes that we owned before once more. */
             for (i = 0; i < count; i++)
@@ -1703,6 +1726,7 @@ tryagain:
                 if (((struct mutex *)objs_shm[i])->msync_type == MSYNC_MUTEX && !(taken & ((uint64_t)1 << i)))
                     add_mutex_count( objs_shm[i], current_tid, 1 );
             }
+            allow_signals( data );
 
             if (abandoned) return STATUS_ABANDONED;
 
@@ -1745,6 +1769,7 @@ tooslow:
                     break;
                 }
             }
+            allow_signals( data );
         } /* while (1) */
     } /* else (wait-all) */
 
