@@ -66,6 +66,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <dispatch/dispatch.h>
 #include <spawn.h>
 #ifndef _POSIX_SPAWN_DISABLE_ASLR
 #define _POSIX_SPAWN_DISABLE_ASLR 0x0100
@@ -1675,7 +1676,44 @@ static mach_port_t receive_mach_port( obj_handle_t *handle )
     return MACH_PORT_VALID(msg.header.msgh_remote_port) ? msg.header.msgh_remote_port : MACH_PORT_NULL;
 }
 
-/* send our task port to the server */
+/* Runs on a libdispatch thread, not a Wine thread, so it must not use the
+ * TEB, debug channels included. */
+static void server_port_dead( void *arg )
+{
+    /* The wineserver is gone. A thread that talks to it then finds the
+     * connection closed and exits, and the process with its last thread, but
+     * a waiting thread would never notice: it sleeps in msync's shared memory
+     * or in a read of its wait pipe, whose write end this process holds too.
+     * End the process as those threads would. */
+    abort_process( 0 );
+}
+
+/* Have the kernel tell us when wineserver's port dies, which it does
+ * whenever the wineserver process ends, however it ends. */
+static void watch_server_port(void)
+{
+    dispatch_queue_t queue;
+    dispatch_source_t source = NULL;
+
+    /* A private serial queue runs on an overcommit thread, which the limit
+     * of the process's dispatch worker pool does not hold back; the handler
+     * has to run even when other code has used up that pool. */
+    queue = dispatch_queue_create( "wine-server-watch",
+                                   dispatch_queue_attr_make_with_qos_class( DISPATCH_QUEUE_SERIAL,
+                                                                            QOS_CLASS_UTILITY, 0 ));
+    if (queue)
+        source = dispatch_source_create( DISPATCH_SOURCE_TYPE_MACH_SEND, wineserver_port,
+                                         DISPATCH_MACH_SEND_DEAD, queue );
+    if (!source)
+    {
+        ERR( "cannot watch the wineserver port; this process will not notice when wineserver ends\n" );
+        return;
+    }
+    dispatch_source_set_event_handler_f( source, server_port_dead );
+    dispatch_resume( source );
+}
+
+/* look up the server's port and watch it */
 static void init_wineserver_port(void)
 {
     mach_port_t bootstrap_port;
@@ -1694,6 +1732,13 @@ static void init_wineserver_port(void)
         fatal_error( "cannot find the server port: 0x%08x\n", kret );
 
     mach_port_deallocate(mach_task_self(), bootstrap_port);
+    watch_server_port();
+}
+
+/* send our task port to the server */
+static void send_task_port(void)
+{
+    if (!wineserver_port) return;
 
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &message_port ) != KERN_SUCCESS)
         fatal_error( "Can't allocate port\n" );
@@ -1990,6 +2035,12 @@ void server_init_process( struct thread_data *data )
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
 
+#ifdef __APPLE__
+    /* Before msync_init(): it waits for a mach message from the server, and
+     * nothing but the watch ends that wait when the server dies. */
+    init_wineserver_port();
+#endif
+
     if (!supported_machines_count)
         fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",
                      config_dir );
@@ -2030,7 +2081,7 @@ void server_init_process_done(void)
     close( initial_cwd );
 
 #ifdef __APPLE__
-    init_wineserver_port();
+    send_task_port();
     if ((status = apple_spawn_main_thread()))
         ERR("Failed to spawn main thread, status %x\n", status);
 #endif
