@@ -1580,10 +1580,11 @@ tryagain:
                 {
                     struct mutex *mutex = (struct mutex *)objs_shm[i];
 
-                    if (mutex->tid == current_tid)
-                        continue;
+                    int tid;
 
-                    while (__atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST ))
+                    /* an abandoned mutex is available too */
+                    while ((tid = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST )) &&
+                           tid != ~0 && tid != current_tid)
                     {
                         status = do_single_wait( objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
                         if (status != STATUS_PENDING)
