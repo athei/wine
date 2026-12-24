@@ -548,9 +548,20 @@ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t 
     return (ret == KERN_SUCCESS);
 }
 
+/* Drop the old code of a written range from the instruction caches. The client cannot do that for
+ * another process, and a new page protection does not do it either. */
+static void flush_instruction_cache( mach_port_t process_port, mach_vm_address_t addr, mach_vm_size_t size )
+{
+#ifdef __aarch64__
+    vm_machine_attribute_val_t value = MATTR_VAL_ICACHE_FLUSH;
+
+    mach_vm_machine_attribute( process_port, addr, size, MATTR_CACHE, &value );
+#endif
+}
+
 /* write data to a process memory space */
 int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
-                          data_size_t *written )
+                          int exec_write, data_size_t *written )
 {
     kern_return_t ret;
     mach_port_t process_port = process->process_port;
@@ -578,6 +589,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
     memcpy( (void *)data, src, size );
 
     ret = mach_vm_write( process_port, (mach_vm_address_t)ptr, data, (mach_msg_type_number_t)size );
+    if (ret == KERN_SUCCESS) flush_instruction_cache( process_port, (mach_vm_address_t)ptr, size );
 
     /*
      * On arm64 macOS, enabling execute permission for a memory region automatically disables write
@@ -616,8 +628,9 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
          * FIXME: Rosetta can turn RWX pages into R-X pages during execution.
          * For now we will just have to ignore failures due to the wrong
          * protection here.
+         * A native ARM64 process does so itself, and the client has asked it.
          */
-        if (!is_rosetta() && !(info.protection & VM_PROT_WRITE))
+        if (!exec_write && !is_rosetta() && !(info.protection & VM_PROT_WRITE))
         {
             partial = 1;
             goto out;
@@ -645,7 +658,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
             }
 
             /* FIXME: See the above Rosetta remark. */
-            if (!is_rosetta() && !(info.protection & VM_PROT_WRITE))
+            if (!exec_write && !is_rosetta() && !(info.protection & VM_PROT_WRITE))
             {
                 partial = 1;
                 break;
@@ -660,7 +673,12 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
 
             ret = mach_vm_write( process_port, current_address,
                     data + (current_address - (mach_vm_address_t)ptr), write_size );
-            if (ret != KERN_SUCCESS) break;
+            if (ret != KERN_SUCCESS)
+            {
+                mach_vm_protect( process_port, current_address, write_size, 0, info.protection );
+                break;
+            }
+            flush_instruction_cache( process_port, current_address, write_size );
 
             ret = mach_vm_protect( process_port, current_address, write_size, 0,
                     info.protection );

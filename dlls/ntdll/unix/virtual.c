@@ -7402,7 +7402,8 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 }
 
 
-static unsigned int server_write_memory( HANDLE process, void *addr, const void *buffer, SIZE_T *size )
+static unsigned int server_write_memory( HANDLE process, void *addr, const void *buffer, SIZE_T *size,
+                                         BOOL exec_write )
 {
     unsigned int status;
 
@@ -7410,6 +7411,7 @@ static unsigned int server_write_memory( HANDLE process, void *addr, const void 
     {
         req->handle     = wine_server_obj_handle( process );
         req->addr       = wine_server_client_ptr( addr );
+        req->exec_write = exec_write;
         wine_server_add_data( req, buffer, *size );
         status = wine_server_call( req );
         *size = reply->written;
@@ -7446,8 +7448,45 @@ static unsigned int retry_own_write( HANDLE process, void *addr, const void *buf
         vprot = get_host_page_vprot( page );
         make_exec_write_page_writable( page, &vprot );
     }
-    status = server_write_memory( process, addr, buffer, size );
+    status = server_write_memory( process, addr, buffer, size, FALSE );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
+
+/***********************************************************************
+ *           retry_exec_write
+ *
+ * The same for another process. Only that process knows whether a page without host write access
+ * is exec+write or read-only, so query it, and have the server write exec+write pages through the
+ * host protection. The server does that with the process suspended, so no thread can flip a page
+ * back before the write.
+ */
+static unsigned int retry_exec_write( HANDLE process, char *addr, const char *buffer, SIZE_T *size )
+{
+    unsigned int status = STATUS_PARTIAL_COPY;
+    MEMORY_BASIC_INFORMATION info;
+    SIZE_T len, done;
+    ULONG prot;
+
+    for (done = 0; done < *size; done += len)
+    {
+        if (NtQueryVirtualMemory( process, addr + done, MemoryBasicInformation, &info, sizeof(info), NULL ))
+        {
+            status = STATUS_PARTIAL_COPY;
+            break;
+        }
+        len = min( *size - done, info.RegionSize - (addr + done - (char *)info.BaseAddress) );
+        prot = info.Protect & ~(PAGE_NOCACHE | PAGE_WRITECOMBINE);  /* a guard page keeps failing */
+        status = server_write_memory( process, addr + done, buffer + done, &len,
+                                      prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY );
+        if (status)
+        {
+            done += len;
+            break;
+        }
+    }
+    *size = done;
     return status;
 }
 #endif
@@ -7477,15 +7516,17 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
             else can_retry = FALSE;
         }
 #endif
-        status = server_write_memory( process, addr, buffer, &size );
+        status = server_write_memory( process, addr, buffer, &size, FALSE );
 #ifdef WX_EXCLUSIVE_HOST
-        if (status == STATUS_PARTIAL_COPY && can_retry &&
-            (process == NtCurrentProcess() || !NtCompareObjects( process, NtCurrentProcess() )))
+        if (status == STATUS_PARTIAL_COPY && can_retry)
         {
             SIZE_T done = size;
 
             size = total - done;
-            status = retry_own_write( process, (char *)addr + done, (const char *)buffer + done, &size );
+            if (process == NtCurrentProcess() || !NtCompareObjects( process, NtCurrentProcess() ))
+                status = retry_own_write( process, (char *)addr + done, (const char *)buffer + done, &size );
+            else
+                status = retry_exec_write( process, (char *)addr + done, (const char *)buffer + done, &size );
             size += done;
         }
         free( copy );

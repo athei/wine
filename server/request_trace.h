@@ -1120,6 +1120,7 @@ static void dump_write_process_memory_request( const struct write_process_memory
 {
     fprintf( stderr, " handle=%04x", req->handle );
     dump_uint64( ", addr=", &req->addr );
+    fprintf( stderr, ", exec_write=%d", req->exec_write );
     dump_varargs_bytes( ", data=", cur_size );
 }
 
