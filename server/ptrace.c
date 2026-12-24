@@ -604,7 +604,7 @@ static int write_process_memory_ptrace( struct thread *thread, client_ptr_t ptr,
 
 /* write data to a process memory space */
 int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
-                          data_size_t *written )
+                          int exec_write, data_size_t *written )
 {
     struct thread *thread = get_ptrace_thread( process );
     int ret;

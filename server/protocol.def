@@ -2128,6 +2128,7 @@ struct process_info
 @REQ(write_process_memory)
     obj_handle_t handle;       /* process handle */
     client_ptr_t addr;         /* addr to write to */
+    int          exec_write;   /* the pages are exec+write, whatever the host's protection is */
     VARARG(data,bytes);        /* data to write */
 @REPLY
     data_size_t written;       /* number of bytes written */

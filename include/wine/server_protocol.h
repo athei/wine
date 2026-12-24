@@ -2664,7 +2664,9 @@ struct write_process_memory_request
     struct request_header __header;
     obj_handle_t handle;
     client_ptr_t addr;
+    int          exec_write;
     /* VARARG(data,bytes); */
+    char __pad_28[4];
 };
 struct write_process_memory_reply
 {
@@ -7278,6 +7280,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1000
+#define SERVER_PROTOCOL_VERSION 1001
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
