@@ -8394,6 +8394,85 @@ static void test_nihongo_no(void)
     ime_call_count = 0;
 }
 
+static void test_builtin_ime_unicode_input(void)
+{
+    /* The low word has to be the user locale. The Mac driver selects the input
+     * source of a layout that is enabled in macOS, so take an unlikely one. */
+    const HKL hkl = UlongToHandle( MAKELONG( LOWORD(default_hkl), MAKELANGID( LANG_YI, SUBLANG_YI_PRC ) ) );
+    static const WCHAR chars[] = {0x1ebf, 0xd55c /* the high bit is KF_UP for other keys */};
+    HIMC himc, old_himc;
+    WCHAR str[8] = {0};
+    HWND hwnd;
+    UINT i;
+
+    if (!winetest_platform_is_wine)
+    {
+        skip( "Skipping test of the builtin IME\n" );
+        return;
+    }
+
+    hwnd = CreateWindowW( L"static", NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                          100, 100, 100, 100, NULL, NULL, NULL, NULL );
+    ok( !!hwnd, "CreateWindowW failed, error %lu\n", GetLastError() );
+    himc = ImmCreateContext();
+    ok_ne( NULL, himc, HIMC, "%p" );
+    old_himc = ImmAssociateContext( hwnd, himc );
+
+    ok_ret( 1, ImmActivateLayout( hkl ) );
+    flush_events(); /* activating the layout sets the open status later */
+    ok_eq( hkl, GetKeyboardLayout( 0 ), HKL, "%p" );
+    ok_ret( 1, ImmSetOpenStatus( himc, TRUE ) );
+    ok_ret( 1, ImmSetCompositionStringW( himc, SCS_SETSTR, L"ab", 2 * sizeof(WCHAR), NULL, 0 ) );
+    flush_events();
+
+    ok_ret( 1, ImmGetOpenStatus( himc ) );
+    ok( ImmProcessKey( hwnd, hkl, 'A', MAKELONG(1, 0x1e), 0 ), "the IME doesn't take keys\n" );
+
+    for (i = 0; i < ARRAY_SIZE(chars); i++)
+    {
+        INPUT inputs[2] =
+        {
+            {.type = INPUT_KEYBOARD, .ki = {.wScan = chars[i], .dwFlags = KEYEVENTF_UNICODE}},
+            {.type = INPUT_KEYBOARD, .ki = {.wScan = chars[i], .dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP}},
+        };
+        MSG msg = {0};
+
+        winetest_push_context( "%#x", chars[i] );
+
+        ok_ret( 2, SendInput( 2, inputs, sizeof(*inputs) ) );
+
+        ok_ret( 1, PeekMessageW( &msg, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE ) );
+        ok( msg.message == WM_KEYDOWN, "got message %#x\n", msg.message );
+        ok( msg.wParam == VK_PACKET, "got wparam %#Ix\n", msg.wParam );
+        TranslateMessage( &msg );
+
+        ok_ret( 1, PeekMessageW( &msg, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE ) );
+        ok( msg.message == WM_CHAR, "got message %#x\n", msg.message );
+        ok( msg.wParam == chars[i], "got wparam %#Ix\n", msg.wParam );
+
+        ok_ret( 1, PeekMessageW( &msg, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE ) );
+        ok( msg.message == WM_KEYUP, "got message %#x\n", msg.message );
+        ok( msg.wParam == VK_PACKET, "got wparam %#Ix\n", msg.wParam );
+        TranslateMessage( &msg );
+
+        ok_ret( 0, PeekMessageW( &msg, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE ) );
+
+        winetest_pop_context();
+    }
+
+    /* the composition goes on */
+    ok_ret( 2 * sizeof(WCHAR), ImmGetCompositionStringW( himc, GCS_COMPSTR, str, sizeof(str) ) );
+    ok_wcs( L"ab", str );
+
+    ok_ret( 1, ImmNotifyIME( himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0 ) );
+    ok_ret( 1, ImmSetOpenStatus( himc, FALSE ) );
+    ok_ret( 1, ImmActivateLayout( default_hkl ) );
+    ImmAssociateContext( hwnd, old_himc );
+    ok_ret( 1, ImmDestroyContext( himc ) );
+    ok_ret( 1, DestroyWindow( hwnd ) );
+    flush_events();
+}
+
 static BOOL CALLBACK enum_first_current_thread_window_proc( HWND hwnd, LPARAM lparam )
 {
     if (GetWindowThreadProcessId( hwnd, NULL ) == GetCurrentThreadId())
@@ -8464,6 +8543,7 @@ START_TEST(imm32)
      */
     test_ga_na_da();
     test_nihongo_no();
+    test_builtin_ime_unicode_input();
 
     test_ImmInstallIME();
     wineime_hkl = ime_install();

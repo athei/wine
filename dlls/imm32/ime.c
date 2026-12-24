@@ -567,6 +567,7 @@ BOOL WINAPI ImeProcessKey( HIMC himc, UINT vkey, LPARAM lparam, BYTE *state )
         case VK_CONTROL:
         case VK_CAPITAL:
         case VK_MENU:
+        case VK_PACKET: /* only for an IME with IME_PROP_ACCEPT_WIDE_VKEY */
             ret = FALSE;
     }
     ImmUnlockIMC( himc );
