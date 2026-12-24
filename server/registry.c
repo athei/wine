@@ -1951,7 +1951,7 @@ void init_registry(void)
     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
 }
 
-/* create the windows directories of a new prefix; return whether they exist now */
+/* create the windows directories on the C: drive of a new prefix; return whether they exist now */
 int create_windows_directories(void)
 {
     unsigned int i;
@@ -1959,15 +1959,15 @@ int create_windows_directories(void)
 
     if (fchdir( config_dir_fd ) == -1) return 0;
 
-    if (!mkdir( "drive_c/windows", 0777 ))
+    if (!mkdir( "dosdevices/c:/windows", 0777 ))
     {
-        mkdir( "drive_c/windows/system32", 0777 );
+        mkdir( "dosdevices/c:/windows/system32", 0777 );
         for (i = 1; i < supported_machines_count; i++)
         {
             switch (supported_machines[i])
             {
-            case IMAGE_FILE_MACHINE_I386:  mkdir( "drive_c/windows/syswow64", 0777 ); break;
-            case IMAGE_FILE_MACHINE_ARMNT: mkdir( "drive_c/windows/sysarm32", 0777 ); break;
+            case IMAGE_FILE_MACHINE_I386:  mkdir( "dosdevices/c:/windows/syswow64", 0777 ); break;
+            case IMAGE_FILE_MACHINE_ARMNT: mkdir( "dosdevices/c:/windows/sysarm32", 0777 ); break;
             }
         }
     }
