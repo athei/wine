@@ -1983,6 +1983,58 @@ static HANDLE modify_handle(HANDLE handle, DWORD modify)
 
 #define TIMEOUT_INFINITE (((LONGLONG)0x7fffffff) << 32 | 0xffffffff)
 
+static DWORD WINAPI delayed_set_event_thread( void *event )
+{
+    Sleep( 20 );
+    SetEvent( event );
+    return 0;
+}
+
+/* a wait with a timeout of many years does not time out */
+static void test_long_nt_timeouts(void)
+{
+    static const struct
+    {
+        LONGLONG value;
+        BOOL absolute;
+        unsigned int rounds;
+    }
+    tests[] =
+    {
+        { (LONGLONG)1 << 63, FALSE, 10 },
+        { -MAXLONGLONG, FALSE, 1 },
+        /* 1 ms more than 2^64 ns */
+        { -184467440737105517, FALSE, 1 },
+        { 184467440737105517, TRUE, 1 },
+        { MAXLONGLONG - 1, FALSE, 1 },
+    };
+    LARGE_INTEGER timeout, now;
+    HANDLE event, thread;
+    unsigned int i, round;
+    NTSTATUS status;
+
+    event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        for (round = 0; round < tests[i].rounds; round++)
+        {
+            winetest_push_context( "test %u, round %u", i, round );
+
+            pNtQuerySystemTime( &now );
+            timeout.QuadPart = tests[i].value + (tests[i].absolute ? now.QuadPart : 0);
+            thread = CreateThread( NULL, 0, delayed_set_event_thread, event, 0, NULL );
+            status = pNtWaitForSingleObject( event, FALSE, &timeout );
+            ok( !status, "got %#lx\n", status );
+            WaitForSingleObject( thread, 5000 );
+            CloseHandle( thread );
+            ResetEvent( event );
+
+            winetest_pop_context();
+        }
+    }
+    CloseHandle( event );
+}
+
 static void test_WaitForSingleObject(void)
 {
     HANDLE signaled, nonsignaled, invalid;
@@ -4501,6 +4553,7 @@ START_TEST(sync)
     test_iocp_callback();
     test_timer_queue();
     test_WaitForSingleObject();
+    test_long_nt_timeouts();
     test_WaitForMultipleObjects();
     test_wait_all_contended();
     test_wait_all_abandoned();
