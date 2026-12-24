@@ -4152,7 +4152,10 @@ void macdrv_dispose_view(WineContentView *view)
 {
 @autoreleasepool
 {
-    OnMainThread(^{
+    /* win32u holds its lock for client surfaces across this call.  A query
+       handler can run a window procedure that presents or waits for a
+       thread that does, which takes that lock. */
+    OnMainThreadWithoutQueries(^{
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
         WineWindow* window = (WineWindow*)[view window];
 
@@ -4344,7 +4347,8 @@ CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view)
 
 void macdrv_view_release_metal_view(WineMetalView *view)
 {
-    OnMainThread(^{
+    /* see macdrv_dispose_view */
+    OnMainThreadWithoutQueries(^{
         [view removeFromSuperview];
         [view release];
     });
