@@ -1500,19 +1500,16 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
 
                     if (queue_copy_file( paths.Source, paths.Target, op, handler, context ))
                     {
-                        if (path_len > 0 && !op->media->cabinet)
-                        {
-                            size_t root_len = lstrlenW(op->media->root);
-                            if (path_len <= root_len && !wcsnicmp(op->media->root + root_len - path_len, src_path, path_len))
-                                op->media->root[root_len - path_len - 1] = 0;
-                        }
                         op->media->resolved = TRUE;
                         handler( context, SPFILENOTIFY_ENDCOPY, (UINT_PTR)&paths, 0 );
                         break;
                     }
                     paths.Win32Error = GetLastError();
-                    if (paths.Win32Error == ERROR_PATH_NOT_FOUND ||
-                        paths.Win32Error == ERROR_FILE_NOT_FOUND)
+                    /* The same errors come from a target directory that cannot
+                     * be created, and no other source path can fix that. */
+                    if ((paths.Win32Error == ERROR_PATH_NOT_FOUND ||
+                         paths.Win32Error == ERROR_FILE_NOT_FOUND) &&
+                        (!op->dst_path || GetFileAttributesW( op->dst_path ) != INVALID_FILE_ATTRIBUTES))
                         continue;
 
                     newpath[0] = 0;
@@ -1528,6 +1525,14 @@ BOOL WINAPI SetupCommitFileQueueW( HWND owner, HSPFILEQ handle, PSP_FILE_CALLBAC
                     }
                     else if (op_result != FILEOP_DOIT)
                         FIXME("Unhandled return value %#x.\n", op_result);
+                }
+
+                /* Also after a skipped file, the next one needs the root path. */
+                if (path_len > 0 && !op->media->cabinet)
+                {
+                    size_t root_len = lstrlenW(op->media->root);
+                    if (path_len < root_len && !wcsnicmp(op->media->root + root_len - path_len, src_path, path_len))
+                        op->media->root[root_len - path_len - 1] = 0;
                 }
             }
             else

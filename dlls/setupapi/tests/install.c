@@ -1399,6 +1399,8 @@ static UINT WINAPI need_media_newpath_cb(void *context, UINT message, UINT_PTR p
             ok(!media->Tagfile, "Got Tagfile '%s'.\n", media->Tagfile);
             strcpy(path, "src");
         }
+        else if (testmode == 7 && got_need_media > 3)
+            return FILEOP_ABORT;
         else
             strcpy(path, "src");
 
@@ -1427,6 +1429,21 @@ static UINT WINAPI need_media_newpath_cb(void *context, UINT message, UINT_PTR p
             return FILEOP_SKIP;
     }
     else if (message == SPFILENOTIFY_STARTCOPY) got_start_copy++;
+
+    return SetupDefaultQueueCallbackA(context, message, param1, param2);
+}
+
+static UINT WINAPI copy_error_cb(void *context, UINT message, UINT_PTR param1, UINT_PTR param2)
+{
+    if (winetest_debug > 1) trace("%p, %#x, %#Ix, %#Ix\n", context, message, param1, param2);
+
+    if (message == SPFILENOTIFY_NEEDMEDIA && ++got_need_media > 4)
+        return FILEOP_ABORT;
+    if (message == SPFILENOTIFY_COPYERROR)
+    {
+        ++got_copy_error;
+        return FILEOP_SKIP;
+    }
 
     return SetupDefaultQueueCallbackA(context, message, param1, param2);
 }
@@ -1563,6 +1580,8 @@ static void test_need_media(void)
     SP_FILE_COPY_PARAMS_A copy_params = {sizeof(copy_params)};
     char path[MAX_PATH + 9];
     HSPFILEQ queue;
+    DWORD drives;
+    char drive;
     HINF hinf;
     BOOL ret;
 
@@ -1994,6 +2013,40 @@ static void test_need_media(void)
     ok(!got_copy_error, "Got %u copy errors.\n", got_copy_error);
     ok(!file_exists("dst/one.txt"), "Destination file should not exist.\n");
     ok(delete_file("dst/three.txt"), "Destination file should exist.\n");
+
+    /* A target directory that cannot be created is a copy error, not a missing source. */
+
+    drives = GetLogicalDrives();
+    for (drive = 'Z'; drive >= 'A' && (drives & (1 << (drive - 'A'))); drive--) ;
+    if (drive < 'A')
+        skip("No unused drive letter.\n");
+    else
+    {
+        testmode = 7;
+        got_need_media = got_copy_error = 0;
+        sprintf(path, "%c:\\dst\\sub", drive);
+        queue = SetupOpenFileQueue();
+        ok(queue != INVALID_HANDLE_VALUE, "Failed to open queue, error %#lx.\n", GetLastError());
+        ret = SetupQueueCopyA(queue, "src", NULL, "one.txt", NULL, NULL, path, NULL, 0);
+        ok(ret, "Failed to queue copy, error %#lx.\n", GetLastError());
+        run_queue(queue, need_media_newpath_cb);
+        ok(got_need_media == 1, "Got %u callbacks.\n", got_need_media);
+        ok(got_copy_error == 1, "Got %u copy errors.\n", got_copy_error);
+
+        /* The next file is not looked for in the source directory of the skipped one. */
+
+        got_need_media = got_copy_error = 0;
+        queue = SetupOpenFileQueue();
+        ok(queue != INVALID_HANDLE_VALUE, "Failed to open queue, error %#lx.\n", GetLastError());
+        ret = SetupQueueCopyA(queue, "src", "beta", "two.txt", NULL, NULL, path, NULL, 0);
+        ok(ret, "Failed to queue copy, error %#lx.\n", GetLastError());
+        ret = SetupQueueCopyA(queue, "src", NULL, "one.txt", NULL, NULL, "dst", NULL, 0);
+        ok(ret, "Failed to queue copy, error %#lx.\n", GetLastError());
+        run_queue(queue, copy_error_cb);
+        ok(got_need_media == 2, "Got %u callbacks.\n", got_need_media);
+        ok(got_copy_error == 1, "Got %u copy errors.\n", got_copy_error);
+        ok(delete_file("dst/one.txt"), "Destination file should exist.\n");
+    }
 
     testmode = 6;
     got_need_media = got_copy_error = got_start_copy = 0;
