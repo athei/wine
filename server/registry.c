@@ -1947,7 +1947,17 @@ void init_registry(void)
     /* start the periodic save timer */
     set_periodic_save_timer();
 
-    /* create windows directories */
+    /* go back to the server dir */
+    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+}
+
+/* create the windows directories of a new prefix; return whether they exist now */
+int create_windows_directories(void)
+{
+    unsigned int i;
+    int ret = 1;
+
+    if (fchdir( config_dir_fd ) == -1) return 0;
 
     if (!mkdir( "drive_c/windows", 0777 ))
     {
@@ -1961,9 +1971,11 @@ void init_registry(void)
             }
         }
     }
+    else ret = (errno == EEXIST);
 
     /* go back to the server dir */
     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+    return ret;
 }
 
 /* save a registry branch to a file */

@@ -534,12 +534,17 @@ static void master_socket_poll_event( struct fd *fd, int event )
     }
     else if (event & POLLIN)
     {
+        static int has_directories;
         struct process *process;
         struct sockaddr_un dummy;
         socklen_t len = sizeof(dummy);
         int client = accept( get_unix_fd( master_socket->fd ), (struct sockaddr *) &dummy, &len );
         if (client == -1) return;
         fcntl( client, F_SETFL, O_NONBLOCK );
+        /* The first client creates drive_c before it connects, so this cannot
+         * be done when the server starts. Another client may connect while
+         * the first one is still creating it; try again at the next one. */
+        if (!has_directories) has_directories = create_windows_directories();
         if ((process = create_process( client, NULL, 0, NULL, NULL, NULL, 0, NULL )))
         {
             struct thread *thread = create_thread( -1, process, NULL );
