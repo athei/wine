@@ -4932,10 +4932,10 @@ static BOOL sleep_before( const LARGE_INTEGER *end )
  *           virtual_finish_msync_changes
  *
  * Called before the process exits, once the server has ended its other
- * threads. If one of them was changing its count in an msync event, the server
- * left the count to that thread, which has to finish first. The signal that
- * ends it was put off until then, so it starts no other change. A thread that
- * is stuck keeps the process for a second.
+ * threads. If one of them was changing an msync object, it has to finish first:
+ * the server left its count in an event to it, or it still has to wake the
+ * waiters of the object. The signal that ends it was put off until then, so it
+ * starts no other change. A thread that is stuck keeps the process for a second.
  */
 void virtual_finish_msync_changes(void)
 {

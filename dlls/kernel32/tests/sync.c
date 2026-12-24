@@ -1181,33 +1181,56 @@ static HANDLE create_owner_mutex( unsigned int i )
     return CreateMutexA( NULL, FALSE, name );
 }
 
+static HANDLE mutex_owner_event; /* signaled, for a wait for all of it and the mutex */
+
 static DWORD WINAPI mutex_owner_thread( void *mutex )
 {
+    HANDLE objects[2] = { mutex, mutex_owner_event };
     volatile unsigned int i;
 
     for (;;)
     {
-        WaitForSingleObject( mutex, INFINITE );
+        if (mutex_owner_event) WaitForMultipleObjects( 2, objects, TRUE, INFINITE );
+        else WaitForSingleObject( mutex, INFINITE );
         for (i = 0; i < 200; i++) /* nothing */;
         ReleaseMutex( mutex );
     }
 }
 
-static void run_mutex_owner(void)
+static void run_mutex_owner( BOOL wait_all )
 {
     HANDLE ready = OpenEventA( EVENT_MODIFY_STATE, FALSE, "WineTestMutexOwnerReady" );
     unsigned int i;
 
+    if (wait_all) mutex_owner_event = CreateEventW( NULL, TRUE, TRUE, NULL );
     for (i = 1; i < MUTEX_OWNER_THREADS; i++)
         CreateThread( NULL, 0, mutex_owner_thread, create_owner_mutex( i ), 0, NULL );
     SetEvent( ready );
     mutex_owner_thread( create_owner_mutex( 0 ) );
 }
 
-/* no thread of a terminated process keeps a mutex */
+static LONG mutex_owner_ended;
+
+static DWORD WINAPI mutex_owner_waiter_thread( void *mutex )
+{
+    DWORD ret;
+    LONG ended;
+
+    do
+    {
+        ended = ReadAcquire( &mutex_owner_ended );
+        ret = WaitForSingleObject( mutex, 3000 );
+        if (ret && ret != WAIT_ABANDONED) return ret;
+        ReleaseMutex( mutex );
+    } while (!ended);
+    return 0;
+}
+
+/* No thread of a terminated process keeps a mutex, and a thread that waited for
+ * it meanwhile gets it. */
 static void test_terminated_mutex_owner(void)
 {
-    HANDLE ready, mutexes[MUTEX_OWNER_THREADS];
+    HANDLE ready, mutexes[MUTEX_OWNER_THREADS], threads[MUTEX_OWNER_THREADS];
     STARTUPINFOA si = { .cb = sizeof(si) };
     char **argv, cmdline[MAX_PATH];
     PROCESS_INFORMATION pi;
@@ -1218,22 +1241,36 @@ static void test_terminated_mutex_owner(void)
     ready = CreateEventA( NULL, FALSE, FALSE, "WineTestMutexOwnerReady" );
     for (i = 0; i < ARRAY_SIZE(mutexes); i++) mutexes[i] = create_owner_mutex( i );
     winetest_get_mainargs( &argv );
-    sprintf( cmdline, "\"%s\" sync mutex_owner", argv[0] );
 
-    for (round = 0; round < 50 && !lost; round++)
+    for (round = 0; round < 100 && !lost; round++)
     {
         winetest_push_context( "round %u", round );
 
+        sprintf( cmdline, "\"%s\" sync mutex_owner%s", argv[0], round % 2 ? " all" : "" );
+        InterlockedExchange( &mutex_owner_ended, 0 );
         ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
         ok( ret, "got error %lu\n", GetLastError() );
         ret = WaitForSingleObject( ready, 10000 );
         ok( !ret, "got %lu\n", ret );
+        for (i = 0; i < ARRAY_SIZE(threads); i++)
+            threads[i] = CreateThread( NULL, 0, mutex_owner_waiter_thread, mutexes[i], 0, NULL );
         Sleep( 1 );
         TerminateProcess( pi.hProcess, 0 );
         ret = WaitForSingleObject( pi.hProcess, 10000 );
         ok( !ret, "got %lu\n", ret );
+        InterlockedExchange( &mutex_owner_ended, 1 );
         CloseHandle( pi.hThread );
         CloseHandle( pi.hProcess );
+
+        for (i = 0; i < ARRAY_SIZE(threads); i++)
+        {
+            ret = WaitForSingleObject( threads[i], 10000 );
+            ok( !ret, "waiter %u: got %lu\n", i, ret );
+            GetExitCodeThread( threads[i], &ret );
+            ok( !ret, "waiter %u: wait returned %lu\n", i, ret );
+            if (ret) lost = TRUE;
+            CloseHandle( threads[i] );
+        }
 
         for (i = 0; i < ARRAY_SIZE(mutexes); i++)
         {
@@ -4443,7 +4480,7 @@ START_TEST(sync)
         {
             for (;;) SleepEx(INFINITE, TRUE);
         }
-        if (!strcmp(argv[2], "mutex_owner")) run_mutex_owner();
+        if (!strcmp(argv[2], "mutex_owner")) run_mutex_owner( argc >= 4 );
         return;
     }
 
