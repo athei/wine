@@ -36,11 +36,24 @@
 
 #define WINPROC_PROC16  ((void *)1)  /* placeholder for 16-bit window procs */
 
+/* character message that an ANSI window procedure is being called with */
+struct ansi_char_msg
+{
+    HWND   hwnd;
+    UINT   msg;
+    WPARAM wparam;
+    LPARAM lparam;
+    WPARAM wparamW;    /* wparam before its conversion from Unicode */
+    BOOL   is_lead;    /* first byte of a DBCS character, the second one follows in its own message */
+    BYTE   lead_byte;  /* the first byte if this is the second one */
+};
+
 /* data to store state for A/W mappings of WM_CHAR */
 struct wm_char_mapping_data
 {
     BYTE lead_byte[WMCHAR_MAP_COUNT];
     MSG  get_msg;
+    struct ansi_char_msg ansi_char;
 };
 
 extern HMODULE user32_module;
@@ -63,6 +76,7 @@ extern HDC get_display_dc(void);
 extern void release_display_dc( HDC hdc );
 extern void *get_hook_proc( void *proc, const WCHAR *module, HMODULE *free_module );
 extern DWORD get_input_codepage( void );
+extern struct wm_char_mapping_data *get_wmchar_data(void);
 extern BOOL map_wparam_AtoW( UINT message, WPARAM *wparam, enum wm_char_mapping mapping );
 extern HPEN SYSCOLOR_GetPen( INT index );
 extern HBRUSH SYSCOLOR_Get55AABrush(void);
