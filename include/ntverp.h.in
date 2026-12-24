@@ -47,7 +47,7 @@
 #endif
 
 #ifndef VER_PRODUCTVERSION
-#define VER_PRODUCTVERSION 10,0,19045,5796 /* Windows 10 version 22H2 */
+#define VER_PRODUCTVERSION 10,0,22000,588 /* Windows 11 version 21H2 */
 #endif
 
 #ifndef VER_PRODUCTVERSION_STR
