@@ -1130,6 +1130,30 @@ struct thread *window_thread_from_point( user_handle_t scope, int x, int y )
     return (struct thread *)grab_object( win->thread );
 }
 
+/* check if the cursor is over a window or one of its children */
+static int is_window_under_cursor( struct window *win )
+{
+    struct desktop *desktop = win->desktop;
+    int x = desktop->shared->cursor.x, y = desktop->shared->cursor.y;
+    struct window *ptr = get_user_object( shallow_window_from_point( desktop, x, y ), NTUSER_OBJ_WINDOW );
+
+    if (!ptr || is_desktop_window( ptr ) || is_transparent( win )) return 0;
+
+    map_point_raw_to_virt( desktop, &x, &y );
+    screen_to_client( ptr, &x, &y, 0 );
+    for (ptr = child_window_from_point( ptr, x, y ); ptr; ptr = ptr->parent) if (ptr == win) return 1;
+    return 0;
+}
+
+/* give the cursor back to the window behind when a window that got it by being shown is gone */
+static void uncover_cursor_window( struct window *win )
+{
+    struct desktop *desktop = win->desktop;
+
+    if (desktop->cursor_win == win->handle && desktop->cursor_shown_win == win->handle)
+        update_cursor_window( desktop );
+}
+
 /* return list of all windows containing point (in absolute coords) */
 static int all_windows_from_point( struct window *top, int x, int y, unsigned int dpi,
                                    struct user_handle_array *array )
@@ -2261,6 +2285,7 @@ void free_window_handle( struct window *win )
         post_message( win->parent->handle, WM_PARENTNOTIFY, WM_DESTROY, win->handle );
     }
 
+    if (win->parent) uncover_cursor_window( win );
     detach_window_thread( win );
 
     if (win->parent) set_parent_window( win, NULL );
@@ -2878,6 +2903,10 @@ DECL_HANDLER(set_window_pos)
     if (old_visible && is_visible( win ) && (memcmp( &old_client, &win->client_rect, sizeof(old_client) )
         || memcmp( &old_window, &win->window_rect, sizeof(old_window) )))
         update_cursor_pos( win->desktop );
+    else if (!old_visible && is_visible( win ) && !(flags & SWP_NOACTIVATE) && is_window_under_cursor( win ))
+        update_cursor_window( win->desktop );
+    else if (old_visible && !is_visible( win ))
+        uncover_cursor_window( win );
 
     reply->new_style = win->shared->info.style.ws;
     reply->new_ex_style = win->shared->info.style.ex;

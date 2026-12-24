@@ -569,7 +569,7 @@ static void set_cursor_pos( struct desktop *desktop, int x, int y )
     const struct rawinput_device *device;
     struct message *msg;
 
-    if ((device = current->process->rawinput_mouse) && (device->flags & RIDEV_NOLEGACY))
+    if (current && (device = current->process->rawinput_mouse) && (device->flags & RIDEV_NOLEGACY))
     {
         update_desktop_cursor_pos( desktop, 0, x, y );
         return;
@@ -590,6 +590,27 @@ void update_cursor_pos( struct desktop *desktop )
 
     desktop_shm = desktop->shared;
     set_cursor_pos( desktop, desktop_shm->cursor.x, desktop_shm->cursor.y );
+}
+
+/* queue a mouse message for the window under the cursor after it was shown or uncovered */
+void update_cursor_window( struct desktop *desktop )
+{
+    desktop_shm_t *desktop_shm = desktop->shared;
+    unsigned int input_time = last_input_time, last_change = desktop_shm->cursor.last_change;
+
+    /* ReleaseCapture() syncs a captured mouse, the end of a menu or of a move or size loop does not */
+    if (desktop->foreground_input && desktop->foreground_input->shared->capture) return;
+
+    update_cursor_pos( desktop );
+    desktop->cursor_shown_win = desktop->cursor_win;
+
+    /* this is not user input, and the driver may know a newer position */
+    last_input_time = input_time;
+    SHARED_WRITE_BEGIN( desktop_shm, desktop_shm_t )
+    {
+        shared->cursor.last_change = last_change;
+    }
+    SHARED_WRITE_END;
 }
 
 /* retrieve default position and time for synthesized messages */

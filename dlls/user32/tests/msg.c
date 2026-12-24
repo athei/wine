@@ -6389,6 +6389,252 @@ static void test_setwindowpos(void)
     DestroyWindow(hwnd);
 }
 
+static HWND show_mouse_hwnd;
+static UINT show_mouse_moves, show_mouse_other_moves, show_mouse_other_cursor, show_mouse_raw, show_mouse_hook;
+static POINT show_mouse_pos;
+
+static LRESULT WINAPI show_mouse_proc( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam )
+{
+    switch (message)
+    {
+    case WM_MOUSEMOVE:
+        show_mouse_pos.x = (short)LOWORD(lparam);
+        show_mouse_pos.y = (short)HIWORD(lparam);
+        ClientToScreen( hwnd, &show_mouse_pos );
+        if (hwnd == show_mouse_hwnd) show_mouse_moves++;
+        else show_mouse_other_moves++;
+        break;
+    case WM_NCMOUSEMOVE:
+        if (hwnd == show_mouse_hwnd) show_mouse_moves++;
+        else show_mouse_other_moves++;
+        break;
+    case WM_SETCURSOR:
+        if (hwnd != show_mouse_hwnd) show_mouse_other_cursor++;
+        break;
+    case WM_INPUT:
+        show_mouse_raw++;
+        break;
+    }
+    return DefWindowProcA( hwnd, message, wparam, lparam );
+}
+
+static LRESULT CALLBACK show_mouse_hook_proc( int code, WPARAM wparam, LPARAM lparam )
+{
+    if (code == HC_ACTION) show_mouse_hook++;
+    return CallNextHookEx( 0, code, wparam, lparam );
+}
+
+/* a window that is shown and activated under a cursor at rest gets a WM_MOUSEMOVE, no other window does */
+static void test_show_window_mouse(void)
+{
+    static const struct
+    {
+        const char *name;
+        DWORD style, ex_style;
+        int x;
+        int cmd;
+        BOOL child, below, capture, hide_cursor, twice, moves, any;
+    }
+    tests[] =
+    {
+        /* documented: Windows sends a mouse move when a window is shown under the cursor
+         * https://devblogs.microsoft.com/oldnewthing/20031001-00/?p=42343 */
+        { "popup",             WS_POPUP, 0, 50, SW_SHOW, .moves = TRUE },
+        { "created visible",   WS_POPUP | WS_VISIBLE, 0, 50, SW_SHOW, .moves = TRUE },
+        { "hidden cursor",     WS_POPUP, 0, 50, SW_SHOW, .hide_cursor = TRUE, .moves = TRUE },
+        { "layered",           WS_POPUP, WS_EX_LAYERED, 50, SW_SHOW, .moves = TRUE },
+        /* what Wine does, not checked on Windows */
+        { "beside the cursor", WS_POPUP, 0, 160, SW_SHOW },
+        { "below a window",    WS_POPUP, 0, 50, SW_SHOW, .below = TRUE },
+        { "layered transparent", WS_POPUP, WS_EX_LAYERED | WS_EX_TRANSPARENT, 50, SW_SHOW },
+        { "transparent",       WS_POPUP, WS_EX_TRANSPARENT, 50, SW_SHOW },
+        { "captured mouse",    WS_POPUP, 0, 50, SW_SHOW, .capture = TRUE },
+        { "hidden cursor, captured mouse", WS_POPUP, 0, 50, SW_SHOW, .capture = TRUE, .hide_cursor = TRUE },
+        { "shown twice",       WS_POPUP, 0, 50, SW_SHOW, .twice = TRUE, .moves = TRUE },
+        { "child beside",      WS_CHILD, 0, 160, SW_SHOW, .child = TRUE },
+        /* Wine sends none as its tooltips and menus act on any move, Windows may send one */
+        { "SW_SHOWNA",         WS_POPUP, 0, 50, SW_SHOWNA, .any = TRUE },
+        { "SW_SHOWNOACTIVATE", WS_POPUP, 0, 50, SW_SHOWNOACTIVATE, .any = TRUE },
+        { "child",             WS_CHILD, 0, 50, SW_SHOW, .child = TRUE, .any = TRUE },
+    };
+    RAWINPUTDEVICE device = { .usUsagePage = 1, .usUsage = 2 };
+    LASTINPUTINFO before = { .cbSize = sizeof(before) }, after = { .cbSize = sizeof(after) };
+    WNDCLASSA cls = { .lpfnWndProc = show_mouse_proc, .lpszClassName = "ShowMouseClass" };
+    POINT old_pos, pos;
+    HWND back, hwnd;
+    HHOOK hook;
+    UINT i;
+
+    cls.hInstance = GetModuleHandleA( 0 );
+    cls.hCursor = LoadCursorA( 0, (LPCSTR)IDC_ARROW );
+    RegisterClassA( &cls );
+    GetCursorPos( &old_pos );
+
+    back = CreateWindowExA( WS_EX_TOPMOST, "ShowMouseClass", "back", WS_POPUP | WS_VISIBLE,
+                            200, 200, 300, 300, 0, 0, 0, NULL );
+    ok( !!back, "CreateWindowEx failed, error %lu\n", GetLastError() );
+    SetForegroundWindow( back );
+    SetCursorPos( 300, 300 );
+    flush_events();
+
+    device.hwndTarget = back;
+    ok( RegisterRawInputDevices( &device, 1, sizeof(device) ), "RegisterRawInputDevices failed\n" );
+    hook = SetWindowsHookExA( WH_MOUSE_LL, show_mouse_hook_proc, GetModuleHandleA( 0 ), 0 );
+    ok( !!hook, "SetWindowsHookEx failed, error %lu\n", GetLastError() );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        int offset = tests[i].child ? 0 : 200;
+
+        winetest_push_context( "%s", tests[i].name );
+        if (tests[i].capture) SetCapture( back );
+        if (tests[i].hide_cursor) ShowCursor( FALSE );
+        flush_events();
+        Sleep( 20 );
+
+        show_mouse_moves = show_mouse_other_moves = show_mouse_raw = show_mouse_hook = 0;
+        GetLastInputInfo( &before );
+
+        hwnd = CreateWindowExA( tests[i].ex_style | (tests[i].child || tests[i].below ? 0 : WS_EX_TOPMOST),
+                                "ShowMouseClass", "test", tests[i].style, offset + tests[i].x, offset + 50,
+                                100, 100, tests[i].child ? back : 0, 0, 0, NULL );
+        ok( !!hwnd, "CreateWindowEx failed, error %lu\n", GetLastError() );
+        if (tests[i].ex_style & WS_EX_LAYERED) SetLayeredWindowAttributes( hwnd, 0, 255, LWA_ALPHA );
+        show_mouse_hwnd = hwnd;
+        ShowWindow( hwnd, tests[i].cmd );
+        if (tests[i].twice)
+        {
+            ShowWindow( hwnd, SW_HIDE );
+            ShowWindow( hwnd, tests[i].cmd );
+        }
+        GetLastInputInfo( &after );
+        flush_events();
+
+        if (tests[i].moves)
+        {
+            ok( show_mouse_moves >= 1, "got no mouse move\n" );
+            /* what Wine does, Windows may send more */
+            ok( show_mouse_moves == 1, "got %u mouse moves\n", show_mouse_moves );
+            ok( show_mouse_pos.x == 300 && show_mouse_pos.y == 300, "got position %s\n",
+                wine_dbgstr_point( &show_mouse_pos ) );
+            /* What Wine does, not checked on Windows. Only for the windows that get a move, as the
+             * time can change without one: it does for the layered transparent window. */
+            ok( after.dwTime == before.dwTime, "the last input time changed\n" );
+        }
+        else ok( !show_mouse_moves || broken( tests[i].any ), "got %u mouse moves\n", show_mouse_moves );
+
+        /* what Wine does, not checked on Windows */
+        ok( !show_mouse_other_moves, "the window behind got %u mouse moves\n", show_mouse_other_moves );
+        ok( !show_mouse_raw, "got %u raw inputs\n", show_mouse_raw );
+        ok( !show_mouse_hook, "got %u hook calls\n", show_mouse_hook );
+        GetCursorPos( &pos );
+        ok( pos.x == 300 && pos.y == 300, "got cursor position %s\n", wine_dbgstr_point( &pos ) );
+
+        if (tests[i].hide_cursor)
+        {
+            CURSORINFO info = { .cbSize = sizeof(info) };
+
+            ok( GetCursorInfo( &info ), "GetCursorInfo failed, error %lu\n", GetLastError() );
+            ok( !(info.flags & CURSOR_SHOWING), "the cursor is shown\n" );
+            ShowCursor( TRUE );
+        }
+        if (tests[i].capture) ReleaseCapture();
+        DestroyWindow( hwnd );
+        winetest_pop_context();
+    }
+
+    UnhookWindowsHookEx( hook );
+    device.dwFlags = RIDEV_REMOVE;
+    device.hwndTarget = 0;
+    RegisterRawInputDevices( &device, 1, sizeof(device) );
+    DestroyWindow( back );
+    SetCursorPos( old_pos.x, old_pos.y );
+    flush_events();
+    UnregisterClassA( "ShowMouseClass", cls.hInstance );
+}
+
+enum hide_mouse_way
+{
+    HIDE_BY_SHOWWINDOW,
+    HIDE_BY_DESTROY,
+    HIDE_BY_THREAD_EXIT,
+};
+
+static HANDLE hide_mouse_shown, hide_mouse_go;
+
+static DWORD WINAPI hide_mouse_thread( void *arg )
+{
+    enum hide_mouse_way way = (ULONG_PTR)arg;
+    HWND hwnd;
+
+    hwnd = CreateWindowExA( WS_EX_TOPMOST, "ShowMouseClass", "splash", WS_POPUP, 250, 250, 100, 100, 0, 0, 0, NULL );
+    ok( !!hwnd, "CreateWindowEx failed, error %lu\n", GetLastError() );
+    show_mouse_hwnd = hwnd;
+    ShowWindow( hwnd, SW_SHOW );
+    flush_events();
+    SetEvent( hide_mouse_shown );
+    WaitForSingleObject( hide_mouse_go, 5000 );
+
+    if (way == HIDE_BY_SHOWWINDOW) ShowWindow( hwnd, SW_HIDE );
+    if (way == HIDE_BY_DESTROY) DestroyWindow( hwnd );
+    if (way != HIDE_BY_THREAD_EXIT) flush_events();
+    return 0;
+}
+
+/* the window behind gets the cursor back when a window of another thread is gone */
+static void test_hide_window_mouse(void)
+{
+    static const char * const names[] = { "hidden", "destroyed", "thread exit" };
+    WNDCLASSA cls = { .lpfnWndProc = show_mouse_proc, .lpszClassName = "ShowMouseClass" };
+    HANDLE thread;
+    POINT old_pos;
+    HWND back;
+    UINT i;
+
+    cls.hInstance = GetModuleHandleA( 0 );
+    cls.hCursor = LoadCursorA( 0, (LPCSTR)IDC_ARROW );
+    RegisterClassA( &cls );
+    GetCursorPos( &old_pos );
+    hide_mouse_shown = CreateEventA( NULL, FALSE, FALSE, NULL );
+    hide_mouse_go = CreateEventA( NULL, FALSE, FALSE, NULL );
+
+    back = CreateWindowExA( WS_EX_TOPMOST, "ShowMouseClass", "back", WS_POPUP | WS_VISIBLE,
+                            200, 200, 300, 300, 0, 0, 0, NULL );
+    ok( !!back, "CreateWindowEx failed, error %lu\n", GetLastError() );
+    SetForegroundWindow( back );
+    SetCursorPos( 300, 300 );
+    flush_events();
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        winetest_push_context( "%s", names[i] );
+        show_mouse_moves = 0;
+        thread = CreateThread( NULL, 0, hide_mouse_thread, (void *)(ULONG_PTR)i, 0, NULL );
+        while (MsgWaitForMultipleObjects( 1, &hide_mouse_shown, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+            flush_events();
+        flush_events();
+        ok( show_mouse_moves == 1, "got %u mouse moves\n", show_mouse_moves );
+
+        show_mouse_other_moves = show_mouse_other_cursor = 0;
+        SetEvent( hide_mouse_go );
+        while (MsgWaitForMultipleObjects( 1, &thread, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+            flush_events();
+        flush_events();
+        /* documented for a hidden window, see test_show_window_mouse */
+        ok( show_mouse_other_moves, "the window behind got no mouse move\n" );
+        ok( show_mouse_other_cursor, "the window behind got no WM_SETCURSOR\n" );
+        CloseHandle( thread );
+        winetest_pop_context();
+    }
+
+    DestroyWindow( back );
+    CloseHandle( hide_mouse_shown );
+    CloseHandle( hide_mouse_go );
+    SetCursorPos( old_pos.x, old_pos.y );
+    flush_events();
+    UnregisterClassA( "ShowMouseClass", cls.hInstance );
+}
+
 static void invisible_parent_tests(void)
 {
     HWND hparent, hchild;
@@ -21911,6 +22157,8 @@ START_TEST(msg)
     test_scrollwindowex();
     test_messages();
     test_setwindowpos();
+    test_show_window_mouse();
+    test_hide_window_mouse();
     test_showwindow();
     invisible_parent_tests();
     test_mdi_messages();
