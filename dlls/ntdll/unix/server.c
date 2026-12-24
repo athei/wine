@@ -28,6 +28,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #ifdef HAVE_LWP_H
 #include <lwp.h>
 #endif
@@ -260,29 +261,97 @@ static unsigned int send_request( int request_fd, const struct __server_request_
 
 
 /***********************************************************************
+ *           read_reply_pipe
+ *
+ * Read from the reply pipe until size is 0. Return an errno value, EPIPE at the end of the pipe.
+ */
+static int read_reply_pipe( int reply_fd, char **buffer, size_t *size )
+{
+    while (*size)
+    {
+        ssize_t ret = read( reply_fd, *buffer, *size );
+
+        if (!ret) return EPIPE;
+        if (ret < 0)
+        {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        *buffer += ret;
+        *size -= ret;
+    }
+    return 0;
+}
+
+
+/***********************************************************************
+ *           copy_reply_data
+ *
+ * Read reply data through a buffer on the stack. A page the host maps read-only, for example
+ * because of a write watch, is opened by the fault of the memcpy. If the application can't write it
+ * either, set *status, but read all of the data: the next call would take the rest for its reply.
+ */
+static DECLSPEC_NOINLINE int copy_reply_data( int reply_fd, char *buffer, size_t size, unsigned int *status )
+{
+    struct thread_data *thread = get_thread_data();
+    void *prev_jmp = thread->jmp_buf;
+    volatile size_t left = size;
+    volatile int err = 0;
+    char data[4096];
+
+    /* the signal handler that suspends a thread gets here too, and may have interrupted a __TRY */
+    thread->jmp_buf = NULL;
+    __TRY
+    {
+        while (left)
+        {
+            char *dst = buffer + size - left, *ptr = data;
+            /* end at a page boundary, so that nothing after a page that can't be written changes */
+            size_t len = min( left, sizeof(data) - ((UINT_PTR)dst & (sizeof(data) - 1)) ), rest = len;
+
+            if ((err = read_reply_pipe( reply_fd, &ptr, &rest ))) break;
+            left -= len;
+            memcpy( dst, data, len );
+        }
+    }
+    __EXCEPT
+    {
+        *status = STATUS_ACCESS_VIOLATION;
+    }
+    __ENDTRY
+    thread->jmp_buf = prev_jmp;
+
+    while (left && !err)
+    {
+        char *ptr = data;
+        size_t len = min( left, sizeof(data) ), rest = len;
+
+        err = read_reply_pipe( reply_fd, &ptr, &rest );
+        left -= len;
+    }
+    return err;
+}
+
+
+/***********************************************************************
  *           read_reply_data
  *
  * Read data from the reply buffer; helper for wait_reply.
  */
 static unsigned int read_reply_data( int reply_fd, void *buffer, size_t size )
 {
-    int ret;
+    unsigned int status = STATUS_SUCCESS;
+    char *ptr = buffer;
+    int err = EFAULT;
 
-    for (;;)
-    {
-        if ((ret = read( reply_fd, buffer, size )) > 0)
-        {
-            if (!(size -= ret)) return STATUS_SUCCESS;
-            buffer = (char *)buffer + ret;
-            continue;
-        }
-        if (!ret) break;
-        if (errno == EINTR) continue;
-        if (errno == EPIPE) break;
-        server_protocol_perror("read");
-    }
-    /* the server closed the connection; time to die... */
-    return server_ended_thread( 0 );
+    /* On macOS a read that faults in its second piece of the pipe's contents has lost the first one.
+     * The server writes a small reply at once into the empty pipe, so that one is in one piece. */
+    if (size + sizeof(union generic_reply) <= PIPE_BUF) err = read_reply_pipe( reply_fd, &ptr, &size );
+    if (err == EFAULT) err = copy_reply_data( reply_fd, ptr, size, &status );
+    if (!err) return status;
+    if (err == EPIPE) return server_ended_thread( 0 );  /* the server closed the connection; time to die... */
+    errno = err;
+    server_protocol_perror("read");
 }
 
 
