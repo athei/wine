@@ -1171,6 +1171,85 @@ static void test_manual_event_waiters(void)
     CloseHandle( event );
 }
 
+#define MUTEX_OWNER_THREADS 4
+
+static HANDLE create_owner_mutex( unsigned int i )
+{
+    char name[32];
+
+    sprintf( name, "WineTestMutexOwner%u", i );
+    return CreateMutexA( NULL, FALSE, name );
+}
+
+static DWORD WINAPI mutex_owner_thread( void *mutex )
+{
+    volatile unsigned int i;
+
+    for (;;)
+    {
+        WaitForSingleObject( mutex, INFINITE );
+        for (i = 0; i < 200; i++) /* nothing */;
+        ReleaseMutex( mutex );
+    }
+}
+
+static void run_mutex_owner(void)
+{
+    HANDLE ready = OpenEventA( EVENT_MODIFY_STATE, FALSE, "WineTestMutexOwnerReady" );
+    unsigned int i;
+
+    for (i = 1; i < MUTEX_OWNER_THREADS; i++)
+        CreateThread( NULL, 0, mutex_owner_thread, create_owner_mutex( i ), 0, NULL );
+    SetEvent( ready );
+    mutex_owner_thread( create_owner_mutex( 0 ) );
+}
+
+/* no thread of a terminated process keeps a mutex */
+static void test_terminated_mutex_owner(void)
+{
+    HANDLE ready, mutexes[MUTEX_OWNER_THREADS];
+    STARTUPINFOA si = { .cb = sizeof(si) };
+    char **argv, cmdline[MAX_PATH];
+    PROCESS_INFORMATION pi;
+    unsigned int i, round;
+    BOOL lost = FALSE;
+    DWORD ret;
+
+    ready = CreateEventA( NULL, FALSE, FALSE, "WineTestMutexOwnerReady" );
+    for (i = 0; i < ARRAY_SIZE(mutexes); i++) mutexes[i] = create_owner_mutex( i );
+    winetest_get_mainargs( &argv );
+    sprintf( cmdline, "\"%s\" sync mutex_owner", argv[0] );
+
+    for (round = 0; round < 50 && !lost; round++)
+    {
+        winetest_push_context( "round %u", round );
+
+        ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+        ok( ret, "got error %lu\n", GetLastError() );
+        ret = WaitForSingleObject( ready, 10000 );
+        ok( !ret, "got %lu\n", ret );
+        Sleep( 1 );
+        TerminateProcess( pi.hProcess, 0 );
+        ret = WaitForSingleObject( pi.hProcess, 10000 );
+        ok( !ret, "got %lu\n", ret );
+        CloseHandle( pi.hThread );
+        CloseHandle( pi.hProcess );
+
+        for (i = 0; i < ARRAY_SIZE(mutexes); i++)
+        {
+            ret = WaitForSingleObject( mutexes[i], 1000 );
+            ok( !ret || ret == WAIT_ABANDONED, "mutex %u: got %lu\n", i, ret );
+            if (ret == WAIT_TIMEOUT) lost = TRUE;
+            else ReleaseMutex( mutexes[i] );
+        }
+
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < ARRAY_SIZE(mutexes); i++) CloseHandle( mutexes[i] );
+    CloseHandle( ready );
+}
+
 static void test_semaphore(void)
 {
     HANDLE handle, handle2, handles[2];
@@ -4133,6 +4212,7 @@ START_TEST(sync)
         {
             for (;;) SleepEx(INFINITE, TRUE);
         }
+        if (!strcmp(argv[2], "mutex_owner")) run_mutex_owner();
         return;
     }
 
@@ -4147,6 +4227,7 @@ START_TEST(sync)
     test_event_waiters();
     test_suspended_event_waiter();
     test_manual_event_waiters();
+    test_terminated_mutex_owner();
     test_semaphore();
     test_waitable_timer();
     test_iocp_callback();
