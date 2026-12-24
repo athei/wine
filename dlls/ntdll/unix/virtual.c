@@ -1881,7 +1881,7 @@ static inline BOOL jit_page_wanted( BYTE vprot )
            !(vprot & (VPROT_GUARD | VPROT_WRITEWATCH));
 }
 
-static BOOL is_host_page_readable( const void *addr )
+static vm_prot_t get_host_page_prot( const void *addr )
 {
     mach_vm_address_t region = (mach_vm_address_t)addr;
     mach_vm_size_t size;
@@ -1890,8 +1890,8 @@ static BOOL is_host_page_readable( const void *addr )
     mach_port_t object;
 
     if (mach_vm_region( mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-                        (vm_region_info_t)&info, &count, &object )) return FALSE;
-    return region <= (mach_vm_address_t)addr && (info.protection & VM_PROT_READ);
+                        (vm_region_info_t)&info, &count, &object )) return VM_PROT_NONE;
+    return region <= (mach_vm_address_t)addr ? info.protection : VM_PROT_NONE;
 }
 
 /* save the contents of a host page range that is about to be replaced, zero-filling unmapped
@@ -1903,7 +1903,7 @@ static void *save_host_pages( char *base, size_t size )
 
     if (save == MAP_FAILED) return NULL;
     for (i = 0; i < size; i += host_page_size)
-        if (is_host_page_readable( base + i ) || !mprotect( base + i, host_page_size, PROT_READ ))
+        if ((get_host_page_prot( base + i ) & VM_PROT_READ) || !mprotect( base + i, host_page_size, PROT_READ ))
             memcpy( save + i, base + i, host_page_size );
     return save;
 }
@@ -5016,6 +5016,9 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
 #endif
 
 #ifdef WX_EXCLUSIVE_HOST
+    /* a jump to a misaligned address faults on any page, so a retry would never end */
+    if (err == EXCEPTION_EXECUTE_FAULT && ((ULONG_PTR)addr & 3)) goto done;
+
     if (jit_view_count && is_vprot_exec_write( vprot ) && !(vprot & VPROT_GUARD) &&
         (err == EXCEPTION_WRITE_FAULT || err == EXCEPTION_EXECUTE_FAULT))
     {
@@ -5116,6 +5119,13 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
             mprotect_range( page, host_page_size, 0, VPROT_WRITE | VPROT_WRITECOPY );
             ret = STATUS_SUCCESS;
         }
+#ifdef WX_EXCLUSIVE_HOST
+        /* The page can have been exec+write, mapped writable, and another thread took its write access
+         * since. Ask the host, so that a page it doesn't let run can't fault forever. MAP_JIT memory,
+         * which is executable per thread, always is writable there too. */
+        else if ((get_host_page_prot( page ) & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == VM_PROT_EXECUTE)
+            ret = STATUS_SUCCESS;
+#endif
     }
 #ifdef WX_EXCLUSIVE_HOST
 done:
