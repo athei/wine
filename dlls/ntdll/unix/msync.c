@@ -267,6 +267,52 @@ struct mutex
 };
 C_ASSERT(sizeof(struct mutex) == 16);
 
+/* The owner and the count of a mutex change together: the server can abandon
+ * the mutexes of a killed thread, and another thread take one, before the
+ * killed thread runs its next instruction. */
+static inline uint64_t mutex_state( int tid, unsigned int count )
+{
+    return ((uint64_t)count << 32) | (unsigned int)tid;
+}
+
+/* on failure this reloads *state */
+static inline BOOL change_mutex_state( struct mutex *mutex, uint64_t *state, uint64_t new )
+{
+    return __atomic_compare_exchange_n( (uint64_t *)mutex, state, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST );
+}
+
+/* Change the count of a mutex that the thread owns; with a count of 0 it is
+ * free. Returns the new count, or -1 if the thread does not own the mutex. */
+static int add_mutex_count( struct mutex *mutex, int tid, int add )
+{
+    uint64_t state = __atomic_load_n( (uint64_t *)mutex, __ATOMIC_SEQ_CST );
+    int count;
+
+    do
+    {
+        if ((int)state != tid) return -1;
+        count = (int)(state >> 32) + add;
+    } while (!change_mutex_state( mutex, &state, count ? mutex_state( tid, count ) : 0 ));
+    return count;
+}
+
+/* take a mutex that no other thread owns */
+static BOOL take_mutex( struct mutex *mutex, int tid, BOOL *abandoned )
+{
+    uint64_t new, state = __atomic_load_n( (uint64_t *)mutex, __ATOMIC_SEQ_CST );
+    int owner;
+
+    do
+    {
+        owner = state;
+        if (owner == tid) new = mutex_state( tid, (state >> 32) + 1 );
+        else if (!owner || owner == ~0) new = mutex_state( tid, 1 );
+        else return FALSE;
+    } while (!change_mutex_state( mutex, &state, new ));
+    *abandoned = owner == ~0;
+    return TRUE;
+}
+
 typedef struct
 {
     mach_msg_header_t header;
@@ -1328,29 +1374,24 @@ NTSTATUS msync_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
 NTSTATUS msync_release_mutex_obj( int obj, LONG *prev_count )
 {
     struct mutex *mutex = get_shm( obj );
+    int count = add_mutex_count( mutex, GetCurrentThreadId(), -1 );
 
-    if (mutex->tid != GetCurrentThreadId())
-        return STATUS_MUTANT_NOT_OWNED;
+    if (count < 0) return STATUS_MUTANT_NOT_OWNED;
+    if (!count) signal_all( (void *)mutex, obj );
 
     /* the previous mutant count, as NtQueryMutant reports it */
-    if (prev_count) *prev_count = 1 - mutex->count;
-
-    if (!--mutex->count)
-    {
-        __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
-        signal_all( (void *)mutex, obj );
-    }
-
+    if (prev_count) *prev_count = -count;
     return STATUS_SUCCESS;
 }
 
 NTSTATUS msync_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
 {
     struct mutex *mutex = get_shm( obj );
-    int tid = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST );
+    uint64_t state = __atomic_load_n( (uint64_t *)mutex, __ATOMIC_SEQ_CST );
+    int tid = state;
 
     /* an abandoned mutex keeps the count of its last owner */
-    info->CurrentCount = tid && tid != ~0 ? 1 - mutex->count : 1;
+    info->CurrentCount = tid && tid != ~0 ? 1 - (int)(state >> 32) : 1;
     info->OwnedByCaller = (tid == GetCurrentThreadId());
     info->AbandonedState = (tid == ~0);
 
@@ -1473,27 +1514,10 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
                 }
                 case MSYNC_MUTEX:
                 {
-                    struct mutex *mutex = objs_shm[i];
-                    int tid;
+                    BOOL abandoned;
 
-                    if (mutex->tid == current_tid)
-                    {
-                        mutex->count++;
-                        return i;
-                    }
-
-                    tid = 0;
-                    if (__atomic_compare_exchange_n(&mutex->tid, &tid, current_tid, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-                    {
-                        mutex->count = 1;
-                        return i;
-                    }
-                    else if (tid == ~0 && __atomic_compare_exchange_n(&mutex->tid, &tid, current_tid, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-                    {
-                        mutex->count = 1;
-                        return STATUS_ABANDONED_WAIT_0 + i;
-                    }
-
+                    if (take_mutex( objs_shm[i], current_tid, &abandoned ))
+                        return abandoned ? STATUS_ABANDONED_WAIT_0 + i : i;
                     break;
                 }
                 case MSYNC_AUTO_EVENT:
@@ -1634,16 +1658,14 @@ tryagain:
                 case MSYNC_MUTEX:
                 {
                     struct mutex *mutex = (struct mutex *)objs_shm[i];
-                    int tid = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST );
-                    if (tid == current_tid)
+                    BOOL was_abandoned;
+
+                    if (__atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST ) == current_tid)
                         break;
-                    if (tid && tid != ~0)
+                    if (!take_mutex( mutex, current_tid, &was_abandoned ))
                         goto tooslow;
-                    if (__sync_val_compare_and_swap( &mutex->tid, tid, current_tid ) != tid)
-                        goto tooslow;
-                    mutex->count = 0;
                     taken |= (uint64_t)1 << i;
-                    if (tid == ~0)
+                    if (was_abandoned)
                         abandoned |= (uint64_t)1 << i;
                     break;
                 }
@@ -1675,14 +1697,11 @@ tryagain:
             }
 
             /* If we got here, we successfully waited on every object.
-             * Make sure to let ourselves know that we grabbed the mutexes. */
+             * Count the mutexes that we owned before once more. */
             for (i = 0; i < count; i++)
             {
-                if (((struct mutex *)objs_shm[i])->msync_type == MSYNC_MUTEX)
-                {
-                    struct mutex *mutex = (struct mutex *)objs_shm[i];
-                    mutex->count++;
-                }
+                if (((struct mutex *)objs_shm[i])->msync_type == MSYNC_MUTEX && !(taken & ((uint64_t)1 << i)))
+                    add_mutex_count( objs_shm[i], current_tid, 1 );
             }
 
             if (abandoned) return STATUS_ABANDONED;
@@ -1696,12 +1715,13 @@ tooslow:
                 {
                 case MSYNC_MUTEX:
                 {
-                    struct mutex *mutex = (struct mutex *)objs_shm[i];
+                    uint64_t state = mutex_state( current_tid, 1 );
+
                     if (!(taken & ((uint64_t)1 << i)))
                         break;
-                    __atomic_store_n( &mutex->tid, abandoned & ((uint64_t)1 << i) ? ~0 : 0, __ATOMIC_SEQ_CST );
                     /* a thread may have started to wait on it since */
-                    signal_all( mutex, objs[i] );
+                    if (change_mutex_state( objs_shm[i], &state, abandoned & ((uint64_t)1 << i) ? mutex_state( ~0, 0 ) : 0 ))
+                        signal_all( objs_shm[i], objs[i] );
                     break;
                 }
                 case MSYNC_SEMAPHORE:
