@@ -85,6 +85,7 @@ struct desktop
     struct key_repeat    key_repeat;       /* key auto-repeat */
     unsigned int         clip_flags;       /* last cursor clip flags */
     user_handle_t        cursor_win;       /* window that contains the cursor */
+    user_handle_t        cursor_shown_win; /* window that got the cursor without a mouse move */
     desktop_shm_t       *shared;           /* desktop session shared memory */
 };
 
@@ -124,6 +125,7 @@ extern void detach_thread_input( struct msg_queue *queue_from, struct msg_queue 
 extern void set_clip_rectangle( struct desktop *desktop, const struct rectangle *rect,
                                 unsigned int flags, int reset );
 extern void update_cursor_pos( struct desktop *desktop );
+extern void update_cursor_window( struct desktop *desktop );
 extern void post_message( user_handle_t win, unsigned int message,
                           lparam_t wparam, lparam_t lparam );
 extern void send_notify_message( user_handle_t win, unsigned int message,
