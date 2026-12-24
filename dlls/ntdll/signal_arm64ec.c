@@ -561,7 +561,7 @@ DEFINE_SYSCALL(NtRaiseHardError, (NTSTATUS status, ULONG count, ULONG params_mas
 DEFINE_WRAPPED_SYSCALL(NtReadFile, (HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, void *buffer, ULONG length, LARGE_INTEGER *offset, ULONG *key))
 DEFINE_SYSCALL(NtReadFileScatter, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments, ULONG length, LARGE_INTEGER *offset, ULONG *key))
 DEFINE_SYSCALL(NtReadRequestData, (HANDLE handle, LPC_MESSAGE *request, ULONG id, void *buffer, ULONG len, ULONG *retlen))
-DEFINE_WRAPPED_SYSCALL(NtReadVirtualMemory, (HANDLE process, const void *addr, void *buffer, SIZE_T size, SIZE_T *bytes_read))
+DEFINE_SYSCALL(NtReadVirtualMemory, (HANDLE process, const void *addr, void *buffer, SIZE_T size, SIZE_T *bytes_read))
 DEFINE_SYSCALL(NtRegisterThreadTerminatePort, (HANDLE handle))
 DEFINE_SYSCALL(NtReleaseKeyedEvent, (HANDLE handle, const void *key, BOOLEAN alertable, const LARGE_INTEGER *timeout))
 DEFINE_SYSCALL(NtReleaseMutant, (HANDLE handle, LONG *prev_count))
@@ -887,32 +887,10 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
     return status ? status : put;
 }
 
-/* The unix side of a call that only reads state failed to write the caller's
- * buffer, maybe on a page the emulator write-protected: it lets the write of
- * the call through, which runs again. A call that succeeds pays nothing. */
-static BOOL retry_with_buffer( NTSTATUS status, void *buffer, SIZE_T size )
-{
-    if (status != STATUS_ACCESS_VIOLATION || !p__wine_notify_memory_write || !buffer || !size) return FALSE;
-    if (!enter_syscall_callback()) return FALSE;
-    p__wine_notify_memory_write( buffer, size, FALSE );
-    return TRUE;
-}
-
-static void retry_done( void *buffer, SIZE_T size )
-{
-    p__wine_notify_memory_write( buffer, size, TRUE );
-    leave_syscall_callback();
-}
-
 NTSTATUS SYSCALL_API NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size )
 {
     NTSTATUS status = syscall_NtQuerySystemInformation( class, info, size, ret_size );
 
-    if (retry_with_buffer( status, info, size ))
-    {
-        status = syscall_NtQuerySystemInformation( class, info, size, ret_size );
-        retry_done( info, size );
-    }
     if (!status && class == SystemCpuInformation && pUpdateProcessorInformation) pUpdateProcessorInformation( info );
     return status;
 }
@@ -972,19 +950,6 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
     {
         pBTCpu64NotifyReadFile( handle, buffer, length, TRUE, status );
         leave_syscall_callback();
-    }
-    return status;
-}
-
-NTSTATUS SYSCALL_API NtReadVirtualMemory( HANDLE process, const void *addr, void *buffer, SIZE_T size,
-                                          SIZE_T *bytes_read )
-{
-    NTSTATUS status = syscall_NtReadVirtualMemory( process, addr, buffer, size, bytes_read );
-
-    if (retry_with_buffer( status, buffer, size ))
-    {
-        status = syscall_NtReadVirtualMemory( process, addr, buffer, size, bytes_read );
-        retry_done( buffer, size );
     }
     return status;
 }
