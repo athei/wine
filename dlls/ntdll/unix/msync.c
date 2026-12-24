@@ -1347,10 +1347,12 @@ NTSTATUS msync_release_mutex_obj( int obj, LONG *prev_count )
 NTSTATUS msync_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
 {
     struct mutex *mutex = get_shm( obj );
+    int tid = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST );
 
-    info->CurrentCount = 1 - mutex->count;
-    info->OwnedByCaller = (mutex->tid == GetCurrentThreadId());
-    info->AbandonedState = (mutex->tid == ~0);
+    /* an abandoned mutex keeps the count of its last owner */
+    info->CurrentCount = tid && tid != ~0 ? 1 - mutex->count : 1;
+    info->OwnedByCaller = (tid == GetCurrentThreadId());
+    info->AbandonedState = (tid == ~0);
 
     return STATUS_SUCCESS;
 }
@@ -1636,6 +1638,7 @@ tryagain:
                         goto tooslow;
                     if (__sync_val_compare_and_swap( &mutex->tid, tid, current_tid ) != tid)
                         goto tooslow;
+                    mutex->count = 0;
                     if (tid == ~0)
                         abandoned = TRUE;
                     break;

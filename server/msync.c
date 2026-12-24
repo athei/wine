@@ -1197,15 +1197,15 @@ struct mutex
 static void abandon_mutex( struct msync *msync, thread_id_t tid )
 {
     struct mutex *mutex = get_shm( msync->shm_idx );
+    int owner = tid;
 
     if (mutex->msync_type != MSYNC_MUTEX || !__atomic_load_n( &mutex->refcount, __ATOMIC_SEQ_CST ))
         return;
-    if (mutex->tid == tid)
+    /* the count is the next owner's to set, it may have the mutex already */
+    if (__atomic_compare_exchange_n( &mutex->tid, &owner, ~0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
     {
         if (debug_level)
             fprintf( stderr, "msync_abandon_mutexes() idx=%d\n", msync->shm_idx );
-        mutex->tid = ~0;
-        mutex->count = 0;
         signal_all ( msync->shm_idx, (int *)mutex );
     }
 }

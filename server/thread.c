@@ -328,6 +328,31 @@ static void apply_thread_priority( struct thread *thread )
     mach_port_deallocate( mach_task_self(), thread_port );
 }
 
+/* With msync a thread takes a mutex without a server call. Keep one that is
+ * killed off the CPU until release_held_thread(), so that it takes none after
+ * its mutexes are abandoned. A signal sent meanwhile is handled before the
+ * thread runs on. Returns 0 if the thread is not held. */
+static unsigned int hold_thread( struct thread *thread )
+{
+    mach_msg_type_name_t type;
+    mach_port_t port, process_port = thread->process->process_port;
+
+    if (!do_msync() || !process_port || thread->unix_tid == -1) return 0;
+    if (mach_port_extract_right( process_port, thread->unix_tid, MACH_MSG_TYPE_COPY_SEND, &port, &type ))
+        return 0;
+    /* returns once the thread is off the CPU */
+    if (thread_suspend( port ) == KERN_SUCCESS) return port;
+    mach_port_deallocate( mach_task_self(), port );
+    return 0;
+}
+
+static void release_held_thread( unsigned int port )
+{
+    if (!port) return;
+    thread_resume( port );
+    mach_port_deallocate( mach_task_self(), port );
+}
+
 #else
 
 void init_threading(void)
@@ -335,6 +360,15 @@ void init_threading(void)
 }
 
 static void apply_thread_priority( struct thread *thread )
+{
+}
+
+static unsigned int hold_thread( struct thread *thread )
+{
+    return 0;
+}
+
+static void release_held_thread( unsigned int port )
 {
 }
 
@@ -1622,6 +1656,7 @@ void kill_thread( struct thread *thread, int violent_death )
 {
     struct process *process = thread->process;
     enum run_state state = thread->state;
+    unsigned int held = 0;
 
     if (state == TERMINATED) return;  /* already killed */
     thread->state = TERMINATED;
@@ -1650,10 +1685,12 @@ void kill_thread( struct thread *thread, int violent_death )
             violent_death = 0;
         }
         kill_console_processes( thread, 0 );
+        if (violent_death) held = hold_thread( thread );
         abandon_mutexes( thread );
     }
     signal_sync( thread->sync );
     if (violent_death) send_thread_signal( thread, SIGQUIT );
+    release_held_thread( held );
     cleanup_thread( thread );
     /* ending threads do not keep the process: end them with its last other thread */
     if (process->ending_threads && process->running_threads - process->ending_threads == 1)
@@ -1670,6 +1707,7 @@ void kill_thread( struct thread *thread, int violent_death )
 void end_thread( struct thread *thread )
 {
     struct process *process = thread->process;
+    unsigned int held = 0;
 
     if (thread->state != RUNNING) return;
     /* a thread that has not started, the current one, or the last that runs */
@@ -1686,6 +1724,7 @@ void end_thread( struct thread *thread )
     process->ending_threads++;
     thread->end_timeout = add_timeout_user( -TICKS_PER_SEC, end_thread_timeout, thread );
     kill_console_processes( thread, 0 );
+    if (!thread->wait) held = hold_thread( thread );
     abandon_mutexes( thread );
     cleanup_thread_context( thread );
     clear_apc_queue( &thread->system_apc );
@@ -1696,6 +1735,7 @@ void end_thread( struct thread *thread )
         send_thread_wakeup( thread, 0, thread->exit_code );
     }
     else if (!send_thread_signal( thread, SIGQUIT )) kill_thread( thread, 0 );
+    release_held_thread( held );
     release_object( thread );
 }
 
