@@ -869,6 +869,7 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
 
     addr = *addr_ptr;
     size = *size_ptr;
+    new_prot &= ~PAGE_WINE_TRAP_WRITES;  /* only for the emulator, which calls from the callback state */
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
                                                       addr, size, 2, new_prot, 0 );

@@ -2450,6 +2450,12 @@ typedef enum _MEMORY_INFORMATION_CLASS {
  * with JIT memory (MAP_JIT on macOS) whose write access the caller toggles per thread
  * (pthread_jit_write_protect_np) around code writes, instead of W^X page flipping on faults. */
 #define MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT 0x80000000
+
+/* Wine extension to the protection of NtProtectVirtualMemory: an emulator takes write access away
+ * from pages of its own process to see the writes to the code it compiled from them. The Unix side
+ * still writes to such a page, and queues CrossProcessMemoryWrite on the process's cross-process work
+ * list for it. Ignored in a process without that list, and when the emulated program passes it. */
+#define PAGE_WINE_TRAP_WRITES 0x01000000
 #endif
 
 typedef struct _MEMORY_SECTION_NAME

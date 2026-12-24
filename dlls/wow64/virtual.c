@@ -552,7 +552,7 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     HANDLE process = get_handle( &args );
     ULONG *addr32 = get_ptr( &args );
     ULONG *size32 = get_ptr( &args );
-    ULONG new_prot = get_ulong( &args );
+    ULONG new_prot = get_ulong( &args ) & ~PAGE_WINE_TRAP_WRITES;  /* only for the emulator */
     ULONG *old_prot = get_ptr( &args );
 
     void *addr = ULongToPtr( *addr32 );
