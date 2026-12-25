@@ -1694,6 +1694,50 @@ static void update_user_profile(void)
     LocalFree(sid);
 }
 
+/* check for the version values that wine.inf wrote when the default was Windows 10;
+ * winecfg writes the same build and revision, but another product name */
+static BOOL is_win10_default_version( HKEY hkey )
+{
+    WCHAR build[16], number[16], product[64];
+    DWORD ubr, size;
+
+    size = sizeof(build);
+    if (RegGetValueW( hkey, NULL, L"CurrentBuild", RRF_RT_REG_SZ, NULL, build, &size )) return FALSE;
+    size = sizeof(number);
+    if (RegGetValueW( hkey, NULL, L"CurrentBuildNumber", RRF_RT_REG_SZ, NULL, number, &size )) return FALSE;
+    size = sizeof(product);
+    if (RegGetValueW( hkey, NULL, L"ProductName", RRF_RT_REG_SZ, NULL, product, &size )) return FALSE;
+    size = sizeof(ubr);
+    if (RegGetValueW( hkey, NULL, L"UBR", RRF_RT_REG_DWORD, NULL, &ubr, &size )) return FALSE;
+
+    return !wcscmp( build, L"19045" ) && !wcscmp( number, L"19045" ) && ubr == 5796 &&
+           !wcscmp( product, L"Windows 10 Pro" );
+}
+
+/* move a prefix from the Windows 10 default to the current one, wine.inf doesn't overwrite the values;
+ * the 32-bit key has its own copy, it moves with the 64-bit key unless its values were changed */
+static void update_default_version(void)
+{
+    static const REGSAM views[] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+    HKEY hkey;
+    BOOL update;
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(views); i++)
+    {
+        if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion",
+                           0, KEY_READ | KEY_WRITE | views[i], &hkey )) return;
+        if ((update = is_win10_default_version( hkey )))
+        {
+            set_reg_value( hkey, L"CurrentBuild", L"22000" );
+            set_reg_value( hkey, L"CurrentBuildNumber", L"22000" );
+            set_reg_value_dword( hkey, L"UBR", 588 );
+        }
+        RegCloseKey( hkey );
+        if (!update) return;
+    }
+}
+
 /* execute rundll32 on the wine.inf file if necessary */
 static void update_wineprefix( BOOL force )
 {
@@ -1720,6 +1764,8 @@ static void update_wineprefix( BOOL force )
     {
         HANDLE process;
         DWORD count = 0;
+
+        update_default_version();
 
         if ((process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST )))
         {
