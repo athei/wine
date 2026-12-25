@@ -9846,6 +9846,37 @@ static void test_connect(void)
     closesocket(listener);
 }
 
+/* A socket whose connect failed is not readable, also when select() is the first to notice the failure. */
+static void test_select_failed_connect(void)
+{
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(255)};
+    unsigned int i, count = 0;
+    struct timeval timeout = {0};
+    fd_set readfds, writefds, exceptfds;
+    SOCKET s;
+
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    for (i = 0; i < 1000; ++i)
+    {
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        set_blocking(s, FALSE);
+        connect(s, (struct sockaddr *)&addr, sizeof(addr));
+
+        FD_ZERO(&readfds);
+        FD_ZERO(&writefds);
+        FD_ZERO(&exceptfds);
+        FD_SET(s, &readfds);
+        FD_SET(s, &writefds);
+        FD_SET(s, &exceptfds);
+        select(0, &readfds, &writefds, &exceptfds, &timeout);
+        if (FD_ISSET(s, &readfds) || FD_ISSET(s, &writefds)) ++count;
+
+        closesocket(s);
+    }
+    ok(!count, "%u of %u sockets were readable or writable\n", count, i);
+}
+
 static void test_AcceptEx(void)
 {
     const struct sockaddr_in bind_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -15999,6 +16030,7 @@ START_TEST( sock )
     test_TransmitFile();
     test_AcceptEx();
     test_connect();
+    test_select_failed_connect();
     test_shutdown();
     test_DisconnectEx();
 

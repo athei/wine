@@ -1421,8 +1421,9 @@ static void sock_poll_event( struct fd *fd, int event )
         if (event & (POLLERR|POLLHUP))
         {
             sock->state = SOCK_UNCONNECTED;
-            /* kqueue reports a failed connect as POLLHUP without POLLERR. */
-            event = (event & ~POLLOUT) | POLLERR;
+            /* kqueue reports a failed connect as POLLHUP without POLLERR, and
+             * poll() on macOS returns POLLIN for it as well. */
+            event = (event & ~(POLLIN | POLLOUT)) | POLLERR;
         }
         else if (event & POLLOUT)
         {
