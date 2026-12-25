@@ -296,6 +296,7 @@ struct sock
     unsigned int        aborted : 1; /* did we get a POLLERR or irregular POLLHUP? */
     unsigned int        nonblocking : 1; /* is the socket nonblocking? */
     unsigned int        bound : 1;   /* is the socket bound? */
+    unsigned int        renewed : 1; /* is the host socket a new one that is not bound yet? */
     unsigned int        reset : 1;   /* did we get a TCP reset? */
     unsigned int        reuseaddr : 1; /* winsock SO_REUSEADDR option value */
     unsigned int        exclusiveaddruse : 1; /* winsock SO_EXCLUSIVEADDRUSE option value */
@@ -482,6 +483,7 @@ static void sock_reselect_async( struct fd *fd, struct async_queue *queue );
 
 static int accept_into_socket( struct sock *sock, struct sock *acceptsock );
 static struct sock *accept_socket( struct sock *sock );
+static void renew_failed_socket( struct sock *sock );
 static int sock_get_ntstatus( int err );
 static unsigned int sock_get_error( int err );
 static void poll_socket( struct sock *poll_sock, struct async *async, int exclusive, timeout_t timeout,
@@ -1448,6 +1450,7 @@ static void sock_poll_event( struct fd *fd, int event )
             sock->connect_time = current_time;
             sock->errors[AFD_POLL_BIT_CONNECT_ERR] = 0;
             reset_tcp_user_timeout( get_unix_fd( fd ));
+            allow_fd_caching( fd );
         }
         break;
 
@@ -1514,6 +1517,7 @@ static void sock_poll_event( struct fd *fd, int event )
     complete_async_polls( sock, event, error );
 
     sock_reselect( sock );
+    if (prevstate == SOCK_CONNECTING && sock->state == SOCK_UNCONNECTED) renew_failed_socket( sock );
     release_object( sock );
 }
 
@@ -1823,6 +1827,7 @@ static struct sock *create_socket(void)
     sock->aborted = 0;
     sock->nonblocking = 0;
     sock->bound = 0;
+    sock->renewed = 0;
     sock->reset = 0;
     sock->reuseaddr = 0;
     sock->exclusiveaddruse = 0;
@@ -2082,6 +2087,93 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
     return 0;
 }
 
+/* On macOS a TCP socket is unusable after a failed connect: connect() fails with EISCONN, listen() and
+ * setsockopt() fail with EINVAL. On Windows all of them work, so put a new host socket with the same
+ * options in its place. The fd must not be polled or cached by a client at this point.
+ *
+ * The new socket is not bound before it is used, see bind_renewed_socket(): of the sockets that share an
+ * address macOS gives connections to the one bound last, so it would take them from a listener. */
+static void renew_failed_socket( struct sock *sock )
+{
+#ifdef __APPLE__
+    static const struct
+    {
+        int level;
+        int name;
+    }
+    options[] =
+    {
+        { SOL_SOCKET, SO_REUSEADDR },
+        { SOL_SOCKET, SO_REUSEPORT },
+        { SOL_SOCKET, SO_KEEPALIVE },
+        { SOL_SOCKET, SO_LINGER },
+        { SOL_SOCKET, SO_OOBINLINE },
+        { SOL_SOCKET, SO_BROADCAST },
+        { SOL_SOCKET, SO_RCVBUF },
+        { SOL_SOCKET, SO_SNDBUF },
+        { IPPROTO_TCP, TCP_NODELAY },
+        { IPPROTO_TCP, TCP_KEEPALIVE },
+        { IPPROTO_TCP, TCP_KEEPINTVL },
+        { IPPROTO_TCP, TCP_KEEPCNT },
+        { IPPROTO_IP, IP_TTL },
+        { IPPROTO_IP, IP_TOS },
+        { IPPROTO_IP, IP_DONTFRAG },
+        { IPPROTO_IPV6, IPV6_V6ONLY },
+        { IPPROTO_IPV6, IPV6_UNICAST_HOPS },
+    };
+    int unix_fd = get_unix_fd( sock->fd );
+    unsigned int i;
+    int new_fd;
+
+    if (!is_tcp_socket( sock )) return;
+
+    new_fd = socket( get_unix_family( sock->family ), SOCK_STREAM, get_unix_protocol( sock->family, sock->proto ) );
+    if (new_fd == -1) return;
+    fcntl( new_fd, F_SETFL, O_NONBLOCK );
+
+    /* this one cannot be read back */
+    if (sock->family == WS_AF_INET6) set_dont_fragment( new_fd, IPPROTO_IPV6, TRUE );
+
+    for (i = 0; i < ARRAY_SIZE( options ); ++i)
+    {
+        struct linger value, new_value;  /* the largest of the option types */
+        socklen_t len = sizeof(value), new_len = sizeof(new_value);
+
+        if (getsockopt( unix_fd, options[i].level, options[i].name, &value, &len )) continue;
+        /* setting a buffer size, even to its present value, turns off the automatic sizing */
+        if (!getsockopt( new_fd, options[i].level, options[i].name, &new_value, &new_len )
+            && new_len == len && !memcmp( &value, &new_value, len )) continue;
+        setsockopt( new_fd, options[i].level, options[i].name, &value, len );
+    }
+
+    if (dup2( new_fd, unix_fd ) != -1) sock->renewed = 1;
+    close( new_fd );
+#endif
+}
+
+/* binds the host socket that renew_failed_socket() made to the address of the socket */
+static int bind_renewed_socket( struct sock *sock )
+{
+    union unix_sockaddr addr;
+    socklen_t len;
+
+    if (!sock->renewed) return 0;
+
+    if (sock->bound_addr[0])
+    {
+        addr = sock->bound_addr[0]->addr;
+        len = addr.addr.sa_family == AF_INET6 ? sizeof(addr.in6) : sizeof(addr.in);
+    }
+    else len = sockaddr_to_unix( &sock->addr.addr, sock->addr_len, &addr );
+
+    if (addr.addr.sa_family == AF_INET && !memcmp( &addr.in.sin_addr, magic_loopback_addr, 4 ))
+        addr.in.sin_addr.s_addr = htonl( INADDR_ANY );
+
+    if (bind( get_unix_fd( sock->fd ), &addr.addr, len )) return -1;
+    sock->renewed = 0;
+    return 0;
+}
+
 /* accepts a socket and inits it */
 static int accept_new_fd( struct sock *sock )
 {
@@ -2205,6 +2297,7 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
 
     acceptsock->state = SOCK_CONNECTED;
     acceptsock->bound = 1;
+    acceptsock->renewed = 0;
     acceptsock->pending_events = 0;
     acceptsock->reported_events = 0;
     acceptsock->proto   = sock->proto;
@@ -2680,7 +2773,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             return;
         }
 
-        if (listen( unix_fd, params->backlog ) < 0)
+        if (bind_renewed_socket( sock ) || listen( unix_fd, params->backlog ) < 0)
         {
             set_error( sock_get_ntstatus( errno ) );
             return;
@@ -2767,6 +2860,13 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         if (unix_addr.addr.sa_family == AF_INET && !memcmp( &unix_addr.in.sin_addr, magic_loopback_addr, 4 ))
             unix_addr.in.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
 
+        /* the host chooses the address again if the program did not bind the socket */
+        if (sock->bound_addr[0] && bind_renewed_socket( sock ))
+        {
+            set_error( sock_get_ntstatus( errno ) );
+            return;
+        }
+
         memcpy( &peer_addr, &unix_addr, sizeof(unix_addr) );
         ret = connect( unix_fd, &unix_addr.addr, unix_len );
         if (ret < 0 && errno == ECONNABORTED)
@@ -2805,8 +2905,9 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
             return;
         }
 
-        /* a connected or connecting socket can no longer be accepted into */
-        allow_fd_caching( sock->fd );
+        /* A connected socket can no longer be accepted into. The host socket of a connecting one is
+         * replaced if the connect fails, see renew_failed_socket(). */
+        if (!ret) allow_fd_caching( sock->fd );
 
         unix_len = sizeof(unix_addr);
         getsockname( unix_fd, &unix_addr.addr, &unix_len );
@@ -2814,6 +2915,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         sock->peer_addr_len = sockaddr_from_unix( &peer_addr, &sock->peer_addr.addr, sizeof(sock->peer_addr));
 
         sock->bound = 1;
+        sock->renewed = 0;
 
         if (!ret)
         {
