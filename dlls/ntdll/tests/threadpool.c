@@ -572,6 +572,96 @@ static void test_RtlRegisterWait(void)
     CloseHandle(event);
 }
 
+struct removed_wait_info
+{
+    HANDLE wait;
+    HANDLE semaphore;
+};
+
+static DWORD CALLBACK remove_wait_thread(void *arg)
+{
+    struct removed_wait_info *info = arg;
+    NTSTATUS status;
+
+    status = RtlDeregisterWait(info->wait);
+    ok(!status, "RtlDeregisterWait failed with status %lx\n", status);
+    ReleaseSemaphore(info->semaphore, 1, NULL);
+    return 0;
+}
+
+static void CALLBACK wait_thread_cb(void *userdata, BOOLEAN timeout)
+{
+    struct rtl_wait_info *info = userdata;
+
+    info->threadid = GetCurrentThreadId();
+    ReleaseSemaphore(info->semaphore1, 1, NULL);
+}
+
+static void CALLBACK removed_wait_cb(void *userdata, BOOLEAN timeout)
+{
+    ok(0, "unexpected callback\n");
+}
+
+static void test_removed_wait(void)
+{
+    struct removed_wait_info removed;
+    struct rtl_wait_info info = {0};
+    unsigned int i, lost = 0;
+    HANDLE event, wait, thread, helper;
+    NTSTATUS status;
+    DWORD result;
+
+    removed.semaphore = CreateSemaphoreW(NULL, 0, 1, NULL);
+    ok(removed.semaphore != NULL, "failed to create semaphore\n");
+    info.semaphore1 = CreateSemaphoreW(NULL, 0, 1, NULL);
+    ok(info.semaphore1 != NULL, "failed to create semaphore\n");
+    event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ok(event != NULL, "failed to create event\n");
+
+    /* a wait that tells when the wait thread has gone through its list */
+    status = RtlRegisterWait(&wait, event, wait_thread_cb, &info, INFINITE, WT_EXECUTEINWAITTHREAD);
+    ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+    SetEvent(event);
+    result = WaitForSingleObject(info.semaphore1, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, info.threadid);
+    ok(thread != NULL, "OpenThread failed with %lu\n", GetLastError());
+
+    for (i = 0; i < 10; i++)
+    {
+        status = RtlRegisterWait(&removed.wait, removed.semaphore, removed_wait_cb, NULL, INFINITE,
+                                 WT_EXECUTEINWAITTHREAD);
+        ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+        Sleep(20);  /* let the wait thread fall asleep */
+
+        /* The wait thread finds the wait removed and its object signaled when it wakes. If it
+         * was suspended while it held a lock, the helper finishes once it runs again. */
+        SuspendThread(thread);
+        helper = CreateThread(NULL, 0, remove_wait_thread, &removed, 0, NULL);
+        ok(helper != NULL, "CreateThread failed with %lu\n", GetLastError());
+        WaitForSingleObject(helper, 1000);
+        ResumeThread(thread);
+        WaitForSingleObject(helper, INFINITE);
+        CloseHandle(helper);
+
+        SetEvent(event);
+        result = WaitForSingleObject(info.semaphore1, 5000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        if (WaitForSingleObject(removed.semaphore, 0) != WAIT_OBJECT_0) lost++;
+    }
+    /* A signal can still be lost when the thread was stopped between its looks at two objects,
+     * but not in most of the tries. */
+    ok(lost <= i / 2, "%u of %u signals were taken for the removed wait\n", lost, i);
+
+    status = RtlDeregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+    ok(!status, "RtlDeregisterWaitEx failed with status %lx\n", status);
+    if (lost) trace("%u of %u signals lost\n", lost, i);
+    CloseHandle(thread);
+    CloseHandle(event);
+    CloseHandle(info.semaphore1);
+    CloseHandle(removed.semaphore);
+}
+
 static void CALLBACK simple_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
 {
     HANDLE semaphore = userdata;
@@ -2500,6 +2590,7 @@ START_TEST(threadpool)
 {
     test_RtlQueueWorkItem();
     test_RtlRegisterWait();
+    test_removed_wait();
 
     if (!init_threadpool())
         return;
