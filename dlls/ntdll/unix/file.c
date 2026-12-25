@@ -6759,7 +6759,8 @@ static NTSTATUS cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *
 
     if (!status && cancel_handle)
     {
-        NtWaitForSingleObject( cancel_handle, TRUE, NULL );
+        /* not alertable: the user APCs of the canceled I/O are for the caller's next wait */
+        NtWaitForSingleObject( cancel_handle, FALSE, NULL );
         NtClose( cancel_handle );
     }
     else if (status == STATUS_INVALID_HANDLE)
