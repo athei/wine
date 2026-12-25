@@ -10236,7 +10236,7 @@ static DWORD WINAPI send_and_close_thread(void *arg)
 /* A connection is made, and its data can be read, also if the peer has closed it before anybody looks. */
 static void test_connect_to_closing_peer(void)
 {
-    unsigned int i, refused = 0, lost = 0;
+    unsigned int i, refused = 0, lost = 0, urgent = 0;
     fd_set readfds, writefds, exceptfds;
     struct sockaddr_in addr;
     struct timeval timeout;
@@ -10282,10 +10282,21 @@ static void test_connect_to_closing_peer(void)
         select(0, &readfds, NULL, NULL, &timeout);
         if (recv(s, buffer, sizeof(buffer), 0) != 5) ++lost;
 
+        /* wait for the end of the stream */
+        FD_ZERO(&readfds);
+        FD_SET(s, &readfds);
+        timeout.tv_sec = 5;
+        select(0, &readfds, NULL, NULL, &timeout);
+        FD_ZERO(&exceptfds);
+        FD_SET(s, &exceptfds);
+        timeout.tv_sec = 0;
+        if (select(0, NULL, NULL, &exceptfds, &timeout)) ++urgent;
+
         closesocket(s);
     }
     ok(!refused, "%u of %u connections were reported as failed\n", refused, i);
     ok(!lost, "the data of %u of %u connections was lost\n", lost, i);
+    ok(!urgent, "%u of %u closed connections were reported to have urgent data\n", urgent, i);
 
     closesocket(listener);
     ret = WaitForSingleObject(thread, 5000);

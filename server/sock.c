@@ -3816,6 +3816,20 @@ static void handle_exclusive_poll(struct poll_req *req)
     }
 }
 
+/* poll() on macOS also returns POLLPRI when the peer has closed the connection, without any urgent data.
+ * Peeking at an urgent byte that is the next one to read makes the host fail the read after it, so check
+ * for the mark first. */
+static int ignore_false_pollpri( int unix_fd, int event )
+{
+#ifdef __APPLE__
+    char dummy;
+
+    if ((event & POLLPRI) && sockatmark( unix_fd ) != 1 && recv( unix_fd, &dummy, 1, MSG_OOB | MSG_PEEK ) != 1)
+        event &= ~POLLPRI;
+#endif
+    return event;
+}
+
 static void poll_socket( struct sock *poll_sock, struct async *async, int exclusive, timeout_t timeout,
                          unsigned int count, const struct afd_poll_socket_64 *sockets )
 {
@@ -3877,7 +3891,7 @@ static void poll_socket( struct sock *poll_sock, struct async *async, int exclus
         pollfd.fd = get_unix_fd( sock->fd );
         pollfd.events = poll_flags_from_afd( sock, mask );
         if (pollfd.events >= 0 && poll( &pollfd, 1, 0 ) >= 0)
-            sock_poll_event( sock->fd, pollfd.revents );
+            sock_poll_event( sock->fd, ignore_false_pollpri( pollfd.fd, pollfd.revents ) );
 
         /* FIXME: do other error conditions deserve a similar treatment? */
         if (sock->state != SOCK_CONNECTING && sock->errors[AFD_POLL_BIT_CONNECT_ERR] && (mask & AFD_POLL_CONNECT_ERR))
