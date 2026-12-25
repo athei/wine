@@ -5371,7 +5371,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         if (is_inside_signal_stack( data, stack ))
         {
             ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
-            abort_thread(1);
+            crash_thread();
         }
         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
               rec->ExceptionAddress, stack, data->teb->DeallocationStack,
@@ -5387,7 +5387,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         UINT diff = stack_info.start + host_page_size - stack;
         ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
              diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
-        abort_thread(1);
+        crash_thread();
     }
     else if (stack < stack_info.limit)
     {

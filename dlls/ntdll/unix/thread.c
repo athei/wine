@@ -1212,8 +1212,8 @@ static void free_killed_threads( unsigned int keep )
 static DECLSPEC_NORETURN void end_killed_thread( struct thread_data *data, int status )
 {
 #ifdef __aarch64__
-    /* status 1 is a crash of the unix side, anywhere in it */
-    if (!status && signal_can_free_thread_data( data ) && virtual_can_free_thread_data( data ))
+    /* not after a crash of the unix side, which can have been anywhere in it */
+    if (!data->crashed && signal_can_free_thread_data( data ) && virtual_can_free_thread_data( data ))
     {
         mutex_lock( &killed_threads_mutex );
         list_add_tail( &killed_threads, &data->killed_entry );
@@ -1630,6 +1630,9 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
 
 /***********************************************************************
  *           abort_thread
+ *
+ * End the current thread, which the server has killed. The status is the exit
+ * code of the thread when the server woke it from a wait, so any value.
  */
 void abort_thread( int status )
 {
@@ -1645,10 +1648,10 @@ void abort_thread( int status )
      * the server also closes the pipes of a thread it kills, without waiting
      * for a request in flight, and the server call of the section then ends
      * here. Each section of fd_cache_mutex leaves the caches consistent
-     * before it calls the server, and each of virtual_mutex the views. That
-     * end has status 0; status 1 is a crash of the unix side, which may
-     * have been anywhere in a section, so both mutexes stay held then. */
-    if (!status)
+     * before it calls the server, and each of virtual_mutex the views. A
+     * crash of the unix side may have been anywhere in a section, so both
+     * mutexes stay held then. */
+    if (!data->crashed)
     {
         if (data->fd_cache_locked) mutex_unlock( &fd_cache_mutex );
         virtual_abort_thread();
@@ -1659,6 +1662,18 @@ void abort_thread( int status )
         longjmp( data->abort_jmp, 1 );
     }
     end_killed_thread( data, status );
+}
+
+
+/***********************************************************************
+ *           crash_thread
+ *
+ * End the current thread after an error that the unix side can't handle.
+ */
+void crash_thread(void)
+{
+    get_thread_data()->crashed = TRUE;
+    abort_thread( 1 );
 }
 
 

@@ -143,6 +143,7 @@ struct thread_data
     int          msync_deferred;    /* signal that came meanwhile, see msync_defer_signal() */
     void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
     BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
+    BOOL         crashed;           /* the unix side crashed in the thread, see crash_thread() */
     enum killed_in killed_in;
     BOOL         async_io;          /* the thread has started asynchronous I/O */
     void        *stack;             /* stacks from NtCreateThreadEx(), the TEB can name others later */
@@ -336,6 +337,7 @@ extern void set_process_instrumentation_callback( void *callback );
 extern void *get_cpu_area( struct thread_data *data, USHORT machine );
 extern NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size );
 extern void DECLSPEC_NORETURN abort_thread( int status );
+extern void DECLSPEC_NORETURN crash_thread(void);
 extern void DECLSPEC_NORETURN abort_process( int status );
 extern void DECLSPEC_NORETURN exit_process( int status );
 extern void wait_suspend( CONTEXT *context );
