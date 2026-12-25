@@ -9877,6 +9877,78 @@ static void test_select_failed_connect(void)
     ok(!count, "%u of %u sockets were readable or writable\n", count, i);
 }
 
+static DWORD WINAPI send_and_close_thread(void *arg)
+{
+    SOCKET listener = (SOCKET)arg, s;
+
+    while ((s = accept(listener, NULL, NULL)) != INVALID_SOCKET)
+    {
+        send(s, "hello", 5, 0);
+        closesocket(s);
+    }
+    return 0;
+}
+
+/* A connection is made, and its data can be read, also if the peer has closed it before anybody looks. */
+static void test_connect_to_closing_peer(void)
+{
+    unsigned int i, refused = 0, lost = 0;
+    fd_set readfds, writefds, exceptfds;
+    struct sockaddr_in addr;
+    struct timeval timeout;
+    SOCKET listener, s;
+    HANDLE thread;
+    char buffer[8];
+    int ret, len;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    ok(listener != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+    ret = bind(listener, (struct sockaddr *)&addr, sizeof(addr));
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    ret = listen(listener, 5);
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    len = sizeof(addr);
+    ret = getsockname(listener, (struct sockaddr *)&addr, &len);
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    thread = CreateThread(NULL, 0, send_and_close_thread, (void *)listener, 0, NULL);
+
+    for (i = 0; i < 1000; ++i)
+    {
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        set_blocking(s, FALSE);
+        connect(s, (struct sockaddr *)&addr, sizeof(addr));
+
+        FD_ZERO(&readfds);
+        FD_ZERO(&writefds);
+        FD_ZERO(&exceptfds);
+        FD_SET(s, &readfds);
+        FD_SET(s, &writefds);
+        FD_SET(s, &exceptfds);
+        timeout.tv_sec = 5;
+        timeout.tv_usec = 0;
+        select(0, &readfds, &writefds, &exceptfds, &timeout);
+        if (FD_ISSET(s, &exceptfds)) ++refused;
+
+        FD_ZERO(&readfds);
+        FD_SET(s, &readfds);
+        timeout.tv_sec = 5;
+        select(0, &readfds, NULL, NULL, &timeout);
+        if (recv(s, buffer, sizeof(buffer), 0) != 5) ++lost;
+
+        closesocket(s);
+    }
+    ok(!refused, "%u of %u connections were reported as failed\n", refused, i);
+    ok(!lost, "the data of %u of %u connections was lost\n", lost, i);
+
+    closesocket(listener);
+    ret = WaitForSingleObject(thread, 5000);
+    ok(!ret, "got %d\n", ret);
+    CloseHandle(thread);
+}
+
 static void test_AcceptEx(void)
 {
     const struct sockaddr_in bind_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -16031,6 +16103,7 @@ START_TEST( sock )
     test_AcceptEx();
     test_connect();
     test_select_failed_connect();
+    test_connect_to_closing_peer();
     test_shutdown();
     test_DisconnectEx();
 

@@ -1396,6 +1396,14 @@ static void sock_dispatch_events( struct sock *sock, enum connection_state prevs
     post_sock_messages( sock );
 }
 
+static int has_peer( int unix_fd )
+{
+    union unix_sockaddr addr;
+    socklen_t len = sizeof(addr);
+
+    return !getpeername( unix_fd, &addr.addr, &len );
+}
+
 static void sock_poll_event( struct fd *fd, int event )
 {
     struct sock *sock = get_fd_user( fd );
@@ -1418,6 +1426,15 @@ static void sock_poll_event( struct fd *fd, int event )
         break;
 
     case SOCK_CONNECTING:
+        /* If the peer has closed the connection already, poll() on macOS returns
+         * POLLHUP instead of POLLOUT. Report the connection now, and what the
+         * peer sent and the hangup when the connected socket is polled. */
+        if ((event & (POLLERR|POLLHUP)) && has_peer( get_unix_fd( fd )))
+        {
+            event = POLLOUT;
+            error = 0;
+        }
+
         if (event & (POLLERR|POLLHUP))
         {
             sock->state = SOCK_UNCONNECTED;
