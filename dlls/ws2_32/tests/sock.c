@@ -2115,6 +2115,49 @@ static void test_set_getsockopt(void)
     }
 }
 
+/* The next two give up after a while: a host can hand the connection to another socket
+ * that is bound to the address, whether that one listens or not. */
+static SOCKET accept_with_timeout(SOCKET s, struct sockaddr *addr, int *len)
+{
+    struct timeval timeout = {1, 0};
+    fd_set fds;
+
+    FD_ZERO(&fds);
+    FD_SET(s, &fds);
+    if (!select(0, &fds, NULL, NULL, &timeout))
+    {
+        WSASetLastError(WSAETIMEDOUT);
+        return INVALID_SOCKET;
+    }
+    return accept(s, addr, len);
+}
+
+static int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int len)
+{
+    struct timeval timeout = {1, 0};
+    fd_set writefds, exceptfds;
+    int ret, error = 0, size = sizeof(error);
+
+    set_blocking(s, FALSE);
+    ret = connect(s, addr, len);
+    if (ret && WSAGetLastError() == WSAEWOULDBLOCK)
+    {
+        FD_ZERO(&writefds);
+        FD_ZERO(&exceptfds);
+        FD_SET(s, &writefds);
+        FD_SET(s, &exceptfds);
+        if (!select(0, NULL, &writefds, &exceptfds, &timeout))
+            error = WSAETIMEDOUT;
+        else if (FD_ISSET(s, &exceptfds))
+            getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&error, &size);
+        ret = error ? SOCKET_ERROR : 0;
+    }
+    else if (ret) error = WSAGetLastError();
+    set_blocking(s, TRUE);
+    WSASetLastError(error);
+    return ret;
+}
+
 static void test_reuseaddr(void)
 {
     static struct sockaddr_in6 saddr_in6_any, saddr_in6_loopback;
@@ -2349,12 +2392,12 @@ static void test_reuseaddr(void)
         ok(!rc, "got error %d.\n", WSAGetLastError());
         rc = listen(s2, 1);
         todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
-        rc = connect(s3, tests[i].addr_loopback, tests[i].addrlen);
+        rc = connect_with_timeout(s3, tests[i].addr_loopback, tests[i].addrlen);
         ok(!rc, "got error %d.\n", WSAGetLastError());
 
         /* The connection is delivered to the first socket. */
         size = tests[i].addrlen;
-        s4 = accept(s1, (struct sockaddr *)&saddr, &size);
+        s4 = accept_with_timeout(s1, (struct sockaddr *)&saddr, &size);
         ok(s4 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         closesocket(s1);
@@ -2384,11 +2427,11 @@ static void test_reuseaddr(void)
         s3 = socket(tests[i].domain, SOCK_STREAM, 0);
         ok(s3 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
-        rc = connect(s3, tests[i].addr_loopback, tests[i].addrlen);
+        rc = connect_with_timeout(s3, tests[i].addr_loopback, tests[i].addrlen);
         ok(!rc, "got error %d.\n", WSAGetLastError());
 
         size = tests[i].addrlen;
-        s4 = accept(s2, (struct sockaddr *)&saddr, &size);
+        s4 = accept_with_timeout(s2, (struct sockaddr *)&saddr, &size);
         todo_wine ok(s4 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         closesocket(s1);
@@ -2419,10 +2462,10 @@ static void test_reuseaddr(void)
         s3 = socket(tests[i].domain, SOCK_STREAM, 0);
         ok(s3 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
-        rc = connect(s3, tests[i].addr_loopback, tests[i].addrlen);
+        rc = connect_with_timeout(s3, tests[i].addr_loopback, tests[i].addrlen);
         ok(!rc, "got error %d.\n", WSAGetLastError());
         size = tests[i].addrlen;
-        s4 = accept(s1, (struct sockaddr *)&saddr, &size);
+        s4 = accept_with_timeout(s1, (struct sockaddr *)&saddr, &size);
 
         ok(s4 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
@@ -2482,12 +2525,12 @@ static void test_reuseaddr(void)
         ok(!rc, "got error %d.\n", WSAGetLastError());
         rc = listen(s2, 1);
         todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
-        rc = connect(s5, tests[i].addr_loopback, tests[i].addrlen);
+        rc = connect_with_timeout(s5, tests[i].addr_loopback, tests[i].addrlen);
         ok(!rc, "got error %d.\n", WSAGetLastError());
 
         /* The connection is delivered to the first socket. */
         size = tests[i].addrlen;
-        s6 = accept(s1, (struct sockaddr *)&saddr, &size);
+        s6 = accept_with_timeout(s1, (struct sockaddr *)&saddr, &size);
         ok(s6 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         closesocket(s1);
@@ -2499,12 +2542,12 @@ static void test_reuseaddr(void)
 
         s5 = socket(tests[i].domain, SOCK_STREAM, 0);
         ok(s5 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
-        rc = connect(s5, tests[i].addr_loopback, tests[i].addrlen);
+        rc = connect_with_timeout(s5, tests[i].addr_loopback, tests[i].addrlen);
         todo_wine ok(!rc, "got error %d.\n", WSAGetLastError());
 
         /* The connection is delivered to the second socket. */
         size = tests[i].addrlen;
-        s6 = accept(s2, (struct sockaddr *)&saddr, &size);
+        s6 = accept_with_timeout(s2, (struct sockaddr *)&saddr, &size);
         todo_wine ok(s6 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         closesocket(s2);
@@ -2518,12 +2561,12 @@ static void test_reuseaddr(void)
 
         s5 = socket(tests[i].domain, SOCK_STREAM, 0);
         ok(s5 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
-        rc = connect(s5, tests[i].addr_loopback, tests[i].addrlen);
+        rc = connect_with_timeout(s5, tests[i].addr_loopback, tests[i].addrlen);
         ok(!rc, "got error %d.\n", WSAGetLastError());
 
         /* The connection is delivered to the third socket. */
         size = tests[i].addrlen;
-        s6 = accept(s3, (struct sockaddr *)&saddr, &size);
+        s6 = accept_with_timeout(s3, (struct sockaddr *)&saddr, &size);
         ok(s6 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         closesocket(s3);
@@ -2535,12 +2578,12 @@ static void test_reuseaddr(void)
 
         s5 = socket(tests[i].domain, SOCK_STREAM, 0);
         ok(s5 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
-        rc = connect(s5, tests[i].addr_loopback, tests[i].addrlen);
+        rc = connect_with_timeout(s5, tests[i].addr_loopback, tests[i].addrlen);
         ok(!rc, "got error %d.\n", WSAGetLastError());
 
         /* The connection is delivered to the fourth socket. */
         size = tests[i].addrlen;
-        s6 = accept(s4, (struct sockaddr *)&saddr, &size);
+        s6 = accept_with_timeout(s4, (struct sockaddr *)&saddr, &size);
         ok(s6 != INVALID_SOCKET, "got error %d.\n", WSAGetLastError());
 
         closesocket(s4);
