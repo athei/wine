@@ -1380,7 +1380,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                 /* NtWaitForMultipleObjects() fails if any invalid handles are passed, and one invalid handle
                  * should not affect other waiting items. The calling app is allowed to close waitable timer
                  * handles immediately after submission, so we need a duplicate for those in particular. */
-                handles[num_handles] = wait->u.wait.duped_handle ? wait->u.wait.duped_handle : wait->u.wait.handle;
+                handles[num_handles + 1] = wait->u.wait.duped_handle ? wait->u.wait.duped_handle : wait->u.wait.handle;
                 update_serials[num_handles] = wait->update_serial;
                 num_handles++;
             }
@@ -1401,16 +1401,18 @@ static void CALLBACK waitqueue_thread_proc( void *param )
         }
         else
         {
-            handles[num_handles] = bucket->update_event;
+            /* The update event comes first, so that the thread takes no signal for a wait
+             * that was removed or changed before it looks at the objects. */
+            handles[0] = bucket->update_event;
             RtlLeaveCriticalSection( &waitqueue.cs );
             status = NtWaitForMultipleObjects( num_handles + 1, handles, WaitAny, bucket->alertable, &timeout );
             RtlEnterCriticalSection( &waitqueue.cs );
 
-            if (status >= STATUS_WAIT_0 && status < STATUS_WAIT_0 + num_handles)
+            if (status > STATUS_WAIT_0 && status <= STATUS_WAIT_0 + num_handles)
             {
-                wait = objects[status - STATUS_WAIT_0];
+                wait = objects[status - STATUS_WAIT_0 - 1];
                 assert( wait->type == TP_OBJECT_TYPE_WAIT );
-                if (wait->u.wait.bucket && wait->update_serial == update_serials[status - STATUS_WAIT_0])
+                if (wait->u.wait.bucket && wait->update_serial == update_serials[status - STATUS_WAIT_0 - 1])
                 {
                     /* Wait object signaled. */
                     assert( wait->u.wait.bucket == bucket );
