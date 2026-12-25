@@ -10293,6 +10293,58 @@ static void test_connect_to_closing_peer(void)
     CloseHandle(thread);
 }
 
+/* A stream socket without a connection fails to send and receive at once, in any mode. */
+static void test_unconnected_io(void)
+{
+    OVERLAPPED overlapped = {0};
+    DWORD size, flags;
+    WSABUF wsabuf;
+    char buffer[4];
+    BOOL blocking;
+    SOCKET s;
+    int ret;
+
+    overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    wsabuf.buf = buffer;
+    wsabuf.len = sizeof(buffer);
+    memset(buffer, 0, sizeof(buffer));
+
+    for (blocking = FALSE; blocking <= TRUE; ++blocking)
+    {
+        winetest_push_context("blocking %d", blocking);
+
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok(s != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+        set_blocking(s, blocking);
+
+        WSASetLastError(0xdeadbeef);
+        ret = send(s, buffer, sizeof(buffer), 0);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+        WSASetLastError(0xdeadbeef);
+        ret = recv(s, buffer, sizeof(buffer), 0);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+        WSASetLastError(0xdeadbeef);
+        ret = WSASend(s, &wsabuf, 1, &size, 0, &overlapped, NULL);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+        flags = 0;
+        WSASetLastError(0xdeadbeef);
+        ret = WSARecv(s, &wsabuf, 1, &size, &flags, &overlapped, NULL);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+        closesocket(s);
+        winetest_pop_context();
+    }
+
+    CloseHandle(overlapped.hEvent);
+}
+
 static void test_AcceptEx(void)
 {
     const struct sockaddr_in bind_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -16450,6 +16502,7 @@ START_TEST( sock )
     test_shared_port_after_failure();
     test_select_failed_connect();
     test_connect_to_closing_peer();
+    test_unconnected_io();
     test_shutdown();
     test_DisconnectEx();
 

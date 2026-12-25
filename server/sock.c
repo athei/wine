@@ -4186,7 +4186,7 @@ DECL_HANDLER(recv_socket)
          * asyncs will not consume all available data; if there's no data
          * available, the current request won't be immediately satiable.
          */
-        if ((!req->force_async && sock->nonblocking) ||
+        if ((!req->force_async && sock->nonblocking) || sock->state == SOCK_UNCONNECTED ||
             check_fd_events( sock->fd, req->oob && !is_oobinline( sock ) ? POLLPRI : POLLIN ))
         {
             /* Give the client opportunity to complete synchronously.
@@ -4198,6 +4198,9 @@ DECL_HANDLER(recv_socket)
              * because the application has probably seen POLLIN already from a
              * preceding select()/poll() call before it requested to receive
              * data.
+             *
+             * An unconnected socket makes the call fail, but not every host
+             * lets poll() return for it.
              */
             status = STATUS_ALERTED;
         }
@@ -4292,7 +4295,8 @@ DECL_HANDLER(send_socket)
          * asyncs will not consume all available space; if there's no space
          * available, the current request won't be immediately satiable.
          */
-        if ((!force_async && sock->nonblocking) || check_fd_events( sock->fd, POLLOUT ))
+        if ((!force_async && sock->nonblocking) || sock->state == SOCK_UNCONNECTED ||
+            check_fd_events( sock->fd, POLLOUT ))
         {
             /* Give the client opportunity to complete synchronously.
              * If it turns out that the I/O request is not actually immediately satiable,
