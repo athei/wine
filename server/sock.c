@@ -4162,6 +4162,19 @@ struct object *create_socket_device( struct object *root, struct unicode_str nam
     return create_named_object( &params );
 }
 
+/* A stream socket cannot send or receive before it is connected. The host may have finished a connect that
+ * the server has not seen the event for yet. The program can know of the connection already, for example
+ * because it has accepted the other end, so ask the host first. */
+static int is_unconnected( struct sock *sock )
+{
+    int event;
+
+    if (sock->state == SOCK_CONNECTING && (event = check_fd_events( sock->fd, POLLOUT )))
+        sock_poll_event( sock->fd, event );
+
+    return sock->state == SOCK_UNCONNECTED || sock->state == SOCK_CONNECTING;
+}
+
 DECL_HANDLER(recv_socket)
 {
     struct sock *sock = (struct sock *)get_handle_obj( current->process, req->async.handle, 0, &sock_ops );
@@ -4180,6 +4193,8 @@ DECL_HANDLER(recv_socket)
         status = STATUS_PIPE_DISCONNECTED;
     else if (sock->reset)
         status = STATUS_CONNECTION_RESET;
+    else if (is_unconnected( sock ))
+        status = STATUS_INVALID_CONNECTION;
     else if (!async_queued( &sock->read_q ))
     {
         /* If read_q is not empty, we cannot really tell if the already queued
@@ -4286,6 +4301,7 @@ DECL_HANDLER(send_socket)
 
     if (bind_errno) status = sock_get_ntstatus( bind_errno );
     else if (sock->wr_shutdown) status = STATUS_PIPE_DISCONNECTED;
+    else if (is_unconnected( sock )) status = STATUS_INVALID_CONNECTION;
     else if (!async_queue_has_waiting_asyncs( &sock->write_q ))
     {
         /* If write_q is not empty, we cannot really tell if the already queued

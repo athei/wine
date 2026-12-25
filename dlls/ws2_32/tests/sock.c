@@ -10293,6 +10293,319 @@ static void test_connect_to_closing_peer(void)
     CloseHandle(thread);
 }
 
+/* A stream socket without a connection fails to send and receive at once, in any mode. */
+static void test_unconnected_io(void)
+{
+    OVERLAPPED overlapped = {0};
+    DWORD size, flags;
+    WSABUF wsabuf;
+    char buffer[4];
+    BOOL blocking;
+    SOCKET s;
+    int ret;
+
+    overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    wsabuf.buf = buffer;
+    wsabuf.len = sizeof(buffer);
+    memset(buffer, 0, sizeof(buffer));
+
+    for (blocking = FALSE; blocking <= TRUE; ++blocking)
+    {
+        winetest_push_context("blocking %d", blocking);
+
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok(s != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+        set_blocking(s, blocking);
+
+        WSASetLastError(0xdeadbeef);
+        ret = send(s, buffer, sizeof(buffer), 0);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+        WSASetLastError(0xdeadbeef);
+        ret = recv(s, buffer, sizeof(buffer), 0);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+        WSASetLastError(0xdeadbeef);
+        ret = WSASend(s, &wsabuf, 1, &size, 0, &overlapped, NULL);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+        flags = 0;
+        WSASetLastError(0xdeadbeef);
+        ret = WSARecv(s, &wsabuf, 1, &size, &flags, &overlapped, NULL);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+        closesocket(s);
+        winetest_pop_context();
+    }
+
+    CloseHandle(overlapped.hEvent);
+}
+
+static void check_not_connected(SOCKET s, HANDLE event)
+{
+    OVERLAPPED overlapped = {.hEvent = event};
+    char buffer[4] = {0};
+    WSABUF wsabuf = {.buf = buffer, .len = sizeof(buffer)};
+    DWORD size, flags = 0;
+    int ret;
+
+    WSASetLastError(0xdeadbeef);
+    ret = recv(s, buffer, sizeof(buffer), 0);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+    WSASetLastError(0xdeadbeef);
+    ret = send(s, buffer, sizeof(buffer), 0);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+
+    ResetEvent(event);
+    WSASetLastError(0xdeadbeef);
+    ret = WSARecv(s, &wsabuf, 1, &size, &flags, &overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+    ret = WaitForSingleObject(event, 0);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+
+    WSASetLastError(0xdeadbeef);
+    ret = WSASend(s, &wsabuf, 1, &size, 0, &overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == WSAENOTCONN, "got error %u\n", WSAGetLastError());
+    ret = WaitForSingleObject(event, 0);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+
+    /* a pending one must not write to the stack later, and a pending ConnectEx() has to go on */
+    CancelIoEx((HANDLE)s, &overlapped);
+}
+
+/* A stream socket fails to send and receive at once while its connect is in progress. */
+static void test_connecting_io(void)
+{
+    struct sockaddr_in addr = {.sin_family = AF_INET}, refused, any = {.sin_family = AF_INET};
+    unsigned int i, count, connect_ex, errors = 0;
+    OVERLAPPED overlapped = {0}, connect_overlapped = {0};
+    SOCKET listener, client, server, queued[16];
+    GUID connectex_guid = WSAID_CONNECTEX;
+    fd_set readfds, writefds, exceptfds;
+    LPFN_CONNECTEX pConnectEx;
+    struct timeval timeout;
+    DWORD size, flags;
+    char buffer[4];
+    WSABUF wsabuf;
+    HANDLE event;
+    int ret, len;
+
+    event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    connect_overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    refused = addr;
+    refused.sin_port = htons(255);
+
+    for (connect_ex = 0; connect_ex < 2; ++connect_ex)
+    {
+        winetest_push_context("ConnectEx %u", connect_ex);
+
+        listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok(listener != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+        addr.sin_port = 0;
+        ret = bind(listener, (struct sockaddr *)&addr, sizeof(addr));
+        ok(!ret, "got error %u\n", WSAGetLastError());
+        ret = listen(listener, 1);
+        ok(!ret, "got error %u\n", WSAGetLastError());
+        len = sizeof(addr);
+        ret = getsockname(listener, (struct sockaddr *)&addr, &len);
+        ok(!ret, "got error %u\n", WSAGetLastError());
+
+        /* Fill the queue of the listener, the connect after that stays in progress. */
+
+        for (count = 0; count < ARRAY_SIZE(queued); ++count)
+        {
+            client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            ok(client != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+            set_blocking(client, FALSE);
+            ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
+            ok(ret == -1, "got %d\n", ret);
+            ok(WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+            FD_ZERO(&writefds);
+            FD_SET(client, &writefds);
+            timeout.tv_sec = 0;
+            timeout.tv_usec = 200000;
+            ret = select(0, NULL, &writefds, NULL, &timeout);
+            if (!ret) break;
+            ok(ret == 1, "got %d\n", ret);
+            queued[count] = client;
+        }
+        ok(count < ARRAY_SIZE(queued), "all %u connects were finished\n", count);
+
+        if (connect_ex)
+        {
+            closesocket(client);
+            client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            ok(client != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+            set_blocking(client, FALSE);
+            ret = bind(client, (struct sockaddr *)&any, sizeof(any));
+            ok(!ret, "got error %u\n", WSAGetLastError());
+            ret = WSAIoctl(client, SIO_GET_EXTENSION_FUNCTION_POINTER, &connectex_guid, sizeof(connectex_guid),
+                    &pConnectEx, sizeof(pConnectEx), &size, NULL, NULL);
+            ok(!ret, "got error %u\n", WSAGetLastError());
+            ret = pConnectEx(client, (struct sockaddr *)&addr, sizeof(addr), NULL, 0, &size, &connect_overlapped);
+            ok(!ret, "got %d\n", ret);
+            ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+        }
+
+        check_not_connected(client, event);
+
+        /* The connect is still in progress, and is not disturbed. */
+
+        FD_ZERO(&writefds);
+        FD_ZERO(&exceptfds);
+        FD_SET(client, &writefds);
+        FD_SET(client, &exceptfds);
+        timeout.tv_sec = timeout.tv_usec = 0;
+        ret = select(0, NULL, &writefds, &exceptfds, &timeout);
+        ok(!ret, "got %d\n", ret);
+
+        for (i = 0; i < count; ++i)
+        {
+            server = accept_with_timeout(listener, NULL, NULL);
+            ok(server != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+            closesocket(server);
+            closesocket(queued[i]);
+        }
+
+        if (connect_ex)
+        {
+            ret = WaitForSingleObject(connect_overlapped.hEvent, 10000);
+            ok(!ret, "got %d\n", ret);
+            ret = GetOverlappedResult((HANDLE)client, &connect_overlapped, &size, FALSE);
+            ok(ret, "got error %lu\n", GetLastError());
+        }
+        else
+        {
+            FD_ZERO(&writefds);
+            FD_SET(client, &writefds);
+            timeout.tv_sec = 10;
+            ret = select(0, NULL, &writefds, NULL, &timeout);
+            ok(ret == 1, "got %d\n", ret);
+        }
+
+        server = accept_with_timeout(listener, NULL, NULL);
+        ok(server != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+
+        ret = recv(client, buffer, sizeof(buffer), 0);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+
+        flags = 0;
+        wsabuf.buf = buffer;
+        wsabuf.len = sizeof(buffer);
+        ret = WSARecv(client, &wsabuf, 1, &size, &flags, &overlapped, NULL);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+        ret = send(server, "data", 4, 0);
+        ok(ret == 4, "got %d, error %u\n", ret, WSAGetLastError());
+        ret = WaitForSingleObject(overlapped.hEvent, 2000);
+        ok(!ret, "got %d\n", ret);
+        size = 0;
+        ret = GetOverlappedResult((HANDLE)client, &overlapped, &size, FALSE);
+        ok(ret, "got error %lu\n", GetLastError());
+        ok(size == 4, "got size %lu\n", size);
+        ok(!memcmp(buffer, "data", 4), "got %s\n", debugstr_an(buffer, 4));
+
+        ret = send(client, "data", 4, 0);
+        ok(ret == 4, "got %d, error %u\n", ret, WSAGetLastError());
+
+        closesocket(server);
+        closesocket(client);
+        closesocket(listener);
+        winetest_pop_context();
+    }
+
+    /* A refused connect is in progress until it is reported, some hosts refuse it at once. */
+
+    for (i = 0; i < 20; ++i)
+    {
+        winetest_push_context("refused %u", i);
+        client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok(client != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+        set_blocking(client, FALSE);
+        ret = connect(client, (struct sockaddr *)&refused, sizeof(refused));
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+        check_not_connected(client, event);
+        closesocket(client);
+        winetest_pop_context();
+    }
+
+    /* A connection that the peer has accepted can be used, whether select() has reported it or not. */
+
+    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    ok(listener != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+    addr.sin_port = 0;
+    ret = bind(listener, (struct sockaddr *)&addr, sizeof(addr));
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    ret = listen(listener, 1);
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    len = sizeof(addr);
+    ret = getsockname(listener, (struct sockaddr *)&addr, &len);
+    ok(!ret, "got error %u\n", WSAGetLastError());
+
+    for (i = 0; i < 500; ++i)
+    {
+        client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok(client != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+        set_blocking(client, FALSE);
+        ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
+        ok(!ret || WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+        server = accept_with_timeout(listener, NULL, NULL);
+        ok(server != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+        if (server == INVALID_SOCKET)
+        {
+            closesocket(client);
+            break;
+        }
+        if (i % 2)
+            ret = send(client, "data", 4, 0) != 4;
+        else
+            ret = recv(client, buffer, sizeof(buffer), 0) != -1 || WSAGetLastError() != WSAEWOULDBLOCK;
+        if (ret) ++errors;
+        closesocket(server);
+        closesocket(client);
+    }
+    ok(!errors, "%u of %u connections could not be used\n", errors, i);
+
+    /* The same with a socket that select() has reported as writable. */
+
+    client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    ok(client != INVALID_SOCKET, "got error %u\n", WSAGetLastError());
+    set_blocking(client, FALSE);
+    ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
+    ok(!ret || WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+    FD_ZERO(&readfds);
+    FD_ZERO(&writefds);
+    FD_SET(client, &readfds);
+    FD_SET(client, &writefds);
+    timeout.tv_sec = 2;
+    timeout.tv_usec = 0;
+    ret = select(0, &readfds, &writefds, NULL, &timeout);
+    ok(ret == 1, "got %d\n", ret);
+    ok(FD_ISSET(client, &writefds), "socket is not writable\n");
+    ret = recv(client, buffer, sizeof(buffer), 0);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+    closesocket(client);
+    closesocket(listener);
+
+    CloseHandle(connect_overlapped.hEvent);
+    CloseHandle(overlapped.hEvent);
+    CloseHandle(event);
+}
+
 static void test_AcceptEx(void)
 {
     const struct sockaddr_in bind_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -14325,11 +14638,11 @@ static void test_connecting_socket(void)
 
     ret = recv(client, buffer, sizeof(buffer), 0);
     ok(ret == -1, "got %d\n", ret);
-    todo_wine ok(WSAGetLastError() == WSAENOTCONN, "got %u\n", WSAGetLastError());
+    ok(WSAGetLastError() == WSAENOTCONN, "got %u\n", WSAGetLastError());
 
     ret = send(client, "data", 5, 0);
     ok(ret == -1, "got %d\n", ret);
-    todo_wine ok(WSAGetLastError() == WSAENOTCONN, "got %u\n", WSAGetLastError());
+    ok(WSAGetLastError() == WSAENOTCONN, "got %u\n", WSAGetLastError());
 
     closesocket(client);
 
@@ -14372,11 +14685,11 @@ static void test_connecting_socket(void)
 
     ret = recv(client, buffer, sizeof(buffer), 0);
     ok(ret == -1, "got %d\n", ret);
-    todo_wine ok(WSAGetLastError() == WSAENOTCONN, "got %u\n", WSAGetLastError());
+    ok(WSAGetLastError() == WSAENOTCONN, "got %u\n", WSAGetLastError());
 
     ret = send(client, "data", 5, 0);
     ok(ret == -1, "got %d\n", ret);
-    todo_wine ok(WSAGetLastError() == WSAENOTCONN, "got %u\n", WSAGetLastError());
+    ok(WSAGetLastError() == WSAENOTCONN, "got %u\n", WSAGetLastError());
 
     closesocket(client);
 }
@@ -16452,6 +16765,8 @@ START_TEST( sock )
     test_shared_port_after_failure();
     test_select_failed_connect();
     test_connect_to_closing_peer();
+    test_unconnected_io();
+    test_connecting_io();
     test_shutdown();
     test_DisconnectEx();
 
