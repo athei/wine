@@ -967,7 +967,16 @@ static BOOL create_full_pathW(const WCHAR *path)
 	DWORD last_error = GetLastError();
 
 	if(last_error == ERROR_ALREADY_EXISTS)
+	{
+	    /* below a file, CreateDirectoryW can fail with ERROR_PATH_NOT_FOUND every time */
+	    DWORD attr = GetFileAttributesW(new_path);
+	    if(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
+	    {
+		SetLastError(ERROR_DIRECTORY);
+		ret = FALSE;
+	    }
 	    break;
+	}
 
 	if(last_error != ERROR_PATH_NOT_FOUND)
 	{

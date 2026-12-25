@@ -1577,8 +1577,10 @@ static void test_need_media(void)
             "[DestinationDirs]\n"
             "DefaultDestDir=40000,dst\n";
 
+    static const char *file_targets[] = {"dst\\file", "dst\\file\\sub", "dst\\file\\abcd~123"};
     SP_FILE_COPY_PARAMS_A copy_params = {sizeof(copy_params)};
     char path[MAX_PATH + 9];
+    unsigned int i;
     HSPFILEQ queue;
     DWORD drives;
     char drive;
@@ -2013,6 +2015,24 @@ static void test_need_media(void)
     ok(!got_copy_error, "Got %u copy errors.\n", got_copy_error);
     ok(!file_exists("dst/one.txt"), "Destination file should not exist.\n");
     ok(delete_file("dst/three.txt"), "Destination file should exist.\n");
+
+    /* A file in the place of a target directory is a copy error, also below it and for a short name. */
+
+    create_file("dst/file");
+    for (i = 0; i < ARRAY_SIZE(file_targets); i++)
+    {
+        winetest_push_context("%s", file_targets[i]);
+        got_need_media = got_copy_error = 0;
+        queue = SetupOpenFileQueue();
+        ok(queue != INVALID_HANDLE_VALUE, "Failed to open queue, error %#lx.\n", GetLastError());
+        ret = SetupQueueCopyA(queue, "src", NULL, "one.txt", NULL, NULL, file_targets[i], NULL, 0);
+        ok(ret, "Failed to queue copy, error %#lx.\n", GetLastError());
+        run_queue(queue, copy_error_cb);
+        ok(got_need_media == 1, "Got %u callbacks.\n", got_need_media);
+        ok(got_copy_error == 1, "Got %u copy errors.\n", got_copy_error);
+        winetest_pop_context();
+    }
+    ok(delete_file("dst/file"), "The file should still exist.\n");
 
     /* A target directory that cannot be created is a copy error, not a missing source. */
 
