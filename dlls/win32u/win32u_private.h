@@ -348,6 +348,7 @@ extern void set_window_normal_placement( HWND hwnd, RECT rect );
 extern BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y );
 extern UINT set_window_style_bits( HWND hwnd, UINT set_bits, UINT clear_bits );
 extern void update_window_state( HWND hwnd );
+extern void update_window_frame( HWND hwnd );
 extern LRESULT share_window_surface( HWND hwnd, BOOL repaint );
 extern void flush_shared_window_surface( HWND hwnd, WPARAM wparam, LPARAM lparam );
 

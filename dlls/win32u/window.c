@@ -1580,11 +1580,66 @@ static HWND set_window_owner( HWND hwnd, HWND owner )
     return ret;
 }
 
+/* check for the styles whose frame the desktop compositor draws on Windows */
+static BOOL has_composited_frame( UINT style )
+{
+    return (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME);
+}
+
+static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *visible );
+
+/***********************************************************************
+ *           update_window_frame
+ *
+ * Handle WM_WINE_UPDATEFRAME, posted when SetWindowLong gave a top-level window a frame or
+ * took it away. Windows posts WM_DWMNCRENDERINGCHANGED then, and updates the client area
+ * before it calls the window proc with it. That message is not sent to the window here.
+ */
+void update_window_frame( HWND hwnd )
+{
+    BOOL frame, removed;
+    RECT visible;
+    HRGN region;
+    UINT style;
+    WND *win;
+
+    /* the compositor does not draw the frame of a window with a region */
+    if (get_window_region( hwnd, FALSE, &region, &visible )) return;
+    if (region)
+    {
+        NtGdiDeleteObjectApp( region );
+        return;
+    }
+
+    win = get_win_ptr( hwnd );
+    if (!win || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
+    /* the style may have changed again since the message was posted */
+    if (win->parent != get_desktop_window())
+    {
+        release_win_ptr( win );
+        return;
+    }
+    style = win->dwStyle;
+    frame = has_composited_frame( style );
+    removed = !!(win->flags & WIN_FRAME_REMOVED);
+    if (frame) win->flags &= ~WIN_FRAME_REMOVED;
+    else win->flags |= WIN_FRAME_REMOVED;
+    release_win_ptr( win );
+
+    if (!frame && removed) return;
+    /* Windows skips the first update of a window that gains a frame with a title bar, so a
+     * popup window that becomes an overlapped one keeps its client area. */
+    if (frame && !removed && (style & WS_CAPTION) == WS_CAPTION) return;
+
+    NtUserSetWindowPos( hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER |
+                        SWP_NOSIZE | SWP_NOMOVE );
+}
+
 /* Helper function for SetWindowLong(). */
 static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
                                           LONG_PTR newval, BOOL ansi, BOOL internal )
 {
-    BOOL ok, made_visible = FALSE, layered = FALSE, old_ansi = ansi;
+    BOOL ok, made_visible = FALSE, layered = FALSE, frame = FALSE, old_ansi = ansi;
     LONG_PTR retval = 0, oldval;
     STYLESTRUCT style;
     WND *win;
@@ -1695,6 +1750,14 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
         made_visible = (win->dwStyle & WS_VISIBLE) != 0;
         invalidate_dce( win, NULL );
     }
+    if (ok && offset == GWL_STYLE && win->parent == get_desktop_window() &&
+        has_composited_frame( retval ) != has_composited_frame( newval ))
+    {
+        /* DefWindowProc updates the frame of a layered window in WM_STYLECHANGED */
+        if (!(win->dwExStyle & WS_EX_LAYERED)) frame = TRUE;
+        else if (has_composited_frame( newval )) win->flags &= ~WIN_FRAME_REMOVED;
+        else win->flags |= WIN_FRAME_REMOVED;
+    }
     release_win_ptr( win );
 
     if (!ok) return 0;
@@ -1705,6 +1768,7 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
         style.styleNew = newval;
         user_driver->pSetWindowStyle( hwnd, offset, &style );
         if (made_visible || layered) update_window_state( hwnd );
+        if (frame) NtUserPostMessage( hwnd, WM_WINE_UPDATEFRAME, 0, 0 );
         send_message( hwnd, WM_STYLECHANGED, offset, (LPARAM)&style );
     }
 

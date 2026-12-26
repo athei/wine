@@ -7543,6 +7543,155 @@ static void test_set_window_style(void)
     UnregisterClassA(cls.lpszClassName, cls.hInstance);
 }
 
+static unsigned int frame_nccalcsize_count;
+
+static LRESULT WINAPI frame_wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    if (message == WM_NCCALCSIZE) frame_nccalcsize_count++;
+    return DefWindowProcA(hwnd, message, wparam, lparam);
+}
+
+#define check_client_size(a, b, c) check_client_size_(__LINE__, a, b, c)
+static void check_client_size_(int line, HWND hwnd, int width, int height)
+{
+    RECT rect;
+
+    GetClientRect(hwnd, &rect);
+    ok_(__FILE__, line)(rect.right == width && rect.bottom == height, "expected client size %dx%d, got %s\n",
+                        width, height, wine_dbgstr_rect(&rect));
+}
+
+/* The client area of a top-level window follows a title bar that SetWindowLong removes or gives
+ * back, without SetWindowPos( SWP_FRAMECHANGED ), once the program handles its posted messages. */
+static void test_set_window_style_frame(void)
+{
+    static const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPSIBLINGS;
+    static const DWORD no_frame = WS_OVERLAPPED | WS_CLIPSIBLINGS;
+    RECT window_rect, client_rect, rect;
+    unsigned int i;
+    WNDCLASSA cls;
+    HWND hwnd;
+    BOOL ret;
+    MSG msg;
+
+    memset(&cls, 0, sizeof(cls));
+    cls.lpfnWndProc = frame_wnd_proc;
+    cls.hInstance = GetModuleHandleA(0);
+    cls.lpszClassName = "TestSetWindowStyleFrameClass";
+    ok(RegisterClassA(&cls), "RegisterClass failed\n");
+
+    for (i = 0; i < 2; i++)
+    {
+        winetest_push_context(i ? "visible" : "hidden");
+
+        hwnd = CreateWindowA(cls.lpszClassName, "Test frame", style | (i ? WS_VISIBLE : 0),
+                             100, 100, 300, 200, 0, 0, 0, NULL);
+        ok(hwnd != 0, "CreateWindow failed\n");
+        flush_events(TRUE);
+        GetWindowRect(hwnd, &window_rect);
+        GetClientRect(hwnd, &client_rect);
+        ok(client_rect.right < 300 && client_rect.bottom < 200, "got client rect %s\n",
+           wine_dbgstr_rect(&client_rect));
+
+        /* nothing changes in the call */
+        frame_nccalcsize_count = 0;
+        SetWindowLongA(hwnd, GWL_STYLE, no_frame | (i ? WS_VISIBLE : 0));
+        ok(!frame_nccalcsize_count, "got %u WM_NCCALCSIZE\n", frame_nccalcsize_count);
+        check_client_size(hwnd, client_rect.right, client_rect.bottom);
+
+        /* nor while a filter leaves the posted message in the queue */
+        SetTimer(hwnd, 1, 50, NULL);
+        ret = GetMessageA(&msg, 0, WM_TIMER, WM_TIMER);
+        ok(ret == 1 && msg.message == WM_TIMER, "got %d, message %#x\n", ret, msg.message);
+        KillTimer(hwnd, 1);
+        ok(!frame_nccalcsize_count, "got %u WM_NCCALCSIZE\n", frame_nccalcsize_count);
+        check_client_size(hwnd, client_rect.right, client_rect.bottom);
+
+        /* flush_events() waits for new messages only, and this one is not new after GetMessage() */
+        pump_messages();
+        flush_events(TRUE);
+        ok(frame_nccalcsize_count == 1, "got %u WM_NCCALCSIZE\n", frame_nccalcsize_count);
+        check_client_size(hwnd, 300, 200);
+        GetWindowRect(hwnd, &rect);
+        ok(EqualRect(&rect, &window_rect), "expected window rect %s, got %s\n",
+           wine_dbgstr_rect(&window_rect), wine_dbgstr_rect(&rect));
+
+        /* the title bar comes back */
+        frame_nccalcsize_count = 0;
+        SetWindowLongA(hwnd, GWL_STYLE, style | (i ? WS_VISIBLE : 0));
+        check_client_size(hwnd, 300, 200);
+        flush_events(TRUE);
+        ok(frame_nccalcsize_count == 1, "got %u WM_NCCALCSIZE\n", frame_nccalcsize_count);
+        check_client_size(hwnd, client_rect.right, client_rect.bottom);
+        GetWindowRect(hwnd, &rect);
+        ok(EqualRect(&rect, &window_rect), "expected window rect %s, got %s\n",
+           wine_dbgstr_rect(&window_rect), wine_dbgstr_rect(&rect));
+
+        /* removed and given back before the messages are handled */
+        SetWindowLongA(hwnd, GWL_STYLE, no_frame | (i ? WS_VISIBLE : 0));
+        SetWindowLongA(hwnd, GWL_STYLE, style | (i ? WS_VISIBLE : 0));
+        flush_events(TRUE);
+        check_client_size(hwnd, client_rect.right, client_rect.bottom);
+
+        /* removed while the window is layered, given back when it no longer is */
+        SetWindowLongA(hwnd, GWL_EXSTYLE, GetWindowLongA(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
+        ret = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        ok(ret, "SetLayeredWindowAttributes failed\n");
+        flush_events(TRUE);
+        SetWindowLongA(hwnd, GWL_STYLE, no_frame | (i ? WS_VISIBLE : 0));
+        flush_events(TRUE);
+        check_client_size(hwnd, 300, 200);
+        SetWindowLongA(hwnd, GWL_EXSTYLE, GetWindowLongA(hwnd, GWL_EXSTYLE) & ~WS_EX_LAYERED);
+        flush_events(TRUE);
+        check_client_size(hwnd, 300, 200);
+        SetWindowLongA(hwnd, GWL_STYLE, style | (i ? WS_VISIBLE : 0));
+        flush_events(TRUE);
+        check_client_size(hwnd, client_rect.right, client_rect.bottom);
+
+        /* removed, and layered before the messages are handled */
+        SetWindowLongA(hwnd, GWL_STYLE, no_frame | (i ? WS_VISIBLE : 0));
+        SetWindowLongA(hwnd, GWL_EXSTYLE, GetWindowLongA(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED);
+        ret = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        ok(ret, "SetLayeredWindowAttributes failed\n");
+        flush_events(TRUE);
+        check_client_size(hwnd, 300, 200);
+        SetWindowLongA(hwnd, GWL_STYLE, style | (i ? WS_VISIBLE : 0));
+        flush_events(TRUE);
+        check_client_size(hwnd, client_rect.right, client_rect.bottom);
+
+        /* removed while layered, no longer layered and given back before the messages are handled */
+        SetWindowLongA(hwnd, GWL_STYLE, no_frame | (i ? WS_VISIBLE : 0));
+        SetWindowLongA(hwnd, GWL_EXSTYLE, GetWindowLongA(hwnd, GWL_EXSTYLE) & ~WS_EX_LAYERED);
+        SetWindowLongA(hwnd, GWL_STYLE, style | (i ? WS_VISIBLE : 0));
+        flush_events(TRUE);
+        check_client_size(hwnd, client_rect.right, client_rect.bottom);
+
+        /* a window with a region keeps its client area */
+        SetWindowRgn(hwnd, CreateRectRgn(0, 0, 300, 200), FALSE);
+        flush_events(TRUE);
+        SetWindowLongA(hwnd, GWL_STYLE, no_frame | (i ? WS_VISIBLE : 0));
+        flush_events(TRUE);
+        check_client_size(hwnd, client_rect.right, client_rect.bottom);
+
+        DestroyWindow(hwnd);
+
+        /* a popup window that gets its first title bar keeps its client area */
+        hwnd = CreateWindowA(cls.lpszClassName, "Test frame", WS_POPUP | (i ? WS_VISIBLE : 0),
+                             100, 100, 300, 200, 0, 0, 0, NULL);
+        ok(hwnd != 0, "CreateWindow failed\n");
+        flush_events(TRUE);
+        check_client_size(hwnd, 300, 200);
+        SetWindowLongA(hwnd, GWL_STYLE, WS_POPUP | WS_CAPTION | WS_CLIPSIBLINGS | (i ? WS_VISIBLE : 0));
+        flush_events(TRUE);
+        check_client_size(hwnd, 300, 200);
+        DestroyWindow(hwnd);
+
+        winetest_pop_context();
+    }
+
+    UnregisterClassA(cls.lpszClassName, cls.hInstance);
+}
+
 static void test_ShowWindow(void)
 {
     HWND hwnd;
@@ -14943,6 +15092,7 @@ START_TEST(win)
     test_csparentdc();
     test_SetWindowLong();
     test_set_window_style();
+    test_set_window_style_frame();
     test_ShowWindow();
     test_ShowWindow_owned(hwndMain);
     test_ShowWindow_child(hwndMain);
