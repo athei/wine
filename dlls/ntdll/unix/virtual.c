@@ -5479,22 +5479,18 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
 
 
 /***********************************************************************
- *           virtual_get_writable_size
+ *           get_writable_size
  *
  * Return the size of the memory from addr on that the program can write, whatever the host protection
  * is: a write watch, an emulator's write trap or W^X can keep the host from writing to it. *notify is
- * set when virtual_finish_foreign_write() has to follow the write: a page is under one of the first two,
- * or can be by the time of the write, as it is in a write watch view or the process has an emulator. For
- * another process that is about to write there, so nothing is changed: a page marked as written now could
- * be reset before the write.
+ * set when a page is under one of the first two, or can be by the time of the write: it is in a write
+ * watch view, or the process has an emulator. virtual_mutex must be held by caller.
  */
-SIZE_T virtual_get_writable_size( void *addr, SIZE_T size, BOOL *notify )
+static SIZE_T get_writable_size( void *addr, SIZE_T size, BOOL *notify )
 {
     char *start = addr, *end = start + size, *page = ROUND_ADDR( addr, host_page_mask );
-    sigset_t sigset;
 
     *notify = get_cross_process_work_list() != NULL;
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     for ( ; page < end; page += host_page_size)
     {
         BYTE vprot = get_host_page_vprot( page ), trap = get_host_page_trap( page );
@@ -5502,8 +5498,26 @@ SIZE_T virtual_get_writable_size( void *addr, SIZE_T size, BOOL *notify )
         if (!(get_unix_prot( (vprot | trap) & ~(VPROT_WRITEWATCH | VPROT_EXECMODE) ) & PROT_WRITE)) break;
         if (!*notify) *notify = trap || is_write_watch_range( page, 1 );
     }
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return page <= start ? 0 : min( page, end ) - start;
+}
+
+
+/***********************************************************************
+ *           virtual_get_writable_size
+ *
+ * The same for another process that is about to write there. When *notify is set,
+ * virtual_finish_foreign_write() has to follow the write. Nothing is changed before it: a page marked
+ * as written now could be reset before the write.
+ */
+SIZE_T virtual_get_writable_size( void *addr, SIZE_T size, BOOL *notify )
+{
+    sigset_t sigset;
+    SIZE_T ret;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    ret = get_writable_size( addr, size, notify );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
 }
 
 
@@ -7831,29 +7845,27 @@ static unsigned int server_write_memory( HANDLE process, void *addr, const void 
  *           retry_own_write
  *
  * The server writes through the host protection, so a write into the current process fails with
- * STATUS_PARTIAL_COPY on an exec+write page that is mapped executable, after it wrote the part
- * before that page. The caller passes the rest of the range, from the first write's count on.
- * Flip its pages to writable and write it, with virtual_mutex held until the write is done, so
- * that no thread flips them back in between. Writing only the rest keeps the bytes the first
- * write put there; a source above the destination is not changed in its rest, and the caller
- * passes a copy of one below it that the destination overlaps. A write that failed for another
- * reason, such as a read-only page, fails the same way again.
+ * STATUS_PARTIAL_COPY on an exec+write page that is mapped executable and on a write-watched one,
+ * after it wrote the part before that page. The caller passes the rest of the range, from the first
+ * write's count on. Make its pages writable and write it, with virtual_mutex held until the write
+ * is done, so that no thread flips them back in between, and take the written ones off the write
+ * watch. Writing only the rest keeps the bytes the first write put there; a source above the
+ * destination is not changed in its rest, and the caller passes a copy of one below it that the
+ * destination overlaps. A write that failed for another reason, such as a read-only page, fails
+ * the same way again.
  */
 static unsigned int retry_own_write( HANDLE process, void *addr, const void *buffer, SIZE_T *size )
 {
-    char *start = ROUND_ADDR( addr, host_page_mask ), *page;
-    size_t range = ROUND_SIZE( addr, *size, host_page_mask );
+    BOOL notify, has_write_watch = FALSE;
     unsigned int status;
     sigset_t sigset;
-    BYTE vprot;
+    SIZE_T writable;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    for (page = start; page < start + range; page += host_page_size)
-    {
-        vprot = get_host_page_vprot( page );
-        make_exec_write_page_writable( page, &vprot );
-    }
+    writable = get_writable_size( addr, *size, &notify );
+    if (writable) check_write_access( addr, writable, &has_write_watch );
     status = server_write_memory( process, addr, buffer, size, FALSE );
+    if (has_write_watch) update_write_watches( addr, writable, min( *size, writable ) );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
 }
