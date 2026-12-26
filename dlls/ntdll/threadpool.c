@@ -303,6 +303,7 @@ struct waitqueue_bucket
     LONG                    objcount;
     struct list             reserved;
     struct list             waiting;
+    struct list             expired;    /* timed out, callback to be run by the wait thread */
     HANDLE                  update_event;
     BOOL                    alertable;
 };
@@ -1334,6 +1335,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
     struct threadpool_object *wait, *next;
     LARGE_INTEGER now, timeout;
     DWORD num_handles;
+    struct list *ptr;
     NTSTATUS status;
 
     TRACE( "starting wait queue thread\n" );
@@ -1352,41 +1354,67 @@ static void CALLBACK waitqueue_thread_proc( void *param )
         {
             assert( wait->type == TP_OBJECT_TYPE_WAIT );
             assert( wait->u.wait.wait_pending );
-            if (wait->u.wait.timeout <= now.QuadPart)
-            {
-                /* Wait object timed out. */
-                if ((wait->u.wait.flags & WT_EXECUTEONLYONCE))
-                {
-                    list_remove( &wait->u.wait.wait_entry );
-                    list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
-                    wait->u.wait.wait_pending = FALSE;
-                }
-                if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
-                {
-                    InterlockedIncrement( &wait->refcount );
-                    wait->num_pending_callbacks++;
-                    RtlEnterCriticalSection( &wait->pool->cs );
-                    tp_object_execute( wait, TRUE );
-                    RtlLeaveCriticalSection( &wait->pool->cs );
-                    tp_object_release( wait );
-                }
-                else tp_object_submit( wait, FALSE );
-            }
-            else
-            {
-                if (wait->u.wait.timeout < timeout.QuadPart)
-                    timeout.QuadPart = wait->u.wait.timeout;
+            if (wait->u.wait.timeout > now.QuadPart) continue;
 
-                assert( num_handles < MAXIMUM_WAITQUEUE_OBJECTS );
-                InterlockedIncrement( &wait->refcount );
-                objects[num_handles] = wait;
-                /* NtWaitForMultipleObjects() fails if any invalid handles are passed, and one invalid handle
-                 * should not affect other waiting items. The calling app is allowed to close waitable timer
-                 * handles immediately after submission, so we need a duplicate for those in particular. */
-                handles[num_handles + 1] = wait->u.wait.duped_handle ? wait->u.wait.duped_handle : wait->u.wait.handle;
-                update_serials[num_handles] = wait->update_serial;
-                num_handles++;
+            /* Wait object timed out. */
+            if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
+            {
+                list_remove( &wait->u.wait.wait_entry );
+                list_add_tail( &bucket->expired, &wait->u.wait.wait_entry );
+                continue;
             }
+            if ((wait->u.wait.flags & WT_EXECUTEONLYONCE))
+            {
+                list_remove( &wait->u.wait.wait_entry );
+                list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
+                wait->u.wait.wait_pending = FALSE;
+            }
+            tp_object_submit( wait, FALSE );
+        }
+
+        /* A callback runs without the lock, any wait object can be removed or changed meanwhile.
+         * Take the first entry each time, one that was removed or changed has left the list. */
+        while ((ptr = list_head( &bucket->expired )))
+        {
+            wait = LIST_ENTRY( ptr, struct threadpool_object, u.wait.wait_entry );
+            assert( wait->type == TP_OBJECT_TYPE_WAIT );
+            assert( wait->u.wait.wait_pending );
+            list_remove( &wait->u.wait.wait_entry );
+            if ((wait->u.wait.flags & WT_EXECUTEONLYONCE))
+            {
+                list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
+                wait->u.wait.wait_pending = FALSE;
+            }
+            else list_add_tail( &bucket->waiting, &wait->u.wait.wait_entry );
+
+            InterlockedIncrement( &wait->refcount );
+            wait->num_pending_callbacks++;
+            RtlEnterCriticalSection( &wait->pool->cs );
+            tp_object_execute( wait, TRUE );
+            RtlLeaveCriticalSection( &wait->pool->cs );
+            tp_object_release( wait );
+        }
+
+        /* The lock is held from here on, so the handles match the list. An expired wait object that
+         * is still in it was handled above, or was added since, then the update event is set. */
+        LIST_FOR_EACH_ENTRY( wait, &bucket->waiting, struct threadpool_object, u.wait.wait_entry )
+        {
+            assert( wait->type == TP_OBJECT_TYPE_WAIT );
+            assert( wait->u.wait.wait_pending );
+            if (wait->u.wait.timeout <= now.QuadPart) continue;
+
+            if (wait->u.wait.timeout < timeout.QuadPart)
+                timeout.QuadPart = wait->u.wait.timeout;
+
+            assert( num_handles < MAXIMUM_WAITQUEUE_OBJECTS );
+            InterlockedIncrement( &wait->refcount );
+            objects[num_handles] = wait;
+            /* NtWaitForMultipleObjects() fails if any invalid handles are passed, and one invalid handle
+             * should not affect other waiting items. The calling app is allowed to close waitable timer
+             * handles immediately after submission, so we need a duplicate for those in particular. */
+            handles[num_handles + 1] = wait->u.wait.duped_handle ? wait->u.wait.duped_handle : wait->u.wait.handle;
+            update_serials[num_handles] = wait->update_serial;
+            num_handles++;
         }
 
         if (!bucket->objcount)
@@ -1504,6 +1532,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
     assert( bucket->objcount == 0 );
     assert( list_empty( &bucket->reserved ) );
     assert( list_empty( &bucket->waiting ) );
+    assert( list_empty( &bucket->expired ) );
     NtClose( bucket->update_event );
 
     RtlFreeHeap( GetProcessHeap(), 0, bucket );
@@ -1556,6 +1585,7 @@ static NTSTATUS tp_waitqueue_lock( struct threadpool_object *wait )
     bucket->alertable = alertable;
     list_init( &bucket->reserved );
     list_init( &bucket->waiting );
+    list_init( &bucket->expired );
 
     status = NtCreateEvent( &bucket->update_event, EVENT_ALL_ACCESS,
                             NULL, SynchronizationEvent, FALSE );

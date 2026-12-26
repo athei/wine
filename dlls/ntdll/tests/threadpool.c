@@ -662,6 +662,179 @@ static void test_removed_wait(void)
     CloseHandle(removed.semaphore);
 }
 
+static struct
+{
+    HANDLE waits[60];
+    HANDLE blocked, unblock, done, unsignaled, signaled, semaphore;
+}
+expired_info;
+
+static void CALLBACK block_wait_thread_cb(void *userdata, BOOLEAN timeout)
+{
+    DWORD result;
+
+    SetEvent(expired_info.blocked);
+    result = WaitForSingleObject(expired_info.unblock, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+}
+
+static void CALLBACK release_semaphore_cb(void *userdata, BOOLEAN timeout)
+{
+    ok(!timeout, "unexpected timeout\n");
+    ReleaseSemaphore(expired_info.semaphore, 1, NULL);
+}
+
+/* Removes all other waits, and adds as many as there were before this one. */
+static void CALLBACK replace_waits_cb(void *userdata, BOOLEAN timeout)
+{
+    unsigned int i, self = PtrToUlong(userdata);
+    NTSTATUS status;
+
+    ok(timeout, "expected a timeout\n");
+    for (i = 0; i < ARRAY_SIZE(expired_info.waits); i++)
+    {
+        if (i == self) continue;
+        status = RtlDeregisterWait(expired_info.waits[i]);
+        ok(!status, "wait %u: RtlDeregisterWait failed with status %lx\n", i, status);
+        expired_info.waits[i] = NULL;
+    }
+    for (i = 0; i < self; i++)
+    {
+        status = RtlRegisterWait(&expired_info.waits[i], expired_info.signaled, release_semaphore_cb, NULL,
+                                 INFINITE, WT_EXECUTEONLYONCE);
+        ok(!status, "wait %u: RtlRegisterWait failed with status %lx\n", i, status);
+    }
+    SetEvent(expired_info.done);
+}
+
+static void CALLBACK remove_next_wait_cb(void *userdata, BOOLEAN timeout)
+{
+    NTSTATUS status;
+    DWORD result;
+
+    ok(timeout, "expected a timeout\n");
+    /* the next wait may not be registered yet */
+    result = WaitForSingleObject(expired_info.unblock, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    status = RtlDeregisterWait(expired_info.waits[1]);
+    ok(!status, "RtlDeregisterWait failed with status %lx\n", status);
+    SetEvent(expired_info.done);
+}
+
+/* The callback of an expired wait removes the next one in the list of the wait thread. */
+static void test_remove_next_wait(void)
+{
+    static const ULONG flags[] = { WT_EXECUTEINWAITTHREAD, WT_EXECUTEINIOTHREAD };
+    unsigned int i;
+    NTSTATUS status;
+    DWORD result;
+
+    expired_info.unblock = CreateEventW(NULL, FALSE, FALSE, NULL);
+    expired_info.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    expired_info.unsignaled = CreateEventW(NULL, TRUE, FALSE, NULL);
+    expired_info.signaled = CreateEventW(NULL, TRUE, TRUE, NULL);
+    expired_info.semaphore = CreateSemaphoreW(NULL, 0, ARRAY_SIZE(expired_info.waits), NULL);
+
+    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    {
+        winetest_push_context("flags %#lx", flags[i]);
+
+        status = RtlRegisterWait(&expired_info.waits[0], expired_info.unsignaled, remove_next_wait_cb, NULL,
+                                 100, WT_EXECUTEONLYONCE | flags[i]);
+        ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+        status = RtlRegisterWait(&expired_info.waits[1], expired_info.unsignaled, removed_wait_cb, NULL,
+                                 INFINITE, WT_EXECUTEONLYONCE | flags[i]);
+        ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+        SetEvent(expired_info.unblock);
+        result = WaitForSingleObject(expired_info.done, 5000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+
+        /* the wait thread still works */
+        status = RtlRegisterWait(&expired_info.waits[1], expired_info.signaled, release_semaphore_cb, NULL,
+                                 INFINITE, WT_EXECUTEONLYONCE | flags[i]);
+        ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+        result = WaitForSingleObject(expired_info.semaphore, 5000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+
+        status = RtlDeregisterWaitEx(expired_info.waits[0], INVALID_HANDLE_VALUE);
+        ok(!status, "RtlDeregisterWaitEx failed with status %lx\n", status);
+        status = RtlDeregisterWaitEx(expired_info.waits[1], INVALID_HANDLE_VALUE);
+        ok(!status, "RtlDeregisterWaitEx failed with status %lx\n", status);
+
+        expired_info.waits[0] = expired_info.waits[1] = NULL;
+
+        winetest_pop_context();
+    }
+
+    CloseHandle(expired_info.unblock);
+    CloseHandle(expired_info.done);
+    CloseHandle(expired_info.unsignaled);
+    CloseHandle(expired_info.signaled);
+    CloseHandle(expired_info.semaphore);
+}
+
+/* The callback of an expired wait removes all others, expired ones too, and adds new ones. */
+static void test_replace_waits(void)
+{
+    const unsigned int replacing = 30, expired = 10;
+    unsigned int i;
+    HANDLE blocker;
+    NTSTATUS status;
+    DWORD result;
+
+    expired_info.blocked = CreateEventW(NULL, FALSE, FALSE, NULL);
+    expired_info.unblock = CreateEventW(NULL, FALSE, FALSE, NULL);
+    expired_info.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    expired_info.unsignaled = CreateEventW(NULL, TRUE, FALSE, NULL);
+    expired_info.signaled = CreateEventW(NULL, TRUE, TRUE, NULL);
+    expired_info.semaphore = CreateSemaphoreW(NULL, 0, ARRAY_SIZE(expired_info.waits), NULL);
+
+    /* Keep the wait thread in a callback until all the timeouts have passed. */
+    status = RtlRegisterWait(&blocker, expired_info.signaled, block_wait_thread_cb, NULL, INFINITE,
+                             WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD);
+    ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+    result = WaitForSingleObject(expired_info.blocked, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    for (i = 0; i < ARRAY_SIZE(expired_info.waits); i++)
+    {
+        if (i == replacing)
+            status = RtlRegisterWait(&expired_info.waits[i], expired_info.unsignaled, replace_waits_cb,
+                                     ULongToPtr(i), 10, WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD);
+        else if (i > replacing && i <= replacing + expired)
+            status = RtlRegisterWait(&expired_info.waits[i], expired_info.unsignaled, removed_wait_cb, NULL,
+                                     50, WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD);
+        else
+            status = RtlRegisterWait(&expired_info.waits[i], expired_info.unsignaled, removed_wait_cb, NULL,
+                                     INFINITE, WT_EXECUTEONLYONCE);
+        ok(!status, "wait %u: RtlRegisterWait failed with status %lx\n", i, status);
+    }
+    Sleep(100);
+    SetEvent(expired_info.unblock);
+    result = WaitForSingleObject(expired_info.done, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+
+    for (i = 0; i < replacing; i++)
+    {
+        result = WaitForSingleObject(expired_info.semaphore, 5000);
+        ok(result == WAIT_OBJECT_0, "wait %u: WaitForSingleObject returned %lu\n", i, result);
+        if (result != WAIT_OBJECT_0) break;
+    }
+    for (i = 0; i <= replacing; i++)
+    {
+        status = RtlDeregisterWaitEx(expired_info.waits[i], INVALID_HANDLE_VALUE);
+        ok(!status, "wait %u: RtlDeregisterWaitEx failed with status %lx\n", i, status);
+    }
+    status = RtlDeregisterWaitEx(blocker, INVALID_HANDLE_VALUE);
+    ok(!status, "RtlDeregisterWaitEx failed with status %lx\n", status);
+
+    CloseHandle(expired_info.blocked);
+    CloseHandle(expired_info.unblock);
+    CloseHandle(expired_info.done);
+    CloseHandle(expired_info.unsignaled);
+    CloseHandle(expired_info.signaled);
+    CloseHandle(expired_info.semaphore);
+}
+
 static void CALLBACK simple_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
 {
     HANDLE semaphore = userdata;
@@ -2729,12 +2902,16 @@ START_TEST(threadpool)
         if (!init_threadpool()) return;
         if (!strcmp(argv[2], "close_groups_waits")) test_close_busy_groups(FALSE);
         else if (!strcmp(argv[2], "close_groups_timers")) test_close_busy_groups(TRUE);
+        else if (!strcmp(argv[2], "remove_next_wait")) test_remove_next_wait();
+        else if (!strcmp(argv[2], "replace_waits")) test_replace_waits();
         return;
     }
 
     test_RtlQueueWorkItem();
     test_RtlRegisterWait();
     test_removed_wait();
+    run_in_child_process("remove_next_wait");
+    run_in_child_process("replace_waits");
 
     if (!init_threadpool())
         return;
