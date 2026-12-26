@@ -1772,7 +1772,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 mouseMoveDeltaY -= y / scale;
             }
 
-            macdrv_send_mouse_input(macdrv_get_window_hwnd(targetWindow), flags, x, y, 0, time_ms, NULL);
+            macdrv_send_mouse_input(macdrv_get_window_hwnd(targetWindow), flags, x, y, 0, time_ms,
+                                    [anEvent wine_isPosted], NULL);
 
             lastTargetWindow = targetWindow;
         }
@@ -1926,7 +1927,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 }
 
                 macdrv_send_mouse_input(macdrv_get_window_hwnd(window), flags, floor(pt.x), floor(pt.y),
-                                        data, time_ms, NULL);
+                                        data, time_ms, false, NULL);
             }
         }
 
@@ -2104,11 +2105,13 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 if (y_scroll)
                     macdrv_send_mouse_input(macdrv_get_window_hwnd(window),
                                             MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE,
-                                            floor(pt.x), floor(pt.y), y_scroll, time_ms, NULL);
+                                            floor(pt.x), floor(pt.y), y_scroll, time_ms,
+                                            false, NULL);
                 if (x_scroll)
                     macdrv_send_mouse_input(macdrv_get_window_hwnd(window),
                                             MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE,
-                                            floor(pt.x), floor(pt.y), x_scroll, time_ms, NULL);
+                                            floor(pt.x), floor(pt.y), x_scroll, time_ms,
+                                            false, NULL);
 
                 // Since scroll wheel events deliver absolute cursor position, the
                 // accumulating delta from move events is invalidated.  Make sure next

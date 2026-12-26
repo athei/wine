@@ -31,6 +31,7 @@ enum {
 @interface NSEvent (WineExtensions)
     + (BOOL) wine_commandKeyDown;
     - (BOOL) wine_commandKeyDown;
+    - (BOOL) wine_isPosted;
 @end
 
 

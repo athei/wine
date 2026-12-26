@@ -50,7 +50,7 @@ static void configure_mouse(GCMouse *mouse)
         remainder_y -= raw.data[0].y;
 
         raw.count = 1;
-        macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
+        macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), false, &raw);
     }];
 
     [configured_mice addObject:mouse];

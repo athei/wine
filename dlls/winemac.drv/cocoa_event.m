@@ -64,6 +64,14 @@ static const OSType WineHotKeySignature = 'Wine';
         return wine_commandKeyDown([self modifierFlags]);
     }
 
+    /* Whether a process made the event, with CGEventPost() for example.  An
+       event from hardware has no source process, also after an event tap
+       changed it. */
+    - (BOOL) wine_isPosted
+    {
+        return CGEventGetIntegerValueField([self CGEvent], kCGEventSourceUnixProcessID) != 0;
+    }
+
 @end
 
 
