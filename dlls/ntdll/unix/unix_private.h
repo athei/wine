@@ -381,6 +381,7 @@ extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
 extern SIZE_T virtual_enter_foreign_call( void *addr, SIZE_T size, BOOL self, sigset_t *sigset );
 extern void virtual_leave_foreign_call( SIZE_T code_size, UINT id, void *addr, ULONG arg0, ULONG arg1, sigset_t *sigset );
+extern NTSTATUS virtual_query_foreign( const void *addr, MEMORY_BASIC_INFORMATION *info );
 extern SIZE_T virtual_get_writable_size( void *addr, SIZE_T size, BOOL *notify );
 extern void virtual_finish_foreign_write( void *addr, SIZE_T size );
 extern unsigned int virtual_locked_server_call( void *req_ptr );

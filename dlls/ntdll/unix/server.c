@@ -618,9 +618,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         result->type = call->type;
         addr = wine_server_get_ptr( call->virtual_query.addr );
         if ((ULONG_PTR)addr == call->virtual_query.addr)
-            result->virtual_query.status = NtQueryVirtualMemory( NtCurrentProcess(),
-                                                                 addr, MemoryBasicInformation, &info,
-                                                                 sizeof(info), NULL );
+            result->virtual_query.status = virtual_query_foreign( addr, &info );
         else
             result->virtual_query.status = STATUS_WORKING_SET_LIMIT_RANGE;
 

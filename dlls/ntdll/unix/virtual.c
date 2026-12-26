@@ -946,24 +946,37 @@ static BYTE get_host_page_vprot( const void *addr )
 
 
 /***********************************************************************
+ *           get_page_trap
+ *
+ * Return the access bits that a page had before an emulator write-protected it, 0 if it didn't.
+ */
+static BYTE get_page_trap( const void *addr )
+{
+#ifdef _WIN64
+    size_t idx = (size_t)addr >> page_shift;
+
+    if (!pages_trap || (idx >> pages_vprot_shift) >= pages_vprot_size) return 0;
+    if (!pages_trap[idx >> pages_vprot_shift]) return 0;
+    return pages_trap[idx >> pages_vprot_shift][idx & pages_vprot_mask];
+#else
+    return 0;
+#endif
+}
+
+
+/***********************************************************************
  *           get_host_page_trap
  *
- * Return the access bits that the pages making up the host page had before an emulator
- * write-protected them, 0 if it didn't.
+ * Return the union of the trap bytes of all the pages making up the host page.
  */
 static BYTE get_host_page_trap( const void *addr )
 {
-    BYTE vprot = 0;
-#ifdef _WIN64
-    size_t i, idx = (size_t)ROUND_ADDR( addr, host_page_mask ) >> page_shift;
-    const BYTE *ptr;
+    const char *page = ROUND_ADDR( addr, host_page_mask );
+    BYTE trap = 0;
+    size_t i;
 
-    if (!pages_trap || (idx >> pages_vprot_shift) >= pages_vprot_size) return 0;
-    if (!(ptr = pages_trap[idx >> pages_vprot_shift])) return 0;
-    ptr += idx & pages_vprot_mask;
-    for (i = 0; i < host_page_size / page_size; i++) vprot |= ptr[i];
-#endif
-    return vprot;
+    for (i = 0; i < host_page_size; i += page_size) trap |= get_page_trap( page + i );
+    return trap;
 }
 
 
@@ -2838,6 +2851,36 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
     else size = min( view->size - offset, max_size );
 
     return get_vprot_range_size( base, size, vprot_mask, vprot );
+}
+
+
+/***********************************************************************
+ *           get_program_region_size
+ *
+ * Get the size of the range starting at base whose pages have the same protection for the program, and
+ * the protections of the first page. The program can write a page that an emulator write-protected.
+ */
+static SIZE_T get_program_region_size( struct file_view *view, char *base, BYTE *vprot )
+{
+    static const BYTE mask = (BYTE)~(VPROT_WRITEWATCH | VPROT_EXECMODE);
+    char *page = base, *next, *end = (char *)view->base + view->size;
+    BYTE prot;
+
+    for ( ; page < end; page = next)
+    {
+        next = page + get_committed_size( view, page, end - page, &prot, mask );
+        if (page == base) *vprot = prot | get_page_trap( page );
+        if (next == page) break;
+        /* a trapped page is committed, and not writable */
+        if (!(prot & VPROT_COMMITTED) || (prot & (VPROT_WRITE | VPROT_WRITECOPY)))
+        {
+            if ((prot ^ *vprot) & mask) break;
+            continue;
+        }
+        for ( ; page < next; page += page_size)
+            if (((prot | get_page_trap( page )) ^ *vprot) & mask) return page - base;
+    }
+    return page - base;
 }
 
 
@@ -6488,7 +6531,9 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         /* Make sure all the pages are committed */
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
-            old = get_win32_prot( vprot, view->protect );
+            /* Another process may give the pages this protection back, so it has to be the one the program
+             * gave them, not that of a trap. The emulator lifts its traps before the program's own calls. */
+            old = get_win32_prot( vprot | get_page_trap( base ), view->protect );
             status = set_protection( view, base, size, new_prot,
                                      (new_prot & PAGE_WINE_TRAP_WRITES) && get_cross_process_work_list() );
         }
@@ -6640,7 +6685,9 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
 }
 
 
-static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *ret )
+/* foreign is set for the query of another process, which gets the protection that the program gave the
+ * pages. A query of this process gets that of an emulator's write traps, and the emulator replaces it. */
+static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *ret, BOOL foreign )
 {
     MEMORY_BASIC_INFORMATION buffer, *info = &buffer;
     char *base, *alloc_base, *alloc_end;
@@ -6688,7 +6735,9 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
         BYTE vprot;
 
         info->AllocationBase = alloc_base;
-        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, (BYTE)~(VPROT_WRITEWATCH | VPROT_EXECMODE) );
+        if (foreign) info->RegionSize = get_program_region_size( view, base, &vprot );
+        else info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot,
+                                                    (BYTE)~(VPROT_WRITEWATCH | VPROT_EXECMODE) );
         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
@@ -6701,6 +6750,17 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
     *ret = buffer;
     return STATUS_SUCCESS;
 }
+
+/***********************************************************************
+ *           virtual_query_foreign
+ *
+ * NtQueryVirtualMemory( MemoryBasicInformation ) of another process.
+ */
+NTSTATUS virtual_query_foreign( const void *addr, MEMORY_BASIC_INFORMATION *info )
+{
+    return fill_basic_memory_info( addr, info, TRUE );
+}
+
 
 /* get basic information about a memory block */
 static unsigned int get_basic_memory_info( HANDLE process, LPCVOID addr,
@@ -6743,7 +6803,7 @@ static unsigned int get_basic_memory_info( HANDLE process, LPCVOID addr,
         return result.virtual_query.status;
     }
 
-    if ((status = fill_basic_memory_info( addr, info ))) return status;
+    if ((status = fill_basic_memory_info( addr, info, FALSE ))) return status;
 
     if (res_len) *res_len = sizeof(*info);
     return STATUS_SUCCESS;
