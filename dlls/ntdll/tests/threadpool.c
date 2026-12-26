@@ -2586,8 +2586,152 @@ static void test_tp_wait_early_closure(void)
     CloseHandle(semaphore);
 }
 
+static LONG stop_busy;
+
+static void CALLBACK busy_wait_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_WAIT *wait, TP_WAIT_RESULT result)
+{
+    if (!ReadAcquire(&stop_busy)) pTpSetWait(wait, userdata, NULL);
+}
+
+static void CALLBACK busy_timer_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_TIMER *timer)
+{
+    LARGE_INTEGER due;
+
+    due.QuadPart = -1;
+    if (!ReadAcquire(&stop_busy)) pTpSetTimer(timer, &due, 0, 0);
+}
+
+static void CALLBACK empty_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
+{
+}
+
+/* Closes groups whose callbacks are just finishing, while the thread of the waits or of the timers
+ * submits callbacks to the same pool. */
+static void test_close_busy_groups(BOOL timers)
+{
+    TP_CALLBACK_ENVIRON environment;
+    HANDLE unsignaled, signaled;
+    TP_CLEANUP_GROUP *group;
+    TP_TIMER *busy_timers[4], *timer;
+    TP_WAIT *busy_waits[4], *wait;
+    LARGE_INTEGER due;
+    NTSTATUS status;
+    unsigned int i, j;
+    DWORD start;
+
+    unsignaled = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(unsignaled != NULL, "failed to create event\n");
+    signaled = CreateEventW(NULL, TRUE, TRUE, NULL);
+    ok(signaled != NULL, "failed to create event\n");
+
+    for (i = 0; i < ARRAY_SIZE(busy_waits); i++)
+    {
+        if (timers)
+        {
+            status = pTpAllocTimer(&busy_timers[i], busy_timer_cb, NULL, NULL);
+            ok(!status, "TpAllocTimer failed with status %lx\n", status);
+            due.QuadPart = -1;
+            pTpSetTimer(busy_timers[i], &due, 0, 0);
+        }
+        else
+        {
+            status = pTpAllocWait(&busy_waits[i], busy_wait_cb, signaled, NULL);
+            ok(!status, "TpAllocWait failed with status %lx\n", status);
+            pTpSetWait(busy_waits[i], signaled, NULL);
+        }
+    }
+
+    start = GetTickCount();
+    for (i = 0; i < 5000 && GetTickCount() - start < 2000; i++)
+    {
+        status = pTpAllocCleanupGroup(&group);
+        ok(!status, "TpAllocCleanupGroup failed with status %lx\n", status);
+        memset(&environment, 0, sizeof(environment));
+        environment.Version = 1;
+        environment.CleanupGroup = group;
+
+        for (j = 0; j < 20; j++)
+        {
+            if (timers)
+            {
+                status = pTpAllocTimer(&timer, unexpected_timer_cb, NULL, &environment);
+                ok(!status, "TpAllocTimer failed with status %lx\n", status);
+                due.QuadPart = (ULONGLONG)100000 * -10000;
+                pTpSetTimer(timer, &due, 0, 0);
+            }
+            else
+            {
+                status = pTpAllocWait(&wait, unexpected_wait_cb, NULL, &environment);
+                ok(!status, "TpAllocWait failed with status %lx\n", status);
+                pTpSetWait(wait, unsignaled, NULL);
+            }
+        }
+        for (j = 0; j < 8; j++)
+        {
+            status = pTpSimpleTryPost(empty_cb, NULL, &environment);
+            ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+        }
+
+        pTpReleaseCleanupGroupMembers(group, FALSE, NULL);
+        pTpReleaseCleanupGroup(group);
+    }
+
+    /* After the first wait no callback is left that did not see the flag. */
+    WriteRelease(&stop_busy, TRUE);
+    for (i = 0; i < ARRAY_SIZE(busy_waits); i++)
+    {
+        if (timers)
+        {
+            pTpWaitForTimer(busy_timers[i], FALSE);
+            pTpSetTimer(busy_timers[i], NULL, 0, 0);
+            pTpWaitForTimer(busy_timers[i], FALSE);
+            pTpReleaseTimer(busy_timers[i]);
+        }
+        else
+        {
+            pTpWaitForWait(busy_waits[i], FALSE);
+            pTpSetWait(busy_waits[i], NULL, NULL);
+            pTpWaitForWait(busy_waits[i], FALSE);
+            pTpReleaseWait(busy_waits[i]);
+        }
+    }
+    CloseHandle(signaled);
+    CloseHandle(unsignaled);
+}
+
+/* for tests that would hang or end the process when they fail */
+static void run_in_child_process(const char *name)
+{
+    STARTUPINFOA startup = {.cb = sizeof(startup)};
+    char cmdline[MAX_PATH + 40], **argv;
+    PROCESS_INFORMATION process;
+    DWORD result;
+    BOOL ret;
+
+    winetest_get_mainargs(&argv);
+    sprintf(cmdline, "\"%s\" threadpool %s", argv[0], name);
+    ret = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process);
+    ok(ret, "CreateProcess failed with %lu\n", GetLastError());
+    if (!ret) return;
+
+    result = WaitForSingleObject(process.hProcess, 20000);
+    ok(result == WAIT_OBJECT_0, "%s: WaitForSingleObject returned %lu\n", name, result);
+    if (result != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 1);
+    wait_child_process(&process);
+}
+
 START_TEST(threadpool)
 {
+    char **argv;
+
+    if (winetest_get_mainargs(&argv) > 2)
+    {
+        if (!init_threadpool()) return;
+        if (!strcmp(argv[2], "close_groups_waits")) test_close_busy_groups(FALSE);
+        else if (!strcmp(argv[2], "close_groups_timers")) test_close_busy_groups(TRUE);
+        return;
+    }
+
     test_RtlQueueWorkItem();
     test_RtlRegisterWait();
     test_removed_wait();
@@ -2609,4 +2753,6 @@ START_TEST(threadpool)
     test_tp_io();
     test_kernel32_tp_io();
     test_tp_wait_early_closure();
+    run_in_child_process("close_groups_waits");
+    run_in_child_process("close_groups_timers");
 }

@@ -98,6 +98,9 @@ struct timer_queue
 #define THREADPOOL_WORKER_TIMEOUT 60000
 #define MAXIMUM_WAITQUEUE_OBJECTS (MAXIMUM_WAIT_OBJECTS - 1)
 
+/* Lock order: timerqueue.cs, waitqueue.cs or ioqueue.cs (never two of them), then the .cs of a
+ * pool, then the .cs of a group. A thread that holds the .cs of a group takes no other of them. */
+
 /* internal threadpool representation */
 struct threadpool
 {
@@ -2890,7 +2893,7 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
 
     RtlEnterCriticalSection( &this->cs );
 
-    /* Unset group, increase references, and mark objects for shutdown */
+    /* Unset group and increase references */
     LIST_FOR_EACH_ENTRY_SAFE( object, next, &this->members, struct threadpool_object, group_entry )
     {
         assert( object->group == this );
@@ -2907,7 +2910,6 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
         }
 
         object->is_group_member = FALSE;
-        tp_object_prepare_shutdown( object );
     }
 
     /* Move members to a new temporary list */
@@ -2915,6 +2917,12 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
     list_move_tail( &members, &this->members );
 
     RtlLeaveCriticalSection( &this->cs );
+
+    /* This takes the locks of the queues, which come before the lock of the group. */
+    LIST_FOR_EACH_ENTRY( object, &members, struct threadpool_object, group_entry )
+    {
+        tp_object_prepare_shutdown( object );
+    }
 
     /* Cancel pending callbacks if requested */
     if (cancel_pending)
