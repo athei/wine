@@ -5479,6 +5479,70 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
 
 
 /***********************************************************************
+ *           virtual_get_writable_size
+ *
+ * Return the size of the memory from addr on that the program can write, whatever the host protection
+ * is: a write watch, an emulator's write trap or W^X can keep the host from writing to it. *notify is
+ * set when virtual_finish_foreign_write() has to follow the write: a page is under one of the first two,
+ * or can be by the time of the write, as it is in a write watch view or the process has an emulator. For
+ * another process that is about to write there, so nothing is changed: a page marked as written now could
+ * be reset before the write.
+ */
+SIZE_T virtual_get_writable_size( void *addr, SIZE_T size, BOOL *notify )
+{
+    char *start = addr, *end = start + size, *page = ROUND_ADDR( addr, host_page_mask );
+    sigset_t sigset;
+
+    *notify = get_cross_process_work_list() != NULL;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for ( ; page < end; page += host_page_size)
+    {
+        BYTE vprot = get_host_page_vprot( page ), trap = get_host_page_trap( page );
+
+        if (!(get_unix_prot( (vprot | trap) & ~(VPROT_WRITEWATCH | VPROT_EXECMODE) ) & PROT_WRITE)) break;
+        if (!*notify) *notify = trap || is_write_watch_range( page, 1 );
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return page <= start ? 0 : min( page, end ) - start;
+}
+
+
+/***********************************************************************
+ *           virtual_finish_foreign_write
+ *
+ * Do what the faults of a write would have done, after another process has written to a range through
+ * the host protection. The pages can have changed since, only those that still are watched or trapped
+ * matter. Outside of write watch views VPROT_WRITEWATCH makes writes to code raise exceptions, and stays.
+ */
+void virtual_finish_foreign_write( void *addr, SIZE_T size )
+{
+    char *start = NULL, *page = ROUND_ADDR( addr, page_mask );
+    char *end = page + ROUND_SIZE( addr, size, page_mask );
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for ( ; !use_kernel_writewatch && page < end; page += page_size)
+    {
+        BYTE vprot = get_page_vprot( page );
+
+        if ((vprot & VPROT_COMMITTED) && (vprot & VPROT_WRITEWATCH) && is_write_watch_range( page, page_size ))
+        {
+            set_page_vprot_bits( page, page_size, 0, VPROT_WRITEWATCH );
+            if (!start) start = page;
+        }
+        else if (start)
+        {
+            mprotect_range( start, page - start, 0, 0 );
+            start = NULL;
+        }
+    }
+    if (start) mprotect_range( start, end - start, 0, 0 );
+    queue_trapped_writes( addr, size );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+
+/***********************************************************************
  *           kernel_write_may_fail
  *
  * Whether the kernel may not be able to write to a range that the application can write to: a page in it
@@ -7744,15 +7808,15 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 
 
 static unsigned int server_write_memory( HANDLE process, void *addr, const void *buffer, SIZE_T *size,
-                                         BOOL exec_write )
+                                         BOOL force )
 {
     unsigned int status;
 
     SERVER_START_REQ( write_process_memory )
     {
-        req->handle     = wine_server_obj_handle( process );
-        req->addr       = wine_server_client_ptr( addr );
-        req->exec_write = exec_write;
+        req->handle = wine_server_obj_handle( process );
+        req->addr   = wine_server_client_ptr( addr );
+        req->force  = force;
         wine_server_add_data( req, buffer, *size );
         status = wine_server_call( req );
         *size = reply->written;
@@ -7796,38 +7860,38 @@ static unsigned int retry_own_write( HANDLE process, void *addr, const void *buf
 
 
 /***********************************************************************
- *           retry_exec_write
+ *           retry_foreign_write
  *
- * The same for another process. Only that process knows whether a page without host write access
- * is exec+write or read-only, so query it, and have the server write exec+write pages through the
- * host protection. The server does that with the process suspended, so no thread can flip a page
- * back before the write.
+ * The same for another process. Only that process knows whether the program can write a page without
+ * host write access, so ask it, and have the server write such pages through the host protection. The
+ * server does that with the process suspended, so no thread can flip a page back before the write.
+ * The write takes no fault, so the process is told which pages it has to count as written in a write
+ * watch, and which code its emulator has to drop. It may be gone by then, which is no error.
  */
-static unsigned int retry_exec_write( HANDLE process, char *addr, const char *buffer, SIZE_T *size )
+static unsigned int retry_foreign_write( HANDLE process, void *addr, const void *buffer, SIZE_T *size )
 {
-    unsigned int status = STATUS_PARTIAL_COPY;
-    MEMORY_BASIC_INFORMATION info;
-    SIZE_T len, done;
-    ULONG prot;
+    SIZE_T total = *size;
+    unsigned int status;
+    union apc_call call;
+    union apc_result result;
 
-    for (done = 0; done < *size; done += len)
+    *size = 0;
+    memset( &call, 0, sizeof(call) );
+    call.virtual_write.type = APC_VIRTUAL_WRITE;
+    call.virtual_write.addr = wine_server_client_ptr( addr );
+    call.virtual_write.size = total;
+    if (server_queue_process_apc( process, &call, &result )) return STATUS_PARTIAL_COPY;
+    if (result.virtual_write.status || !result.virtual_write.size) return STATUS_PARTIAL_COPY;
+
+    *size = result.virtual_write.size;
+    status = server_write_memory( process, addr, buffer, size, TRUE );
+    if (*size && result.virtual_write.notify)
     {
-        if (NtQueryVirtualMemory( process, addr + done, MemoryBasicInformation, &info, sizeof(info), NULL ))
-        {
-            status = STATUS_PARTIAL_COPY;
-            break;
-        }
-        len = min( *size - done, info.RegionSize - (addr + done - (char *)info.BaseAddress) );
-        prot = info.Protect & ~(PAGE_NOCACHE | PAGE_WRITECOMBINE);  /* a guard page keeps failing */
-        status = server_write_memory( process, addr + done, buffer + done, &len,
-                                      prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY );
-        if (status)
-        {
-            done += len;
-            break;
-        }
+        call.virtual_write.written = 1;
+        call.virtual_write.size = *size;
+        server_queue_process_apc( process, &call, &result );
     }
-    *size = done;
+    if (!status && *size < total) status = STATUS_PARTIAL_COPY;
     return status;
 }
 #endif
@@ -7867,7 +7931,7 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
             if (process == NtCurrentProcess() || !NtCompareObjects( process, NtCurrentProcess() ))
                 status = retry_own_write( process, (char *)addr + done, (const char *)buffer + done, &size );
             else
-                status = retry_exec_write( process, (char *)addr + done, (const char *)buffer + done, &size );
+                status = retry_foreign_write( process, (char *)addr + done, (const char *)buffer + done, &size );
             size += done;
         }
         free( copy );

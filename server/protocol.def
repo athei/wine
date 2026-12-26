@@ -511,6 +511,7 @@ enum apc_type
     APC_VIRTUAL_FLUSH,
     APC_VIRTUAL_LOCK,
     APC_VIRTUAL_UNLOCK,
+    APC_VIRTUAL_WRITE,
     APC_MAP_VIEW,
     APC_MAP_VIEW_EX,
     APC_UNMAP_VIEW,
@@ -603,6 +604,13 @@ union apc_call
         client_ptr_t     addr;      /* requested address */
         mem_size_t       size;      /* requested size */
     } virtual_unlock;
+    struct
+    {
+        enum apc_type    type;      /* APC_VIRTUAL_WRITE */
+        int              written;   /* 0 before a write_process_memory with force set, 1 after it */
+        client_ptr_t     addr;      /* requested address */
+        mem_size_t       size;      /* requested size, or written size */
+    } virtual_write;
     struct
     {
         enum apc_type    type;         /* APC_MAP_VIEW */
@@ -726,6 +734,13 @@ union apc_result
         client_ptr_t     addr;      /* resulting address */
         mem_size_t       size;      /* resulting size */
     } virtual_unlock;
+    struct
+    {
+        enum apc_type    type;      /* APC_VIRTUAL_WRITE */
+        unsigned int     status;    /* status returned by call */
+        mem_size_t       size;      /* size from the address on that the program can write */
+        int              notify;    /* the process has to be told what was written */
+    } virtual_write;
     struct
     {
         enum apc_type    type;      /* APC_MAP_VIEW */
@@ -2128,7 +2143,7 @@ struct process_info
 @REQ(write_process_memory)
     obj_handle_t handle;       /* process handle */
     client_ptr_t addr;         /* addr to write to */
-    int          exec_write;   /* the pages are exec+write, whatever the host's protection is */
+    int          force;        /* the program can write the pages, whatever the host's protection is */
     VARARG(data,bytes);        /* data to write */
 @REPLY
     data_size_t written;       /* number of bytes written */

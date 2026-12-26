@@ -561,7 +561,7 @@ static void flush_instruction_cache( mach_port_t process_port, mach_vm_address_t
 
 /* write data to a process memory space */
 int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
-                          int exec_write, data_size_t *written )
+                          int force, data_size_t *written )
 {
     kern_return_t ret;
     mach_port_t process_port = process->process_port;
@@ -630,7 +630,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
          * protection here.
          * A native ARM64 process does so itself, and the client has asked it.
          */
-        if (!exec_write && !is_rosetta() && !(info.protection & VM_PROT_WRITE))
+        if (!force && !is_rosetta() && !(info.protection & VM_PROT_WRITE))
         {
             partial = 1;
             goto out;
@@ -658,7 +658,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
             }
 
             /* FIXME: See the above Rosetta remark. */
-            if (!exec_write && !is_rosetta() && !(info.protection & VM_PROT_WRITE))
+            if (!force && !is_rosetta() && !(info.protection & VM_PROT_WRITE))
             {
                 partial = 1;
                 break;

@@ -1850,7 +1850,7 @@ DECL_HANDLER(write_process_memory)
     {
         data_size_t len = get_req_data_size();
         reply->written = 0;
-        if (len) write_process_memory( process, req->addr, len, get_req_data(), req->exec_write,
+        if (len) write_process_memory( process, req->addr, len, get_req_data(), req->force,
                                        &reply->written );
         release_object( process );
     }

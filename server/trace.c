@@ -295,6 +295,11 @@ static void dump_apc_call( const char *prefix, const union apc_call *call )
         dump_uint64( "APC_VIRTUAL_UNLOCK,addr=", &call->virtual_unlock.addr );
         dump_uint64( ",size=", &call->virtual_unlock.size );
         break;
+    case APC_VIRTUAL_WRITE:
+        dump_uint64( "APC_VIRTUAL_WRITE,addr=", &call->virtual_write.addr );
+        dump_uint64( ",size=", &call->virtual_write.size );
+        fprintf( stderr, ",written=%d", call->virtual_write.written );
+        break;
     case APC_MAP_VIEW:
         fprintf( stderr, "APC_MAP_VIEW,handle=%04x", call->map_view.handle );
         dump_uint64( ",addr=", &call->map_view.addr );
@@ -393,6 +398,12 @@ static void dump_apc_result( const char *prefix, const union apc_result *result 
                  get_status_name( result->virtual_unlock.status ));
         dump_uint64( ",addr=", &result->virtual_unlock.addr );
         dump_uint64( ",size=", &result->virtual_unlock.size );
+        break;
+    case APC_VIRTUAL_WRITE:
+        fprintf( stderr, "APC_VIRTUAL_WRITE,status=%s",
+                 get_status_name( result->virtual_write.status ));
+        dump_uint64( ",size=", &result->virtual_write.size );
+        fprintf( stderr, ",notify=%d", result->virtual_write.notify );
         break;
     case APC_MAP_VIEW:
         fprintf( stderr, "APC_MAP_VIEW,status=%s",

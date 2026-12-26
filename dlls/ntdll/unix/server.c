@@ -675,6 +675,21 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         }
         else result->virtual_unlock.status = STATUS_INVALID_PARAMETER;
         break;
+    case APC_VIRTUAL_WRITE:
+        result->type = call->type;
+        addr = wine_server_get_ptr( call->virtual_write.addr );
+        size = call->virtual_write.size;
+        if ((ULONG_PTR)addr != call->virtual_write.addr || size != call->virtual_write.size)
+            result->virtual_write.status = STATUS_INVALID_PARAMETER;
+        else if (call->virtual_write.written)
+            virtual_finish_foreign_write( addr, size );
+        else
+        {
+            BOOL notify;
+            result->virtual_write.size = virtual_get_writable_size( addr, size, &notify );
+            result->virtual_write.notify = notify;
+        }
+        break;
     case APC_MAP_VIEW:
         result->type = call->type;
         addr = wine_server_get_ptr( call->map_view.addr );

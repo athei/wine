@@ -495,6 +495,7 @@ enum apc_type
     APC_VIRTUAL_FLUSH,
     APC_VIRTUAL_LOCK,
     APC_VIRTUAL_UNLOCK,
+    APC_VIRTUAL_WRITE,
     APC_MAP_VIEW,
     APC_MAP_VIEW_EX,
     APC_UNMAP_VIEW,
@@ -587,6 +588,13 @@ union apc_call
         client_ptr_t     addr;
         mem_size_t       size;
     } virtual_unlock;
+    struct
+    {
+        enum apc_type    type;
+        int              written;
+        client_ptr_t     addr;
+        mem_size_t       size;
+    } virtual_write;
     struct
     {
         enum apc_type    type;
@@ -710,6 +718,13 @@ union apc_result
         client_ptr_t     addr;
         mem_size_t       size;
     } virtual_unlock;
+    struct
+    {
+        enum apc_type    type;
+        unsigned int     status;
+        mem_size_t       size;
+        int              notify;
+    } virtual_write;
     struct
     {
         enum apc_type    type;
@@ -2664,7 +2679,7 @@ struct write_process_memory_request
     struct request_header __header;
     obj_handle_t handle;
     client_ptr_t addr;
-    int          exec_write;
+    int          force;
     /* VARARG(data,bytes); */
     char __pad_28[4];
 };
@@ -7280,6 +7295,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 1001
+#define SERVER_PROTOCOL_VERSION 1002
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
