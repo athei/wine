@@ -98,8 +98,9 @@ struct timer_queue
 #define THREADPOOL_WORKER_TIMEOUT 60000
 #define MAXIMUM_WAITQUEUE_OBJECTS (MAXIMUM_WAIT_OBJECTS - 1)
 
-/* Lock order: timerqueue.cs, waitqueue.cs or ioqueue.cs (never two of them), then the .cs of a
- * pool, then the .cs of a group. A thread that holds the .cs of a group takes no other of them. */
+/* Lock order: the loader lock, as a DllMain can call any function here, then timerqueue.cs,
+ * waitqueue.cs or ioqueue.cs (never two of them), then the .cs of a pool, then the .cs of a group.
+ * A thread that holds the .cs of a group takes no other of them. */
 
 /* internal threadpool representation */
 struct threadpool
@@ -378,7 +379,8 @@ static void CALLBACK threadpool_worker_proc( void *param );
 static void tp_object_submit( struct threadpool_object *object, BOOL signaled );
 static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread );
 static void tp_object_prepare_shutdown( struct threadpool_object *object );
-static BOOL tp_object_release( struct threadpool_object *object );
+static void tp_object_release( struct threadpool_object *object );
+static void tp_object_release_locked( struct threadpool_object *object, CRITICAL_SECTION *cs );
 static struct threadpool *default_threadpool = NULL;
 
 static BOOL array_reserve(void **elements, unsigned int *capacity, unsigned int count, unsigned int size)
@@ -1392,7 +1394,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
             RtlEnterCriticalSection( &wait->pool->cs );
             tp_object_execute( wait, TRUE );
             RtlLeaveCriticalSection( &wait->pool->cs );
-            tp_object_release( wait );
+            tp_object_release_locked( wait, &waitqueue.cs );
         }
 
         /* The lock is held from here on, so the handles match the list. An expired wait object that
@@ -1475,7 +1477,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
             {
                 wait = objects[--num_handles];
                 assert( wait->type == TP_OBJECT_TYPE_WAIT );
-                tp_object_release( wait );
+                tp_object_release_locked( wait, &waitqueue.cs );
             }
         }
 
@@ -1689,7 +1691,7 @@ static void CALLBACK ioqueue_thread_proc( void *param )
             --ioqueue.objcount;
             TRACE( "Releasing io %p.\n", io );
             io->shutdown = TRUE;
-            tp_object_release( io );
+            tp_object_release_locked( io, &ioqueue.cs );
         }
         else if (io)
         {
@@ -2247,14 +2249,17 @@ static void tp_wait_close_duped_handle( struct threadpool_object *wait )
 }
 
 /***********************************************************************
- *           tp_object_release    (internal)
+ *           tp_object_unref    (internal)
  *
- * Releases a reference to a threadpool object.
+ * Releases a reference to a threadpool object. Returns the library that
+ * the caller has to unload, without a lock held, or NULL.
  */
-static BOOL tp_object_release( struct threadpool_object *object )
+static HMODULE tp_object_unref( struct threadpool_object *object )
 {
+    HMODULE library;
+
     if (InterlockedDecrement( &object->refcount ))
-        return FALSE;
+        return NULL;
 
     TRACE( "destroying object %p of type %u\n", object, object->type );
 
@@ -2284,14 +2289,41 @@ static BOOL tp_object_release( struct threadpool_object *object )
 
     tp_threadpool_unlock( object->pool );
 
-    if (object->race_dll)
-        LdrUnloadDll( object->race_dll );
-
     if (object->completed_event && object->completed_event != INVALID_HANDLE_VALUE)
         NtSetEvent( object->completed_event, NULL );
 
+    library = object->race_dll;
     RtlFreeHeap( GetProcessHeap(), 0, object );
-    return TRUE;
+    return library;
+}
+
+/***********************************************************************
+ *           tp_object_release    (internal)
+ *
+ * Releases a reference to a threadpool object. The caller must not hold a
+ * lock.
+ */
+static void tp_object_release( struct threadpool_object *object )
+{
+    HMODULE library = tp_object_unref( object );
+
+    if (library) LdrUnloadDll( library );
+}
+
+/***********************************************************************
+ *           tp_object_release_locked    (internal)
+ *
+ * Releases a reference to a threadpool object with cs held, and no other
+ * lock. cs is left while a library is unloaded.
+ */
+static void tp_object_release_locked( struct threadpool_object *object, CRITICAL_SECTION *cs )
+{
+    HMODULE library = tp_object_unref( object );
+
+    if (!library) return;
+    RtlLeaveCriticalSection( cs );
+    LdrUnloadDll( library );
+    RtlEnterCriticalSection( cs );
 }
 
 static struct list *threadpool_get_next_item( const struct threadpool *pool )
@@ -2498,7 +2530,7 @@ static void CALLBACK threadpool_worker_proc( void *param )
             assert(pool->num_busy_workers);
             pool->num_busy_workers--;
 
-            tp_object_release( object );
+            tp_object_release_locked( object, &pool->cs );
         }
 
         /* Shutdown worker thread if requested. */
