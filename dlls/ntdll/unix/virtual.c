@@ -236,6 +236,11 @@ static BYTE **pages_trap;
 static BYTE *pages_vprot;
 #endif
 
+/* The last view another process unmapped that the emulator may have code from, until something new is
+ * mapped there, see remember_unmapped_code() */
+static char *unmapped_code;
+static size_t unmapped_code_size;
+
 static int use_kernel_writewatch;
 #ifdef USE_UFFD_WRITEWATCH
 static int uffd_fd, pagemap_fd;
@@ -1824,6 +1829,23 @@ static void register_view( struct file_view *view )
 }
 
 
+static void queue_emulator_work( UINT id, void *addr, size_t size, ULONG arg0, ULONG arg1 );
+
+/***********************************************************************
+ *           queue_unmapped_code
+ *
+ * Tell the emulator that the remembered view is gone if the range, which gets new memory, overlaps it.
+ * virtual_mutex must be held by caller.
+ */
+static void queue_unmapped_code( char *base, size_t size )
+{
+    if (!unmapped_code_size) return;
+    if (base >= unmapped_code + unmapped_code_size || unmapped_code >= base + size) return;
+    queue_emulator_work( CrossProcessPostVirtualFree, unmapped_code, unmapped_code_size, MEM_RELEASE, 0 );
+    unmapped_code_size = 0;
+}
+
+
 /***********************************************************************
  *           create_view
  *
@@ -1835,6 +1857,8 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
 
     assert( !((UINT_PTR)base & host_page_mask) );
     assert( !(size & page_mask) );
+
+    queue_unmapped_code( base, size );
 
     /* Check for overlapping views. This can happen if the previous view
      * was a system view that got unmapped behind our back. In that case
@@ -2670,6 +2694,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 
         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
 
+        queue_unmapped_code( base, size );
         if (vprot & VPROT_COMMITTED)
         {
             if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
@@ -6132,6 +6157,33 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 
 
 /***********************************************************************
+ *           may_have_emulator_code
+ *
+ * Whether the emulator may have compiled code from the pages of a range, which has to be in one view.
+ * virtual_mutex must be held by caller.
+ *
+ * Only pages that are executable and not writable count. Of a writable page, the emulator either traps
+ * the writes, which leaves it like that, or checks the code before each run. FEX does neither once it has
+ * given up its traps for Mono, and a call on such pages is missed here.
+ */
+static BOOL may_have_emulator_code( char *page, char *end )
+{
+    SIZE_T count;
+    BYTE vprot;
+
+    if (!get_cross_process_work_list()) return FALSE;
+    for ( ; page < end; page += count)
+    {
+        count = get_vprot_range_size( page, end - page, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE |
+                                      VPROT_WRITECOPY | VPROT_EXEC, &vprot );
+        if (!(vprot & VPROT_COMMITTED) || (vprot & (VPROT_WRITE | VPROT_WRITECOPY))) continue;
+        if ((vprot & VPROT_EXEC) || ((vprot & VPROT_READ) && needs_force_exec( page ))) return TRUE;
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
  *           virtual_enter_foreign_call
  *
  * Called before a memory call through a process handle, holds the lock of the memory calls until
@@ -6139,33 +6191,19 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
  * the pages, so the emulator has to get that from here if it may have compiled code from them. Returns
  * the size of the range then, 0 if there is nothing to tell. self is set when this process has made the
  * call itself, and has told its emulator.
- *
- * Only pages that are executable and not writable count. Of a writable page, the emulator either traps
- * the writes, which leaves it like that, or checks the code before each run. FEX does neither once it has
- * given up its traps for Mono, and a call on such pages is missed here.
  */
 SIZE_T virtual_enter_foreign_call( void *addr, SIZE_T size, BOOL self, sigset_t *sigset )
 {
-    char *page, *end, *base = ROUND_ADDR( addr, page_mask );
+    char *end, *base = ROUND_ADDR( addr, page_mask );
     struct file_view *view;
-    SIZE_T count;
-    BYTE vprot;
 
     server_enter_uninterrupted_section( &virtual_mutex, sigset );
 
-    if (self || !get_cross_process_work_list() || !(view = find_view( base, 0 ))) return 0;
+    if (self || !(view = find_view( base, 0 ))) return 0;
     end = (char *)view->base + view->size;
     if (size) size = ROUND_SIZE( addr, size, page_mask );
     if (size && size < end - base) end = base + size;
-
-    for (page = base; page < end; page += count)
-    {
-        count = get_vprot_range_size( page, end - page, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE |
-                                      VPROT_WRITECOPY | VPROT_EXEC, &vprot );
-        if (!(vprot & VPROT_COMMITTED) || (vprot & (VPROT_WRITE | VPROT_WRITECOPY))) continue;
-        if ((vprot & VPROT_EXEC) || ((vprot & VPROT_READ) && needs_force_exec( page ))) return end - base;
-    }
-    return 0;
+    return may_have_emulator_code( base, end ) ? end - base : 0;
 }
 
 
@@ -7537,13 +7575,32 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
 
 
 /***********************************************************************
- *             free_section_view
+ *             remember_unmapped_code
  *
- * Free the memory of a section view, or turn it into a placeholder.
+ * Another process unmaps the view. On Windows that puts nothing on the work list, which programs can
+ * see, so the emulator is told once something new is mapped there, or another view is remembered.
  * virtual_mutex must be held by caller.
  */
-static void free_section_view( struct file_view *view, ULONG flags )
+static void remember_unmapped_code( struct file_view *view )
 {
+    char *base = view->base;
+
+    if (!may_have_emulator_code( base, base + view->size )) return;
+    queue_unmapped_code( unmapped_code, unmapped_code_size );
+    unmapped_code = base;
+    unmapped_code_size = view->size;
+}
+
+
+/***********************************************************************
+ *             free_section_view
+ *
+ * Free the memory of a section view, or turn it into a placeholder. foreign is set when another process
+ * unmaps it. virtual_mutex must be held by caller.
+ */
+static void free_section_view( struct file_view *view, ULONG flags, BOOL foreign )
+{
+    if (foreign) remember_unmapped_code( view );
     if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
     else delete_view( view );
 }
@@ -7552,9 +7609,9 @@ static void free_section_view( struct file_view *view, ULONG flags )
 /***********************************************************************
  *             unmap_view_of_section
  *
- * NtUnmapViewOfSection[Ex] implementation.
+ * NtUnmapViewOfSection[Ex] implementation. foreign is set when another process makes the call.
  */
-static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
+NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags, BOOL foreign )
 {
     struct builtin_module *released = NULL;
     struct file_view *view;
@@ -7603,7 +7660,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
      * that nothing writes it, see get_shared_write(), so no thread may write this one then. */
     base = view->base;
     image = !!(view->protect & SEC_IMAGE);
-    if (!image) free_section_view( view, flags );
+    if (!image) free_section_view( view, flags, foreign );
 
     SERVER_START_REQ( unmap_view )
     {
@@ -7615,7 +7672,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     else if (image)
     {
         released = release_builtin_module( base );
-        free_section_view( view, flags );
+        free_section_view( view, flags, foreign );
     }
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -7630,7 +7687,7 @@ done:
  */
 NTSTATUS WINAPI NtUnmapViewOfSection( HANDLE process, PVOID addr )
 {
-    return unmap_view_of_section( process, addr, 0 );
+    return unmap_view_of_section( process, addr, 0, FALSE );
 }
 
 /***********************************************************************
@@ -7647,7 +7704,7 @@ NTSTATUS WINAPI NtUnmapViewOfSectionEx( HANDLE process, PVOID addr, ULONG flags 
         return STATUS_INVALID_PARAMETER;
     }
     if (flags & MEM_UNMAP_WITH_TRANSIENT_BOOST) FIXME( "Ignoring MEM_UNMAP_WITH_TRANSIENT_BOOST.\n" );
-    return unmap_view_of_section( process, addr, flags );
+    return unmap_view_of_section( process, addr, flags, FALSE );
 }
 
 /******************************************************************************

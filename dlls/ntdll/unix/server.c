@@ -780,7 +780,8 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         result->type = call->type;
         addr = wine_server_get_ptr( call->unmap_view.addr );
         if ((ULONG_PTR)addr == call->unmap_view.addr)
-            result->unmap_view.status = NtUnmapViewOfSectionEx( NtCurrentProcess(), addr, call->unmap_view.flags );
+            result->unmap_view.status = unmap_view_of_section( NtCurrentProcess(), addr,
+                                                               call->unmap_view.flags, !self );
         else
             result->unmap_view.status = STATUS_INVALID_PARAMETER;
         break;
