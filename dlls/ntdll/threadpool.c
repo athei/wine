@@ -3070,8 +3070,9 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
 
         if (!released)
         {
-            /* Execute group cancellation callback if defined, and if this was actually a group cancel. */
-            if (cancel_pending && object->group_cancel_callback)
+            /* The group cancellation callback runs for each object that is released here, also when no
+             * callback was cancelled. */
+            if (object->group_cancel_callback)
             {
                 TRACE( "executing group cancel callback %p(%p, %p)\n",
                        object->group_cancel_callback, object->userdata, userdata );

@@ -1544,9 +1544,7 @@ static void test_tp_group_cancel(void)
     group_cancel_tid = 0xdeadbeef;
     pTpReleaseCleanupGroupMembers(group, FALSE, &userdata2);
     ok(userdata == 1, "expected userdata = 1, got %lu\n", userdata);
-    todo_wine
     ok(userdata2 == 3, "expected 3 cancellation callbacks, got %lu\n", userdata2);
-    todo_wine
     ok(group_cancel_tid == GetCurrentThreadId(), "expected tid %lx, got %lx\n",
        GetCurrentThreadId(), group_cancel_tid);
 
@@ -3743,7 +3741,6 @@ static void test_open_io_group(BOOL cancel, BOOL release)
         }
         pTpReleaseCleanupGroupMembers(group, FALSE, NULL);
         ok(info.completed == 1, "callback completed %ld times\n", info.completed);
-        todo_wine_if(!release)
         ok(info.cancelled == !release, "cancel callback ran %ld times\n", info.cancelled);
         result = WaitForSingleObject(thread, 5000);
         ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
