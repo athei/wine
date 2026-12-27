@@ -380,6 +380,7 @@ static inline struct threadpool_instance *impl_from_TP_CALLBACK_INSTANCE( TP_CAL
 static void CALLBACK threadpool_worker_proc( void *param );
 static void tp_object_submit( struct threadpool_object *object, BOOL signaled );
 static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread );
+static void tp_object_drop_callback( struct threadpool_object *object );
 static void tp_object_prepare_shutdown( struct threadpool_object *object );
 static void tp_object_release( struct threadpool_object *object );
 static void tp_object_release_locked( struct threadpool_object *object, CRITICAL_SECTION *cs );
@@ -1844,14 +1845,16 @@ static NTSTATUS tp_threadpool_alloc( struct threadpool **out )
  *
  * Prepares the shutdown of a threadpool object and notifies all worker
  * threads to terminate (after all remaining work items have been
- * processed).
+ * processed). Callbacks that are submitted later do not run.
  */
 static void tp_threadpool_shutdown( struct threadpool *pool )
 {
     assert( pool != default_threadpool );
 
+    RtlEnterCriticalSection( &pool->cs );
     pool->shutdown = TRUE;
     RtlWakeAllConditionVariable( &pool->update_event );
+    RtlLeaveCriticalSection( &pool->cs );
 }
 
 /***********************************************************************
@@ -2130,9 +2133,17 @@ static void tp_object_submit( struct threadpool_object *object, BOOL signaled )
     NTSTATUS status = STATUS_UNSUCCESSFUL;
 
     assert( !object->shutdown );
-    assert( !pool->shutdown );
 
     RtlEnterCriticalSection( &pool->cs );
+
+    /* The workers of a closed pool terminate when its queue is empty. */
+    if (pool->shutdown)
+    {
+        WARN( "pool %p is closed, dropping a callback of %p\n", pool, object );
+        tp_object_drop_callback( object );
+        RtlLeaveCriticalSection( &pool->cs );
+        return;
+    }
 
     /* Start new worker threads if required. */
     if (pool->num_busy_workers >= pool->num_workers &&
@@ -2200,6 +2211,28 @@ static BOOL object_is_finished( struct threadpool_object *object, BOOL group )
         return !object->num_running_callbacks;
     else
         return !object->num_associated_callbacks;
+}
+
+/***********************************************************************
+ *           tp_object_drop_callback    (internal)
+ *
+ * Drops a callback that is not among the pending ones and will not run,
+ * object->pool->cs has to be held.
+ */
+static void tp_object_drop_callback( struct threadpool_object *object )
+{
+    if (object->type == TP_OBJECT_TYPE_IO)
+    {
+        assert( object->u.io.completion_count );
+        object->u.io.completion_count--;
+    }
+    /* Simple callbacks have no other chance to be shut down. */
+    else if (object->type == TP_OBJECT_TYPE_SIMPLE) object->shutdown = TRUE;
+
+    if (object_is_finished( object, TRUE ))
+        RtlWakeAllConditionVariable( &object->group_finished_event );
+    if (object_is_finished( object, FALSE ))
+        RtlWakeAllConditionVariable( &object->finished_event );
 }
 
 /***********************************************************************

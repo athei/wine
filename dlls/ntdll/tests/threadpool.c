@@ -3642,6 +3642,90 @@ static void test_open_io_group(BOOL cancel, BOOL release)
     }
 }
 
+/* Callbacks that become due after their pool was closed do not run. */
+static void test_closed_pool(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct io_cb_ctx userdata = {};
+    HANDLE server, client, event;
+    OVERLAPPED ovl[2] = {};
+    LARGE_INTEGER due;
+    char in[2], name[50];
+    NTSTATUS status;
+    unsigned int i;
+    TP_TIMER *timer;
+    TP_WORK *work;
+    TP_WAIT *wait;
+    TP_POOL *pool;
+    DWORD size;
+    TP_IO *io;
+    BOOL ret;
+
+    sprintf(name, "\\\\.\\pipe\\wine_tp_closed_test_%lu", GetCurrentProcessId());
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
+    ok(server != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+    ok(client != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
+    event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(event != NULL, "failed to create event\n");
+
+    status = pTpAllocPool(&pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    memset(&environment, 0, sizeof(environment));
+    environment.Version = 1;
+    environment.Pool = pool;
+    status = pTpAllocWork(&work, unexpected_work_cb, NULL, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    status = pTpAllocTimer(&timer, unexpected_timer_cb, NULL, &environment);
+    ok(!status, "TpAllocTimer failed with status %lx\n", status);
+    status = pTpAllocWait(&wait, unexpected_wait_cb, NULL, &environment);
+    ok(!status, "TpAllocWait failed with status %lx\n", status);
+    status = pTpAllocIoCompletion(&io, server, io_cb, &userdata, &environment);
+    ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
+
+    due.QuadPart = -200 * 10000;
+    pTpSetTimer(timer, &due, 0, 0);
+    pTpSetWait(wait, event, NULL);
+    pTpStartAsyncIoOperation(io);
+    ret = ReadFile(server, &in[0], 1, NULL, &ovl[0]);
+    ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+    pTpReleasePool(pool);
+
+    pTpPostWork(work);
+    SetEvent(event);
+    ret = WriteFile(client, "", 1, &size, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+    Sleep(400);
+
+    pTpStartAsyncIoOperation(io);
+    ret = ReadFile(server, &in[1], 1, NULL, &ovl[1]);
+    ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+    ret = WriteFile(client, "", 1, &size, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+
+    /* Windows waits forever for the callbacks that are not cancelled. */
+    for (i = winetest_platform_is_wine ? 0 : 1; i < 2; i++)
+    {
+        pTpWaitForWork(work, i);
+        pTpWaitForTimer(timer, i);
+        pTpWaitForWait(wait, i);
+        pTpWaitForIoCompletion(io, i);
+    }
+    ok(!userdata.count, "callback ran %u times\n", userdata.count);
+
+    /* the pool lives as long as one of its objects */
+    status = pTpSimpleTryPost(unexpected_simple_cb, NULL, &environment);
+    ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+    pTpReleaseWork(work);
+    pTpReleaseTimer(timer);
+    pTpReleaseWait(wait);
+    pTpReleaseIoCompletion(io);
+
+    CloseHandle(event);
+    CloseHandle(server);
+    CloseHandle(client);
+}
+
 /* for tests that would hang or end the process when they fail */
 static void run_in_child_process(const char *name)
 {
@@ -3687,6 +3771,7 @@ START_TEST(threadpool)
         else if (!strcmp(argv[2], "open_io_group")) test_open_io_group(FALSE, FALSE);
         else if (!strcmp(argv[2], "open_io_group_cancel")) test_open_io_group(TRUE, FALSE);
         else if (!strcmp(argv[2], "open_io_group_release")) test_open_io_group(FALSE, TRUE);
+        else if (!strcmp(argv[2], "closed_pool")) test_closed_pool();
         return;
     }
 
@@ -3728,4 +3813,5 @@ START_TEST(threadpool)
     run_in_child_process("open_io_group");
     run_in_child_process("open_io_group_cancel");
     run_in_child_process("open_io_group_release");
+    run_in_child_process("closed_pool");
 }
