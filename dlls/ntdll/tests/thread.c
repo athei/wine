@@ -826,17 +826,20 @@ static DWORD WINAPI terminate_twice_proc( void *arg )
     return 0;
 }
 
-static void terminate_twice_subprocess( BOOL end_threads )
+static void terminate_twice_subprocess( const char *mode )
 {
+    BOOL end_both = !strcmp( mode, "thread" );
     HANDLE thread, self = NULL;
 
-    if (end_threads) self = OpenThread( THREAD_TERMINATE, FALSE, GetCurrentThreadId() );
+    if (end_both) self = OpenThread( THREAD_TERMINATE, FALSE, GetCurrentThreadId() );
     thread = CreateThread( NULL, 0, terminate_twice_proc, self, 0, NULL );
-    if (!thread || (end_threads && !self)) NtTerminateProcess( GetCurrentProcess(), 1 );
-    terminate_twice_proc( end_threads ? thread : NULL );
+    if (!thread || (end_both && !self)) NtTerminateProcess( GetCurrentProcess(), 1 );
+    terminate_twice_proc( strcmp( mode, "process" ) ? thread : NULL );
 }
 
-/* The unix process has the exit code too when two threads end it, or each other, at the same moment. */
+/* The unix process has the exit code too when two threads end it, or each other, at the same moment, or
+ * when one ends the thread that is ending the process. That is the exit code of the ended thread then, if
+ * it still ends the process. */
 static void test_terminate_twice( const char *mode )
 {
     char * (CDECL *pwine_get_unix_file_name)( const WCHAR * );
@@ -862,7 +865,8 @@ static void test_terminate_twice( const char *mode )
     for (i = 0; argv[0] && argv[1] && i < 10; i++)
     {
         status = p__wine_unix_spawnvp( argv, TRUE );
-        ok( status == 0x42, "%s %u: got unix exit code %#lx\n", mode, i, status );
+        ok( status == 0x42 || (status == 0x41 && !strcmp( mode, "ender" )),
+            "%s %u: got unix exit code %#lx\n", mode, i, status );
     }
     HeapFree( GetProcessHeap(), 0, argv[0] );
     HeapFree( GetProcessHeap(), 0, argv[1] );
@@ -911,7 +915,7 @@ START_TEST(thread)
 #ifdef __aarch64__
     if (argc > 3 && !strcmp( argv[2], "terminate_twice" ))
     {
-        terminate_twice_subprocess( !strcmp( argv[3], "thread" ));
+        terminate_twice_subprocess( argv[3] );
         return;
     }
 #endif
@@ -929,5 +933,6 @@ START_TEST(thread)
     test_terminate_in_unix_call();
     test_terminate_twice( "process" );
     test_terminate_twice( "thread" );
+    test_terminate_twice( "ender" );
 #endif
 }

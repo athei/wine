@@ -967,8 +967,11 @@ done:
 NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
 {
     unsigned int ret;
+    sigset_t sigset;
     BOOL self;
 
+    /* The signal of a thread that was killed before this request ends it as soon as it is unblocked. */
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
     SERVER_START_REQ( terminate_process )
     {
         req->handle    = wine_server_obj_handle( handle );
@@ -978,6 +981,8 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         exit_code = reply->exit_code;
     }
     SERVER_END_REQ;
+    if (self) process_exit_code = exit_code;
+    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
     if (self && do_msync()) virtual_finish_msync_changes();
     if (self)
     {

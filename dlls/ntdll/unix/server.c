@@ -98,6 +98,7 @@ unsigned int supported_machines_count = 0;
 USHORT supported_machines[8] = { 0 };
 USHORT native_machine = 0;
 BOOL process_exiting = FALSE;
+int process_exit_code = 0;  /* set once a thread has ended the process */
 
 timeout_t server_start_time = 0;  /* time of server startup */
 
