@@ -2764,6 +2764,77 @@ static void test_wait_all_duplicates(void)
     for (i = 0; i < ARRAY_SIZE(events); i++) CloseHandle( events[i] );
 }
 
+static HANDLE wait_all_many[MAXIMUM_WAIT_OBJECTS];
+
+static void delay_ns( unsigned int ns )
+{
+    LARGE_INTEGER freq, start, now;
+
+    QueryPerformanceFrequency( &freq );
+    QueryPerformanceCounter( &start );
+    do QueryPerformanceCounter( &now );
+    while ((now.QuadPart - start.QuadPart) * 1000000000 / freq.QuadPart < ns);
+}
+
+static DWORD WINAPI wait_all_many_thread( void *arg )
+{
+    unsigned int i;
+
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        if (WaitForMultipleObjects( MAXIMUM_WAIT_OBJECTS, wait_all_many, TRUE, 50 )) continue;
+        for (i = 1; i < MAXIMUM_WAIT_OBJECTS - 1; i++) ReleaseSemaphore( wait_all_many[i], 1, NULL );
+    }
+    return 0;
+}
+
+static DWORD WINAPI wait_all_many_toggle_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        SetEvent( wait_all_many[MAXIMUM_WAIT_OBJECTS - 1] );
+        delay_ns( 1000 );
+        ResetEvent( wait_all_many[MAXIMUM_WAIT_OBJECTS - 1] );
+        delay_ns( 1000 );
+    }
+    return 0;
+}
+
+/* An event stays reset, also if a wait for all took it before the reset and
+ * could not take the last object after it. */
+static void test_wait_all_reset(void)
+{
+    unsigned int i, rounds = 0, lost = 0;
+    HANDLE threads[2];
+    DWORD ret, end;
+
+    wait_all_stop = 0;
+    wait_all_many[0] = CreateEventW( NULL, FALSE, FALSE, NULL );
+    for (i = 1; i < MAXIMUM_WAIT_OBJECTS - 1; i++) wait_all_many[i] = CreateSemaphoreW( NULL, 1, 1, NULL );
+    wait_all_many[i] = CreateEventW( NULL, FALSE, FALSE, NULL );
+    threads[0] = CreateThread( NULL, 0, wait_all_many_thread, NULL, 0, NULL );
+    threads[1] = CreateThread( NULL, 0, wait_all_many_toggle_thread, NULL, 0, NULL );
+
+    end = GetTickCount() + 1000;
+    while (!lost && (int)(end - GetTickCount()) > 0)
+    {
+        SetEvent( wait_all_many[0] );
+        delay_ns( rand() % 20000 );  /* the other thread needs some time to wake up and take it */
+        ResetEvent( wait_all_many[0] );
+        delay_ns( 10000 );
+        if (!WaitForSingleObject( wait_all_many[0], 0 )) lost++;
+        rounds++;
+    }
+    ok( !lost, "the event is signaled after a reset, round %u\n", rounds );
+    trace( "%u rounds\n", rounds );
+
+    InterlockedExchange( &wait_all_stop, 1 );
+    ret = WaitForMultipleObjects( 2, threads, TRUE, 5000 );
+    ok( !ret, "got %lu\n", ret );
+    for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle( threads[i] );
+    for (i = 0; i < ARRAY_SIZE(wait_all_many); i++) CloseHandle( wait_all_many[i] );
+}
+
 static void test_initonce(void)
 {
     INIT_ONCE initonce;
@@ -4706,6 +4777,7 @@ START_TEST(sync)
     test_wait_all_contended();
     test_wait_all_abandoned();
     test_wait_all_duplicates();
+    test_wait_all_reset();
     test_initonce();
     test_condvars_base(&aligned_cv);
     test_condvars_base(&unaligned_cv.cv);

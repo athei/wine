@@ -67,16 +67,26 @@ enum msync_type
  * fails only for a thread that does not run while the epoch goes up by a
  * multiple of 2^23, or by one more.
  *
+ * A wait for all that took the event puts it back if it cannot take the other
+ * objects. It must not signal the event again after a reset or a pulse, so these
+ * are counted, also when they find the event not signaled. The count wraps
+ * around soon, so they also clear a flag that such a wait sets when it takes the
+ * event. A reset is missed only if there were a multiple of 8 of them meanwhile
+ * and another wait for all took the event after the last one.
+ *
  * Whether an event is signaled is therefore the lowest bit of the slot's
  * first int, not the whole int. ntdll's msync.h has the same. */
 #define MSYNC_EVENT_SIGNALED  0x0000000000000001ull
 #define MSYNC_EVENT_EPOCH     0x0000000000000002ull  /* wraps around within its bits */
 #define MSYNC_EVENT_EPOCHS    0x0000000000fffffeull
-#define MSYNC_EVENT_OPEN      0x0000000001000000ull  /* counts of 10 bits: open releases, */
-#define MSYNC_EVENT_BOUND     0x0000000400000000ull  /* bound releases, */
-#define MSYNC_EVENT_OLD       0x0000100000000000ull  /* old waiters */
-#define MSYNC_EVENT_NEW       0x0040000000000000ull  /* and new waiters */
-#define MSYNC_EVENT_MAX       0x3ffull
+#define MSYNC_EVENT_OPEN      0x0000000001000000ull  /* counts of 9 bits: open releases, */
+#define MSYNC_EVENT_BOUND     0x0000000200000000ull  /* bound releases, */
+#define MSYNC_EVENT_OLD       0x0000040000000000ull  /* old waiters */
+#define MSYNC_EVENT_NEW       0x0008000000000000ull  /* and new waiters */
+#define MSYNC_EVENT_MAX       0x1ffull
+#define MSYNC_EVENT_TAKEN     0x1000000000000000ull  /* a wait for all took it since the last reset */
+#define MSYNC_EVENT_RESET     0x2000000000000000ull  /* wraps around within its bits */
+#define MSYNC_EVENT_RESETS    0xe000000000000000ull
 
 static inline uint64_t msync_event_count( uint64_t state, uint64_t unit )
 {
@@ -116,17 +126,19 @@ static inline uint64_t msync_bind_releases( uint64_t state, uint64_t count )
     uint64_t room = msync_event_count( state, MSYNC_EVENT_OLD ) - msync_event_count( state, MSYNC_EVENT_BOUND );
 
     if (count <= room) return state + count * MSYNC_EVENT_BOUND;
-    return (state & (MSYNC_EVENT_SIGNALED | MSYNC_EVENT_MAX * MSYNC_EVENT_OPEN)) |
+    return (state & (MSYNC_EVENT_SIGNALED | MSYNC_EVENT_MAX * MSYNC_EVENT_OPEN | MSYNC_EVENT_TAKEN | MSYNC_EVENT_RESETS)) |
            ((state + MSYNC_EVENT_EPOCH) & MSYNC_EVENT_EPOCHS) |
            msync_event_count( state, MSYNC_EVENT_NEW ) * MSYNC_EVENT_OLD |
            (count - room) * MSYNC_EVENT_BOUND;
 }
 
-/* the state after a reset, or after a pulse that releases one more waiter */
+/* the state after a reset, or after a pulse that releases one more waiter; never the same as before */
 static inline uint64_t msync_reset_auto_event( uint64_t state, int pulse )
 {
-    return msync_bind_releases( state & ~(MSYNC_EVENT_SIGNALED | MSYNC_EVENT_MAX * MSYNC_EVENT_OPEN),
-                                msync_event_count( state, MSYNC_EVENT_OPEN ) + pulse );
+    uint64_t count = msync_event_count( state, MSYNC_EVENT_OPEN ) + pulse;
+
+    state &= ~(MSYNC_EVENT_SIGNALED | MSYNC_EVENT_MAX * MSYNC_EVENT_OPEN | MSYNC_EVENT_TAKEN);
+    return msync_bind_releases( state + MSYNC_EVENT_RESET, count );
 }
 
 /* 0 for a new waiter, 1 for an old one, and more for one released for good */

@@ -1172,14 +1172,10 @@ void msync_reset_event( struct msync *msync )
 
     if (is_auto_event( event ))
     {
-        uint64_t new, state;
+        uint64_t new, state = __atomic_load_n( (uint64_t *)event, __ATOMIC_SEQ_CST );
 
-        do
-        {
-            state = __atomic_fetch_or( (uint64_t *)event, 0, __ATOMIC_SEQ_CST );
-            new = msync_reset_auto_event( state, 0 );
-        } while (new != state && !__atomic_compare_exchange_n( (uint64_t *)event, &state, new,
-                                                               0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+        do new = msync_reset_auto_event( state, 0 );
+        while (!__atomic_compare_exchange_n( (uint64_t *)event, &state, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
     }
     else
         __atomic_store_n( &event->signaled, 0, __ATOMIC_SEQ_CST );

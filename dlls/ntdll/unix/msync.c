@@ -242,10 +242,10 @@ static inline uint64_t load_event_state( const void *obj_shm )
     return __atomic_load_n( (const uint64_t *)obj_shm, __ATOMIC_SEQ_CST );
 }
 
-/* Loads the state and writes it back in one instruction. A set or a reset that
- * changes nothing has to write as well, or a thread that takes the event later
- * might not see what the caller wrote before. A compare-and-swap that fails
- * does not write. */
+/* Loads the state and writes it back in one instruction. A set that changes
+ * nothing has to write as well, or a thread that takes the event later might
+ * not see what the caller wrote before. A compare-and-swap that fails does not
+ * write. */
 static inline uint64_t load_and_store_event_state( void *obj_shm )
 {
     return __atomic_fetch_or( (uint64_t *)obj_shm, 0, __ATOMIC_SEQ_CST );
@@ -487,15 +487,16 @@ struct msync_any_wait
     unsigned int        seen[MAXIMUM_WAIT_OBJECTS];
 };
 
-static BOOL take_auto_event( void *obj_shm )
+/* returns the state before, or 0 if the event is not available */
+static inline uint64_t take_auto_event( void *obj_shm, uint64_t flags )
 {
     uint64_t state = load_event_state( obj_shm );
 
     do
     {
-        if (!msync_event_available( state )) return FALSE;
-    } while (!change_event_state( obj_shm, &state, msync_event_take( state ) ));
-    return TRUE;
+        if (!msync_event_available( state )) return 0;
+    } while (!change_event_state( obj_shm, &state, msync_event_take( state ) | flags ));
+    return state;
 }
 
 /* Put off the signals that kill or suspend the thread. A thread that ends or
@@ -593,11 +594,11 @@ static BOOL take_any_wait_event( struct msync_any_wait *any, int i )
 {
     uint64_t state;
 
-    if (!(any->counted & (1ull << i))) return take_auto_event( any->objs_shm[i] );
+    if (!(any->counted & (1ull << i))) return !!take_auto_event( any->objs_shm[i], 0 );
 
     state = load_event_state( any->objs_shm[i] );
     if (!msync_event_has_release( state, any->seen[i] )) return FALSE;
-    if (!begin_count_change( any, i )) return take_auto_event( any->objs_shm[i] );
+    if (!begin_count_change( any, i )) return !!take_auto_event( any->objs_shm[i], 0 );
     do
     {
         if (!msync_event_has_release( state, any->seen[i] ))
@@ -1270,6 +1271,16 @@ NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
     return STATUS_SUCCESS;
 }
 
+/* put an event back that a wait for all took; the signals are put off */
+static void put_back_auto_event( int obj, void *obj_shm, uint64_t taken )
+{
+    uint64_t new, state = load_event_state( obj_shm );
+
+    do new = msync_event_put_back( state, taken );
+    while (new != state && !change_event_state( obj_shm, &state, new ));
+    if (new != state) signal_all( obj_shm, obj );
+}
+
 NTSTATUS msync_reset_event_obj( int obj, LONG *prev_state )
 {
     struct event *event = get_shm( obj );
@@ -1277,13 +1288,10 @@ NTSTATUS msync_reset_event_obj( int obj, LONG *prev_state )
 
     if (is_auto_event( event ))
     {
-        uint64_t new, state;
+        uint64_t state = load_event_state( event );
 
-        do
-        {
-            state = load_and_store_event_state( event );
-            new = msync_reset_auto_event( state, 0 );  /* the threads that sets have released stay released */
-        } while (new != state && !change_event_state( event, &state, new ));
+        /* the threads that sets have released stay released */
+        while (!change_event_state( event, &state, msync_reset_auto_event( state, 0 ) )) {}
         current = state & MSYNC_EVENT_SIGNALED;
     }
     else current = __atomic_exchange_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
@@ -1588,6 +1596,8 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
 
         struct thread_data *data = get_thread_data();
         NTSTATUS status = STATUS_SUCCESS;
+        /* the states of the auto-reset events before this attempt took them */
+        uint64_t events[MAXIMUM_WAIT_OBJECTS];
 
         /* such a wait could never take all of them */
         if (has_duplicates( objs, count )) return STATUS_INVALID_PARAMETER_MIX;
@@ -1692,7 +1702,7 @@ tryagain:
                 }
                 case MSYNC_AUTO_EVENT:
                 case MSYNC_AUTO_SERVER:
-                    if (!take_auto_event( objs_shm[i] ))
+                    if (!(events[i] = take_auto_event( objs_shm[i], MSYNC_EVENT_TAKEN )))
                         goto tooslow;
                     break;
                 default:
@@ -1749,7 +1759,7 @@ tooslow:
                 }
                 case MSYNC_AUTO_EVENT:
                 case MSYNC_AUTO_SERVER:
-                    msync_set_event_obj( objs[i], NULL );
+                    put_back_auto_event( objs[i], objs_shm[i], events[i] );
                     break;
                 default:
                     /* doesn't need to be put back */
