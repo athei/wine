@@ -1384,6 +1384,27 @@ static inline BOOL is_available( const void *obj_shm )
     return !!__atomic_load_n( (const int *)obj_shm, __ATOMIC_SEQ_CST );
 }
 
+/* Whether two of the objects are the same, also through different handles. The
+ * input and the screen buffers of a console are signaled together and share one
+ * object here, so they count as the same; to the server they are different ones.
+ * This runs in every wait for all, so it compares an object with the earlier
+ * ones only if one of them has the same low bits, and the inner loop has no
+ * branch, for the compiler to use vector instructions. */
+static BOOL has_duplicates( const int *objs, int count )
+{
+    int i, j, found = 0;
+    uint64_t seen = 0;
+
+    for (i = 0; i < count; i++)
+    {
+        uint64_t bit = 1ull << (objs[i] & 63);
+
+        if (seen & bit) for (j = 0; j < i; j++) found |= objs[i] == objs[j];
+        seen |= bit;
+    }
+    return found;
+}
+
 static NTSTATUS do_single_wait( int obj, void *obj_shm, int alert_obj, void *alert_obj_shm,
                                 const struct deadline *end, int tid )
 {
@@ -1567,6 +1588,9 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
 
         struct thread_data *data = get_thread_data();
         NTSTATUS status = STATUS_SUCCESS;
+
+        /* such a wait could never take all of them */
+        if (has_duplicates( objs, count )) return STATUS_INVALID_PARAMETER_MIX;
 
         while (1)
         {
