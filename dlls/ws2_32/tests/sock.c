@@ -7768,8 +7768,10 @@ static void test_oob_events(struct event_test_ctx *ctx)
 
 static void test_close_events(struct event_test_ctx *ctx)
 {
+    struct timeval timeout = {0};
     SOCKET server, client;
     char buffer[5];
+    fd_set except;
     int ret;
 
     /* Test closesocket(). */
@@ -7849,6 +7851,45 @@ static void test_close_events(struct event_test_ctx *ctx)
     closesocket(client);
 
     check_events_todo(ctx, FD_CLOSE, 0, 200);
+
+    ret = recv(server, buffer, 3, 0);
+    ok(ret == 3, "got %d\n", ret);
+
+    check_events(ctx, FD_READ, 0, 200);
+
+    ret = recv(server, buffer, 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+
+    check_events(ctx, FD_READ, 0, 200);
+
+    ret = recv(server, buffer, 5, 0);
+    ok(ret == 1, "got %d\n", ret);
+
+    check_events_todo(ctx, 0, 0, !strcmp(winetest_platform, "wine") ? 200 : 0);
+
+    closesocket(server);
+
+    /* The same with a select() that doesn't look for data while some is unread. */
+
+    tcp_socketpair(&client, &server);
+
+    select_events(ctx, server, FD_ACCEPT | FD_CLOSE | FD_CONNECT | FD_OOB | FD_READ);
+
+    ret = send(client, "data", 5, 0);
+    ok(ret == 5, "got %d\n", ret);
+
+    check_events(ctx, FD_READ, 0, 200);
+
+    closesocket(client);
+
+    check_events_todo(ctx, FD_CLOSE, 0, 200);
+
+    FD_ZERO(&except);
+    FD_SET(server, &except);
+    ret = select(0, NULL, NULL, &except, &timeout);
+    ok(!ret, "got %d\n", ret);
+
+    check_events(ctx, 0, 0, 200);
 
     ret = recv(server, buffer, 3, 0);
     ok(ret == 3, "got %d\n", ret);
@@ -11693,12 +11734,28 @@ static void test_AcceptEx(void)
     closesocket(connector2);
 }
 
+static DWORD WINAPI send_and_close(void *arg)
+{
+    SOCKET client = (SOCKET)arg;
+    char data[64];
+    int ret;
+
+    memset(data, 'x', sizeof(data));
+    ret = send(client, data, sizeof(data), 0);
+    ok(ret == sizeof(data), "got %d\n", ret);
+    closesocket(client);
+    return 0;
+}
+
 static void test_shutdown(void)
 {
     struct sockaddr_in addr, server_addr, client_addr;
     SOCKET listener, client, server;
     OVERLAPPED overlapped = {0};
     DWORD size, start, flags = 0;
+    struct pending_recv pending[64];
+    HANDLE thread;
+    unsigned int i;
     int ret, addrlen;
     char buffer[5];
     WSABUF wsabuf;
@@ -12028,6 +12085,36 @@ static void test_shutdown(void)
     closesocket(server);
 
     CloseHandle(overlapped.hEvent);
+
+    /* Receives that are pending when the peer closes the connection still get the data in front of it. */
+
+    tcp_socketpair(&client, &server);
+    for (i = 0; i < ARRAY_SIZE(pending); ++i)
+    {
+        memset(&pending[i].overlapped, 0, sizeof(pending[i].overlapped));
+        pending[i].overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        wsabuf.buf = pending[i].buffer;
+        wsabuf.len = 1;
+        flags = 0;
+        ret = WSARecv(server, &wsabuf, 1, NULL, &flags, &pending[i].overlapped, NULL);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    }
+    /* From another thread, so that the connection is closed while this one still receives. */
+    thread = CreateThread(NULL, 0, send_and_close, (void *)client, 0, NULL);
+    for (i = 0; i < ARRAY_SIZE(pending); ++i)
+    {
+        winetest_push_context("receive %u", i);
+        check_pending(server, &pending[i], "x");
+        winetest_pop_context();
+        CloseHandle(pending[i].overlapped.hEvent);
+    }
+    ret = WaitForSingleObject(thread, 5000);
+    ok(!ret, "got %d\n", ret);
+    CloseHandle(thread);
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(!ret, "got %d\n", ret);
+    closesocket(server);
 }
 
 static void test_DisconnectEx(void)

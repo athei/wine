@@ -1497,7 +1497,7 @@ static int has_peer( int unix_fd )
 static void sock_poll_event( struct fd *fd, int event )
 {
     struct sock *sock = get_fd_user( fd );
-    int hangup_seen = 0;
+    int hangup_seen = 0, early_hangup = 0;
     enum connection_state prevstate = sock->state;
     int error = 0;
 
@@ -1591,6 +1591,17 @@ static void sock_poll_event( struct fd *fd, int event )
             }
         }
 
+#ifdef __APPLE__
+        /* macOS returns POLLHUP before the data in front of it is read. FD_CLOSE has to come after the last FD_READ,
+         * and the hangup must not end a queued read that still gets data. */
+        if (sock->type == WS_SOCK_STREAM && !hangup_seen && !error && (event & (POLLERR | POLLHUP)) == POLLHUP &&
+            ((sock->mask & AFD_POLL_READ) || async_queued( &sock->read_q )) && has_normal_data( sock ))
+        {
+            event &= ~POLLHUP;
+            early_hangup = POLLHUP;
+        }
+#endif
+
         if (hangup_seen || (sock_shutdown_type == SOCK_SHUTDOWN_POLLHUP && (event & POLLHUP)))
         {
             sock->hangup = 1;
@@ -1610,7 +1621,7 @@ static void sock_poll_event( struct fd *fd, int event )
 
     event = sock_dispatch_asyncs( sock, event, error );
     sock_dispatch_events( sock, prevstate, event );
-    complete_async_polls( sock, event, error );
+    complete_async_polls( sock, event | early_hangup, error );
 
     sock_reselect( sock );
     if (prevstate == SOCK_CONNECTING && sock->state == SOCK_UNCONNECTED) renew_failed_socket( sock );
