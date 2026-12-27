@@ -3323,6 +3323,52 @@ static void test_released_io_group(BOOL cancel)
     }
 }
 
+/* An operation fails to start after its callback was cancelled, as by another thread. */
+static void test_cancel_skipped_io(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct io_cb_ctx userdata = {};
+    struct unload_info info;
+    HANDLE server, client;
+    OVERLAPPED ovl = {};
+    char in[1], name[50];
+    NTSTATUS status;
+    DWORD size;
+    TP_IO *io;
+    BOOL ret;
+
+    init_unload_test(&info, &environment);
+    sprintf(name, "\\\\.\\pipe\\wine_tp_skipped_test_%lu", GetCurrentProcessId());
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
+    ok(server != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+    ok(client != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
+    status = pTpAllocIoCompletion(&io, server, io_cb, &userdata, &environment);
+    ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
+    FreeLibrary(info.library);
+
+    pTpStartAsyncIoOperation(io);
+    pTpWaitForIoCompletion(io, TRUE);
+    ret = ReadFile(server, NULL, 1, NULL, &ovl);
+    ok(!ret && GetLastError() == ERROR_NOACCESS, "got ret %d, error %lu\n", ret, GetLastError());
+    pTpCancelAsyncIoOperation(io);
+    pTpWaitForIoCompletion(io, FALSE);
+    ok(!userdata.count, "callback ran %u times\n", userdata.count);
+
+    pTpStartAsyncIoOperation(io);
+    ret = ReadFile(server, in, sizeof(in), NULL, &ovl);
+    ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+    ret = WriteFile(client, "", 1, &size, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+    pTpWaitForIoCompletion(io, FALSE);
+    ok(userdata.count == 1, "callback ran %u times\n", userdata.count);
+    pTpReleaseIoCompletion(io);
+
+    finish_unload_test(&info);
+    CloseHandle(server);
+    CloseHandle(client);
+}
+
 struct open_group_info
 {
     struct unload_info unload;
@@ -3496,6 +3542,7 @@ START_TEST(threadpool)
         else if (!strcmp(argv[2], "released_io")) test_released_io();
         else if (!strcmp(argv[2], "released_io_group")) test_released_io_group(FALSE);
         else if (!strcmp(argv[2], "released_io_group_cancel")) test_released_io_group(TRUE);
+        else if (!strcmp(argv[2], "cancel_skipped_io")) test_cancel_skipped_io();
         else if (!strcmp(argv[2], "open_io_group")) test_open_io_group(FALSE, FALSE);
         else if (!strcmp(argv[2], "open_io_group_cancel")) test_open_io_group(TRUE, FALSE);
         else if (!strcmp(argv[2], "open_io_group_release")) test_open_io_group(FALSE, TRUE);
@@ -3534,6 +3581,7 @@ START_TEST(threadpool)
     run_in_child_process("released_io");
     run_in_child_process("released_io_group");
     run_in_child_process("released_io_group_cancel");
+    run_in_child_process("cancel_skipped_io");
     run_in_child_process("open_io_group");
     run_in_child_process("open_io_group_cancel");
     run_in_child_process("open_io_group_release");

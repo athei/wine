@@ -2768,9 +2768,11 @@ void WINAPI TpCancelAsyncIoOperation( TP_IO *io )
 
     RtlEnterCriticalSection( &this->pool->cs );
 
-    TRACE("pending_count %u.\n", this->u.io.pending_count);
+    TRACE("pending_count %u, skipped_count %u.\n", this->u.io.pending_count, this->u.io.skipped_count);
 
-    this->u.io.pending_count--;
+    /* TpWaitForIoCompletion() may have cancelled the callback since the operation was started. */
+    if (this->u.io.pending_count) this->u.io.pending_count--;
+    else if (this->u.io.skipped_count) this->u.io.skipped_count--;
     if (object_is_finished( this, TRUE ))
         RtlWakeAllConditionVariable( &this->group_finished_event );
     if (object_is_finished( this, FALSE ))
