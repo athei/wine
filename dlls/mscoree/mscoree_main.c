@@ -848,6 +848,54 @@ static BOOL get_support_msi(LPCWSTR mono_path, LPWSTR msi_path)
     return ret;
 }
 
+/* Whether a file of Microsoft's .NET Framework is there, not Wine's builtin or a placeholder for it. */
+static BOOL is_native_file(const WCHAR *path)
+{
+    static const char builtin_signature[] = "Wine builtin DLL";
+    static const char placeholder_signature[] = "Wine placeholder DLL";
+    char buffer[sizeof(IMAGE_DOS_HEADER) + 32];
+    HANDLE file;
+    DWORD size;
+    BOOL ret;
+
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+
+    ret = ReadFile(file, buffer, sizeof(buffer), &size, NULL) && size == sizeof(buffer) &&
+        memcmp(buffer + sizeof(IMAGE_DOS_HEADER), builtin_signature, sizeof(builtin_signature)) &&
+        memcmp(buffer + sizeof(IMAGE_DOS_HEADER), placeholder_signature, sizeof(placeholder_signature));
+    CloseHandle(file);
+    return ret;
+}
+
+static BOOL is_native_framework_installed(void)
+{
+    /* The support package has no clr.dll, and placeholders for mscorwks.dll. */
+    static const WCHAR * const runtimes[] =
+    {
+        L"Framework\\v1.1.4322\\mscorwks.dll",
+        L"Framework\\v2.0.50727\\mscorwks.dll",
+        L"Framework\\v4.0.30319\\clr.dll",
+        L"Framework64\\v2.0.50727\\mscorwks.dll",
+        L"Framework64\\v4.0.30319\\clr.dll",
+    };
+    WCHAR windows[MAX_PATH], path[MAX_PATH];
+    unsigned int i;
+
+    GetWindowsDirectoryW(windows, ARRAY_SIZE(windows));
+    for (i = 0; i < ARRAY_SIZE(runtimes); i++)
+    {
+        swprintf(path, ARRAY_SIZE(path), L"%s\\Microsoft.NET\\%s", windows, runtimes[i]);
+        if (is_native_file(path))
+        {
+            TRACE("found %s\n", debugstr_w(path));
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static BOOL install_wine_mono(void)
 {
     BOOL is_wow64 = FALSE;
@@ -871,6 +919,14 @@ static BOOL install_wine_mono(void)
     if (is_wow64)
     {
         TRACE("not installing mono in wow64 process\n");
+        return TRUE;
+    }
+
+    /* The support package has files and registry values of the same names as .NET Framework. It would
+     * replace csc.exe, mscorlib.dll and machine.config, among others, which that runtime uses. */
+    if (is_native_framework_installed())
+    {
+        TRACE("not installing mono over .NET Framework\n");
         return TRUE;
     }
 
