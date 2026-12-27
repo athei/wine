@@ -2123,6 +2123,36 @@ void syscall_dispatcher_return_slowpath(void)
     abort_thread( 0 );
 }
 
+#ifdef __APPLE__
+/***********************************************************************
+ *           syscall_dispatcher_return_emulation
+ *
+ * Build the same context as usr2_handler. Leave thread termination and
+ * unusual stacks to the signal path, before touching the guest stack.
+ */
+void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
+{
+    struct thread_data *data = get_thread_data();
+    TEB *teb = data->teb;
+    CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
+
+    if (data->aborted || !is_emulated_code( frame->pc ) ||
+        frame->sp < sizeof(CONTEXT) + 16 || (void *)user_context < teb->Tib.StackLimit ||
+        (void *)frame->sp > teb->Tib.StackBase)
+    {
+        syscall_dispatcher_return_slowpath();
+        return;
+    }
+    teb->ChpeV2CpuAreaInfo->InSimulation = 1;
+    user_context->ContextFlags = CONTEXT_FULL;
+    NtGetContextThread( GetCurrentThread(), user_context );
+    frame->sp = (ULONG_PTR)user_context;
+    frame->pc = (ULONG_PTR)pKiUserEmulationDispatcher;
+    frame->restore_flags = (frame->restore_flags & ~RESTORE_FLAGS_EMULATION) | CONTEXT_CONTROL | CONTEXT_INTEGER;
+    syscall_frame_fixup_for_fastpath( frame );
+}
+#endif
+
 /***********************************************************************
  *           init_syscall_frame
  */
@@ -2335,7 +2365,13 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return_x18_on") ":\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
+#ifdef __APPLE__
+                   "mov x0, sp\n\t"
+                   "bl " __ASM_NAME("syscall_dispatcher_return_emulation") "\n\t"
+                   "ldr w16, [sp, #0x10c]\n"   /* frame->restore_flags */
+#else
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
+#endif
                    "1:\ttbz x16, #1, 2f\n"      /* CONTEXT_INTEGER */
                    "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
                    "ldp x14, x15, [sp, #0xf8]\n\t" /* frame->sp, frame->pc */
