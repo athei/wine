@@ -28,7 +28,7 @@
 #include "initguid.h"
 #include "wine/test.h"
 
-#if !defined(__i386__) && !defined(__x86_64__)
+#if !defined(__i386__) && !defined(__x86_64__) && !defined(__aarch64__)
 static int has_mono = 0;
 #else
 static int has_mono = 1;
