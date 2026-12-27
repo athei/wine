@@ -2855,11 +2855,11 @@ static inline BOOL stage_manager_enabled(void)
     /* Carry out a minimize that Windows asked for. */
     - (void) miniaturizeForWin32
     {
-        /* Also for an order-out: options left hiding the Dock would hide it
-           for a moment when the application becomes active again. */
-        [[WineApplicationController sharedController] prepareToMiniaturize];
-
-        /* Not while an animated minimize is still running: AppKit would end
+        /* Leave the presentation options alone here: set just after another
+           application was activated, they make the window server bring this
+           one back to the front.  applicationDidBecomeActive: computes them
+           again.
+           Not while an animated minimize is still running: AppKit would end
            it with the window miniaturized and ordered out at once. */
         if (![NSApp isActive] && [self isVisible] && ![self isMiniaturized] && !miniaturizing &&
             !([self styleMask] & NSWindowStyleMaskFullScreen) &&
@@ -2868,6 +2868,10 @@ static inline BOOL stage_manager_enabled(void)
             [self orderOutForMinimize];
             return;
         }
+
+        /* AppKit goes by this application's options also while it is not
+           active, which a minimize under Stage Manager can be. */
+        [[WineApplicationController sharedController] prepareToMiniaturize];
 
         [self setStyleMask:([self styleMask] | NSWindowStyleMaskMiniaturizable)];
         /* AppKit drops the minimize of a window in or on its way into or out
