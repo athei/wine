@@ -171,6 +171,21 @@ static SOCKET setup_server_socket(struct sockaddr_in *addr, int *len);
 static SOCKET setup_connector_socket(const struct sockaddr_in *addr, int len, BOOL nonblock);
 static int sync_recv(SOCKET s, void *buffer, int len, DWORD flags);
 
+/* macOS delivers loopback data after send() has returned. Wait until "size" bytes can be read. */
+static BOOL wait_for_data(SOCKET s, u_long size, DWORD timeout)
+{
+    DWORD start = GetTickCount();
+    u_long available;
+
+    for (;;)
+    {
+        if (ioctlsocket(s, FIONREAD, &available)) return FALSE;
+        if (available >= size) return TRUE;
+        if (GetTickCount() - start >= timeout) return FALSE;
+        Sleep(1);
+    }
+}
+
 static void tcp_socketpair_flags(SOCKET *src, SOCKET *dst, DWORD flags)
 {
     SOCKET server = INVALID_SOCKET;
@@ -7412,8 +7427,11 @@ static void test_write_events(struct event_test_ctx *ctx)
         ok(ret == -1, "got %d\n", ret);
         ok(WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
 
-        while (recv(client, buffer, buffer_size, 0) > 0);
-        ok(WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+        do
+        {
+            while (recv(client, buffer, buffer_size, 0) > 0);
+            ok(WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+        } while (wait_for_data(client, 1, 200));
 
         /* Broken on Windows versions older than win10v1607 (though sometimes
          * works regardless, for unclear reasons. */
@@ -7620,6 +7638,12 @@ static void test_oob_events(struct event_test_ctx *ctx)
 
     tcp_socketpair(&client, &server);
     set_blocking(client, FALSE);
+
+    /* macOS loses urgent data on about half of the connections on which nothing was received before. */
+    ret = send(client, "a", 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+    ret = sync_recv(server, buffer, 1, 0);
+    ok(ret == 1, "got %d\n", ret);
 
     select_events(ctx, server, FD_ACCEPT | FD_CLOSE | FD_CONNECT | FD_OOB | FD_READ);
     check_events(ctx, 0, 0, 0);
@@ -11177,7 +11201,7 @@ static void test_shutdown(void)
     struct sockaddr_in addr, server_addr, client_addr;
     SOCKET listener, client, server;
     OVERLAPPED overlapped = {0};
-    DWORD size, flags = 0;
+    DWORD size, start, flags = 0;
     int ret, addrlen;
     char buffer[5];
     WSABUF wsabuf;
@@ -11376,8 +11400,13 @@ static void test_shutdown(void)
     ret = send(server, "test", 5, 0);
     ok(ret == 5, "got %d\n", ret);
 
-    WSASetLastError(0xdeadbeef);
-    ret = recv(server, buffer, sizeof(buffer), 0);
+    /* On macOS the reset arrives after send() has returned. Until then recv() reports the end of the stream. */
+    start = GetTickCount();
+    do
+    {
+        WSASetLastError(0xdeadbeef);
+        ret = recv(server, buffer, sizeof(buffer), 0);
+    } while (!ret && GetTickCount() - start < 1000);
     ok(ret == -1, "got %d\n", ret);
     todo_wine ok(WSAGetLastError() == WSAECONNABORTED, "got error %u\n", WSAGetLastError());
 
@@ -11682,6 +11711,7 @@ static void compare_file2(HANDLE handle, SOCKET sock, int offset, const char *fi
             break;
         else if(!success)
             return;
+        wait_for_data(sock, n1, 1000);
         n2 = recv(sock, buf2, n1, 0);
         ok_(file,line)(n1 == n2, "Block %d size mismatch (%ld != %ld)\n", i, n1, n2);
         ok_(file,line)(memcmp(buf1, buf2, n2) == 0, "Block %d failed\n", i);
@@ -11764,6 +11794,7 @@ static void test_TransmitFile(void)
     buffers.TailLength = sizeof(footer_msg);
     bret = pTransmitFile(client, NULL, 0, 0, NULL, &buffers, 0);
     ok(bret, "TransmitFile failed unexpectedly.\n");
+    wait_for_data(dest, sizeof(header_msg) + sizeof(footer_msg), 1000);
     iret = recv(dest, buf, sizeof(buf), 0);
     ok(iret == sizeof(header_msg)+sizeof(footer_msg),
        "Returned an unexpected buffer from TransmitFile: %d\n", iret );
@@ -11785,10 +11816,12 @@ static void test_TransmitFile(void)
     SetFilePointer(file, 0, NULL, FILE_BEGIN);
     bret = pTransmitFile(client, file, 0, 0, NULL, &buffers, 0);
     ok(bret, "TransmitFile failed unexpectedly.\n");
+    wait_for_data(dest, sizeof(header_msg), 1000);
     iret = recv(dest, buf, sizeof(header_msg), 0);
     ok(memcmp(buf, &header_msg[0], sizeof(header_msg)) == 0,
        "TransmitFile header buffer did not match!\n");
     compare_file(file, dest, 0);
+    wait_for_data(dest, sizeof(footer_msg), 1000);
     iret = recv(dest, buf, sizeof(footer_msg), 0);
     ok(memcmp(buf, &footer_msg[0], sizeof(footer_msg)) == 0,
        "TransmitFile footer buffer did not match!\n");
@@ -11843,10 +11876,12 @@ static void test_TransmitFile(void)
     ok(total_sent == (file_size + buffers.HeadLength + buffers.TailLength),
        "Overlapped TransmitFile sent an unexpected number of bytes (%ld != %ld).\n",
        total_sent, file_size  + buffers.HeadLength + buffers.TailLength);
+    wait_for_data(dest, sizeof(header_msg), 1000);
     iret = recv(dest, buf, sizeof(header_msg), 0);
     ok(memcmp(buf, &header_msg[0], sizeof(header_msg)) == 0,
        "TransmitFile header buffer did not match!\n");
     compare_file(file, dest, 0);
+    wait_for_data(dest, sizeof(footer_msg), 1000);
     iret = recv(dest, buf, sizeof(footer_msg), 0);
     ok(memcmp(buf, &footer_msg[0], sizeof(footer_msg)) == 0,
        "TransmitFile footer buffer did not match!\n");
@@ -16029,6 +16064,7 @@ static void test_connect_udp(void)
     ok(ret == 4, "got %d\n", ret);
 
     memset(buffer, 0xcc, sizeof(buffer));
+    wait_for_data(server, 4, 1000);
     ret = recv(server, buffer, sizeof(buffer), 0);
     ok(ret == 4, "got %d\n", ret);
     ok(!memcmp(buffer, "data", 4), "got %s\n", debugstr_an(buffer, ret));
