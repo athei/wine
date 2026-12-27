@@ -3047,6 +3047,145 @@ static void CALLBACK blocked_work_cb(TP_CALLBACK_INSTANCE *instance, void *userd
     blocked_cb(instance, userdata);
 }
 
+struct waiter
+{
+    TP_WORK *work;
+    TP_IO *io;
+    HANDLE thread, started, begin, finished;
+};
+
+static DWORD CALLBACK waiter_thread(void *param)
+{
+    struct waiter *waiter = param;
+
+    SetEvent(waiter->started);
+    WaitForSingleObject(waiter->begin, INFINITE);
+    if (waiter->work) pTpWaitForWork(waiter->work, FALSE);
+    else pTpWaitForIoCompletion(waiter->io, FALSE);
+    SetEvent(waiter->finished);
+    return 0;
+}
+
+/* Starts a thread that waits for the callbacks of an object after begin_waiter(). */
+static void create_waiter(struct waiter *waiter, TP_WORK *work, TP_IO *io)
+{
+    DWORD result;
+
+    waiter->work = work;
+    waiter->io = io;
+    waiter->started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    waiter->begin = CreateEventW(NULL, TRUE, FALSE, NULL);
+    waiter->finished = CreateEventW(NULL, TRUE, FALSE, NULL);
+    waiter->thread = CreateThread(NULL, 0, waiter_thread, waiter, 0, NULL);
+    ok(waiter->thread != NULL, "failed to create thread, error %lu\n", GetLastError());
+    result = WaitForSingleObject(waiter->started, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+}
+
+static void begin_waiter(struct waiter *waiter)
+{
+    DWORD result;
+
+    SetEvent(waiter->begin);
+    result = WaitForSingleObject(waiter->finished, 200);
+    ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
+}
+
+static BOOL waiter_finished(struct waiter *waiter)
+{
+    DWORD result = WaitForSingleObject(waiter->finished, 2000);
+
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    return result == WAIT_OBJECT_0;
+}
+
+static void close_waiter(struct waiter *waiter)
+{
+    WaitForSingleObject(waiter->thread, 5000);
+    CloseHandle(waiter->thread);
+    CloseHandle(waiter->started);
+    CloseHandle(waiter->begin);
+    CloseHandle(waiter->finished);
+}
+
+/* A thread waits for a callback that another one cancels. */
+static void test_cancel_waited_work(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct callback_info info;
+    struct waiter waiter;
+    TP_WORK *busy, *work;
+    NTSTATUS status;
+    TP_POOL *pool;
+    DWORD result;
+
+    init_callback_info(&info, &environment);
+    status = pTpAllocPool(&pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    pTpSetPoolMaxThreads(pool, 1);
+    environment.Pool = pool;
+    status = pTpAllocWork(&busy, blocked_work_cb, &info, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    status = pTpAllocWork(&work, unexpected_work_cb, NULL, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    create_waiter(&waiter, work, NULL);
+
+    pTpPostWork(busy);
+    result = WaitForSingleObject(info.semaphore, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    pTpPostWork(work);
+    begin_waiter(&waiter);
+    pTpWaitForWork(work, TRUE);
+    /* the thread that hangs uses the object */
+    if (!waiter_finished(&waiter)) return;
+
+    ReleaseSemaphore(info.unblock, 1, NULL);
+    pTpWaitForWork(busy, FALSE);
+    pTpReleaseWork(busy);
+    pTpReleaseWork(work);
+    pTpReleasePool(pool);
+    close_waiter(&waiter);
+    close_callback_info(&info);
+}
+
+static void test_cancel_waited_io(void)
+{
+    struct io_cb_ctx userdata = {};
+    struct waiter waiter;
+    HANDLE server, client;
+    OVERLAPPED ovl = {};
+    char in[1], name[50];
+    NTSTATUS status;
+    DWORD size;
+    TP_IO *io;
+    BOOL ret;
+
+    sprintf(name, "\\\\.\\pipe\\wine_tp_waited_test_%lu", GetCurrentProcessId());
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
+    ok(server != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+    ok(client != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
+    status = pTpAllocIoCompletion(&io, server, io_cb, &userdata, NULL);
+    ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
+    create_waiter(&waiter, NULL, io);
+
+    pTpStartAsyncIoOperation(io);
+    ret = ReadFile(server, in, sizeof(in), NULL, &ovl);
+    ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+    begin_waiter(&waiter);
+    pTpWaitForIoCompletion(io, TRUE);
+    if (!waiter_finished(&waiter)) return;
+
+    ret = WriteFile(client, "", 1, &size, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+    pTpReleaseIoCompletion(io);
+    Sleep(100);
+    ok(!userdata.count, "callback ran %u times\n", userdata.count);
+    close_waiter(&waiter);
+    CloseHandle(server);
+    CloseHandle(client);
+}
+
 /* An object does not keep its callback library loaded, and a callback does not run without it. */
 static void test_unload_library(void)
 {
@@ -3759,6 +3898,8 @@ START_TEST(threadpool)
         else if (!strcmp(argv[2], "remove_next_wait")) test_remove_next_wait();
         else if (!strcmp(argv[2], "replace_waits")) test_replace_waits();
         else if (!strcmp(argv[2], "repeated_timeout")) test_repeated_timeout();
+        else if (!strcmp(argv[2], "cancel_waited_work")) test_cancel_waited_work();
+        else if (!strcmp(argv[2], "cancel_waited_io")) test_cancel_waited_io();
         else if (!strcmp(argv[2], "unload_library")) test_unload_library();
         else if (!strcmp(argv[2], "unload_worker")) test_unload_worker();
         else if (!strcmp(argv[2], "unload_wait")) test_unload_wait();
@@ -3801,6 +3942,8 @@ START_TEST(threadpool)
     test_tp_wait_early_closure();
     run_in_child_process("close_groups_waits");
     run_in_child_process("close_groups_timers");
+    run_in_child_process("cancel_waited_work");
+    run_in_child_process("cancel_waited_io");
     run_in_child_process("unload_library");
     run_in_child_process("unload_worker");
     run_in_child_process("unload_wait");

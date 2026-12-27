@@ -2169,6 +2169,33 @@ static void tp_object_submit( struct threadpool_object *object, BOOL signaled )
     RtlLeaveCriticalSection( &pool->cs );
 }
 
+static BOOL object_is_finished( struct threadpool_object *object, BOOL group )
+{
+    if (object->num_pending_callbacks)
+        return FALSE;
+    if (object->type == TP_OBJECT_TYPE_IO && object->u.io.pending_count)
+        return FALSE;
+
+    if (group)
+        return !object->num_running_callbacks;
+    else
+        return !object->num_associated_callbacks;
+}
+
+/***********************************************************************
+ *           tp_object_wake_waiters    (internal)
+ *
+ * Wakes the threads that wait for the callbacks of an object, if none is
+ * left. object->pool->cs has to be held.
+ */
+static void tp_object_wake_waiters( struct threadpool_object *object )
+{
+    if (object_is_finished( object, TRUE ))
+        RtlWakeAllConditionVariable( &object->group_finished_event );
+    if (object_is_finished( object, FALSE ))
+        RtlWakeAllConditionVariable( &object->finished_event );
+}
+
 /***********************************************************************
  *           tp_object_cancel    (internal)
  *
@@ -2194,23 +2221,11 @@ static void tp_object_cancel( struct threadpool_object *object )
         object->u.io.skipped_count += object->u.io.pending_count;
         object->u.io.pending_count = 0;
     }
+    tp_object_wake_waiters( object );
     RtlLeaveCriticalSection( &pool->cs );
 
     while (pending_callbacks--)
         tp_object_release( object );
-}
-
-static BOOL object_is_finished( struct threadpool_object *object, BOOL group )
-{
-    if (object->num_pending_callbacks)
-        return FALSE;
-    if (object->type == TP_OBJECT_TYPE_IO && object->u.io.pending_count)
-        return FALSE;
-
-    if (group)
-        return !object->num_running_callbacks;
-    else
-        return !object->num_associated_callbacks;
 }
 
 /***********************************************************************
@@ -2229,10 +2244,7 @@ static void tp_object_drop_callback( struct threadpool_object *object )
     /* Simple callbacks have no other chance to be shut down. */
     else if (object->type == TP_OBJECT_TYPE_SIMPLE) object->shutdown = TRUE;
 
-    if (object_is_finished( object, TRUE ))
-        RtlWakeAllConditionVariable( &object->group_finished_event );
-    if (object_is_finished( object, FALSE ))
-        RtlWakeAllConditionVariable( &object->finished_event );
+    tp_object_wake_waiters( object );
 }
 
 /***********************************************************************
