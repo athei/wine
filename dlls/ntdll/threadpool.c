@@ -2212,6 +2212,8 @@ static void tp_object_cancel( struct threadpool_object *object )
         pending_callbacks = object->num_pending_callbacks;
         object->num_pending_callbacks = 0;
         list_remove( &object->pool_entry );
+        assert( pool->num_busy_workers );
+        pool->num_busy_workers--;
 
         if (object->type == TP_OBJECT_TYPE_WAIT)
             object->u.wait.signaled = 0;

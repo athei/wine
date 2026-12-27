@@ -25,6 +25,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winternl.h"
+#include "tlhelp32.h"
 #include "wine/test.h"
 
 static NTSTATUS (WINAPI *pTpAllocCleanupGroup)(TP_CLEANUP_GROUP **);
@@ -1081,6 +1082,11 @@ static void CALLBACK work2_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP
     InterlockedExchangeAdd((LONG *)userdata, 0x10000);
 }
 
+static void CALLBACK release_semaphore_work_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_WORK *work)
+{
+    ReleaseSemaphore(userdata, 1, NULL);
+}
+
 static void test_tp_work(void)
 {
     TP_CALLBACK_ENVIRON environment;
@@ -1123,6 +1129,69 @@ static void test_tp_work(void)
     /* cleanup */
     pTpReleaseWork(work);
     pTpReleasePool(pool);
+}
+
+static unsigned int count_threads(void)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 entry = {.dwSize = sizeof(entry)};
+    unsigned int count = 0;
+    BOOL ret;
+
+    ok(snapshot != INVALID_HANDLE_VALUE, "CreateToolhelp32Snapshot failed, error %lu\n", GetLastError());
+    for (ret = Thread32First(snapshot, &entry); ret; ret = Thread32Next(snapshot, &entry))
+        if (entry.th32OwnerProcessID == GetCurrentProcessId()) count++;
+    CloseHandle(snapshot);
+    return count;
+}
+
+/* A cancelled callback occupies no thread of the pool. */
+static void test_tp_work_cancelled(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    unsigned int i, before, after;
+    TP_WORK *busy, *work;
+    LONG userdata = 0;
+    HANDLE semaphore;
+    NTSTATUS status;
+    TP_POOL *pool;
+
+    semaphore = CreateSemaphoreW(NULL, 0, 50, NULL);
+    ok(semaphore != NULL, "failed to create semaphore\n");
+    status = pTpAllocPool(&pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    pTpSetPoolMaxThreads(pool, 1);
+    memset(&environment, 0, sizeof(environment));
+    environment.Version = 1;
+    environment.Pool = pool;
+    status = pTpAllocWork(&busy, work_cb, &userdata, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    status = pTpAllocWork(&work, release_semaphore_work_cb, semaphore, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+
+    pTpPostWork(busy);
+    for (i = 0; i < 50; i++)
+    {
+        pTpPostWork(work);
+        pTpWaitForWork(work, TRUE);
+    }
+    pTpWaitForWork(busy, FALSE);
+    ok(userdata == 1, "expected userdata = 1, got %lu\n", userdata);
+    pTpSetPoolMaxThreads(pool, 100);
+
+    before = count_threads();
+    for (i = 0; i < 50; i++)
+    {
+        pTpPostWork(work);
+        pTpWaitForWork(work, FALSE);
+    }
+    after = count_threads();
+    ok(after < before + 10, "%u threads before, %u threads after\n", before, after);
+
+    pTpReleaseWork(busy);
+    pTpReleaseWork(work);
+    pTpReleasePool(pool);
+    CloseHandle(semaphore);
 }
 
 static void test_tp_work_scheduler(void)
@@ -3925,6 +3994,7 @@ START_TEST(threadpool)
 
     test_tp_simple();
     test_tp_work();
+    test_tp_work_cancelled();
     test_tp_work_scheduler();
     test_tp_group_wait();
     test_tp_group_cancel();
