@@ -2784,6 +2784,16 @@ static int connect_host_socket( struct sock *sock, int unix_fd, const union unix
         errno = EAFNOSUPPORT;
         return -1;
     }
+    /* macOS refuses port 0, which Windows allows. Use the 'discard' service, like a send without a port does. */
+    if (sock->type == WS_SOCK_DGRAM &&
+        ((addr->addr.sa_family == AF_INET && !addr->in.sin_port) || (addr->addr.sa_family == AF_INET6 && !addr->in6.sin6_port)))
+    {
+        union unix_sockaddr discard = *addr;
+
+        if (addr->addr.sa_family == AF_INET) discard.in.sin_port = htons( 9 );
+        else discard.in6.sin6_port = htons( 9 );
+        return connect( unix_fd, &discard.addr, len );
+    }
 #endif
     return connect( unix_fd, &addr->addr, len );
 }
