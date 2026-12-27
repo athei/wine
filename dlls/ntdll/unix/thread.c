@@ -1097,6 +1097,14 @@ static void contexts_to_server( struct context_data server_contexts[2], CONTEXT 
     if (native_context)
     {
         context_to_server( &server_contexts[count++], native_machine, native_context, native_machine );
+#ifdef __aarch64__
+        /* contexts from RtlCaptureContext() and of x64 code come without x18 */
+        if (!(server_contexts[0].flags & SERVER_CTX_TLS))
+        {
+            server_contexts[0].flags |= SERVER_CTX_TLS;
+            server_contexts[0].tls.arm64_x18 = (ULONG_PTR)NtCurrentTeb();
+        }
+#endif
         if (wow_context) context_to_server( &server_contexts[count++], main_image_info.Machine,
                                             wow_context, main_image_info.Machine );
         else if (native_machine != main_image_info.Machine)

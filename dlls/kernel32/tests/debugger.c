@@ -874,6 +874,76 @@ static void test_ExitCode(void)
     }
 }
 
+/* a debugger writes back the context of a raised exception and continues it as handled */
+static void test_raise_context(void)
+{
+    char cmd[MAX_PATH];
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA si = { sizeof(si) };
+    BOOL ret, raised = FALSE, exited = FALSE;
+    CONTEXT ctx;
+    DEBUG_EVENT ev;
+    HANDLE thread;
+    DWORD status;
+
+    sprintf(cmd, "%s debugger raise_continue", myARGV[0]);
+    ret = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, DEBUG_PROCESS, NULL, NULL, &si, &pi);
+    ok(ret, "CreateProcess failed, last error %#lx.\n", GetLastError());
+    if (!ret) return;
+
+    while (!exited)
+    {
+        ret = WaitForDebugEvent(&ev, 10000);
+        ok(ret, "WaitForDebugEvent failed, last error %#lx.\n", GetLastError());
+        if (!ret)
+        {
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        status = DBG_CONTINUE;
+        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT)
+        {
+            ok(ev.u.ExitProcess.dwExitCode == 0x42, "got exit code %#lx\n", ev.u.ExitProcess.dwExitCode);
+            exited = TRUE;
+        }
+        else if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT &&
+                 ev.u.Exception.ExceptionRecord.ExceptionCode == RAISE_CODE)
+        {
+            raised = TRUE;
+            thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, ev.dwThreadId);
+            ok(thread != NULL, "OpenThread failed, last error %#lx.\n", GetLastError());
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.ContextFlags = CONTEXT_ALL;
+            ret = GetThreadContext(thread, &ctx);
+            ok(ret, "GetThreadContext failed, last error %#lx.\n", GetLastError());
+#ifdef __aarch64__
+            {
+                THREAD_BASIC_INFORMATION info = { 0 };
+
+                NtQueryInformationThread(thread, ThreadBasicInformation, &info, sizeof(info), NULL);
+                ok(ctx.X18 == (ULONG_PTR)info.TebBaseAddress, "got x18 %#I64x, expected %p\n",
+                   ctx.X18, info.TebBaseAddress);
+            }
+#endif
+            ret = SetThreadContext(thread, &ctx);
+            ok(ret, "SetThreadContext failed, last error %#lx.\n", GetLastError());
+            CloseHandle(thread);
+        }
+        else if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT &&
+                 ev.u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_BREAKPOINT)
+        {
+            ok(!raised, "got exception %#lx at %p\n", ev.u.Exception.ExceptionRecord.ExceptionCode,
+               ev.u.Exception.ExceptionRecord.ExceptionAddress);
+            status = DBG_EXCEPTION_NOT_HANDLED;
+        }
+        ret = ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status);
+        ok(ret, "ContinueDebugEvent failed, last error %#lx.\n", GetLastError());
+    }
+    ok(raised, "the exception was not reported\n");
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
 static void test_RemoteDebugger(void)
 {
     BOOL bret, present;
@@ -2568,6 +2638,11 @@ START_TEST(debugger)
     {
         doCrash(myARGC >= 4 ? myARGV[3] : NULL);
     }
+    else if (myARGC >= 3 && !strcmp(myARGV[2], "raise_continue"))
+    {
+        RaiseException(RAISE_CODE, 0, 0, NULL);
+        ExitProcess(0x42);
+    }
     else if (myARGC >= 3 && strncmp(myARGV[2], "dbg,", 4) == 0)
     {
         doDebugger(myARGC, myARGV);
@@ -2592,6 +2667,7 @@ START_TEST(debugger)
     else
     {
         test_ExitCode();
+        test_raise_context();
         test_RemoteDebugger();
         test_debug_loop(myARGC, myARGV);
         test_debug_loop_wow64();
