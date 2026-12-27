@@ -225,7 +225,7 @@ static UINT ime_set_composition_status( HIMC himc, BOOL composition )
 
 /* The driver's open status only reaches the active context. Give it to a context that becomes
  * active later, but only once: a context that the application closes after that stays closed. */
-static BOOL ime_update_open_status( HIMC himc, BOOL force )
+static BOOL ime_update_open_status( HIMC himc )
 {
     BOOL status = NtUserGetThreadInfo()->ime_open, update = FALSE;
     struct ime_private *priv;
@@ -235,7 +235,7 @@ static BOOL ime_update_open_status( HIMC himc, BOOL force )
     if (!(ctx = ImmLockIMC( himc ))) return FALSE;
     if ((priv = ImmLockIMCC( ctx->hPrivate )))
     {
-        update = force || priv->driver_open != status;
+        update = priv->driver_open != status;
         /* before ImmSetOpenStatus, as the application may change the status or the focus in IMN_SETOPENSTATUS */
         priv->driver_open = status;
         ImmUnlockIMCC( ctx->hPrivate );
@@ -447,7 +447,7 @@ static LRESULT ime_ui_notify( HIMC himc, HWND hwnd, WPARAM wparam, LPARAM lparam
     switch (wparam)
     {
     case IMN_WINE_SET_OPEN_STATUS:
-        return ime_update_open_status( himc, TRUE );
+        return ime_update_open_status( himc );
     case IMN_WINE_SET_COMP_STRING:
         return ime_set_comp_string( himc, lparam );
     default:
@@ -570,7 +570,7 @@ BOOL WINAPI ImeSetActiveContext( HIMC himc, BOOL flag )
         }
         ime_send_message( himc, msg, 0, 0 );
     }
-    if (flag) ime_update_open_status( himc, FALSE );
+    if (flag) ime_update_open_status( himc );
     return TRUE;
 }
 
