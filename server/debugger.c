@@ -501,7 +501,11 @@ void debugger_detach( struct process *process, struct debug_obj *debug_obj )
         if (event->sender->process != process) continue;
 
         assert( event->state != EVENT_CONTINUED );
-        event->status = DBG_CONTINUE;
+        /* an unhandled exception still ends the process */
+        if (event->data.code == DbgExceptionStateChange && !event->data.exception.first)
+            event->status = DBG_EXCEPTION_NOT_HANDLED;
+        else
+            event->status = DBG_CONTINUE;
         event->state  = EVENT_CONTINUED;
         signal_sync( (struct object *)event->sync );
         unlink_event( debug_obj, event );

@@ -311,6 +311,7 @@ static DWORD dbg_handle_exception(const EXCEPTION_RECORD* rec, BOOL first_chance
 }
 
 static BOOL tgt_process_active_close_process(struct dbg_process* pcs, BOOL kill);
+static BOOL dbg_report_only; /* TRUE when a crash is reported without a user */
 
 void fetch_module_name(void *name_addr, void* mod_addr, WCHAR* buffer, size_t bufsz)
 {
@@ -946,6 +947,7 @@ enum dbg_start dbg_active_auto(int argc, char* argv[])
                                          "detach",
                                          NULL);
     if (input == INVALID_HANDLE_VALUE) return start_error_parse;
+    dbg_report_only = TRUE;
 
     /* debuggee can terminate before we get the first exception.
      * so wait either until first exception, or process detach, or timeout
@@ -1040,6 +1042,7 @@ enum dbg_start dbg_active_minidump(int argc, char* argv[])
     }
     hFile = parser_generate_command_file(tmp, "detach", NULL);
     if (hFile == INVALID_HANDLE_VALUE) return start_error_parse;
+    dbg_report_only = TRUE;
 
     if (dbg_curr_process->active_debuggee)
         dbg_active_wait_for_first_exception();
@@ -1072,7 +1075,10 @@ static BOOL tgt_process_active_close_process(struct dbg_process* pcs, BOOL kill)
         if (dbg_curr_thread->in_exception)
         {
             dbg_curr_process->be_cpu->set_context(dbg_curr_thread->handle, &dbg_context);
-            ContinueDebugEvent(dbg_curr_pid, dbg_curr_tid, DBG_CONTINUE);
+            /* a reported crash ends the process with the exception's code */
+            ContinueDebugEvent(dbg_curr_pid, dbg_curr_tid,
+                               dbg_report_only && !dbg_curr_thread->first_chance ?
+                               DBG_EXCEPTION_NOT_HANDLED : DBG_CONTINUE);
         }
     }
 

@@ -190,7 +190,16 @@ static void run_background_thread(void)
     CloseHandle(thread);
 }
 
-static void doCrash(void)
+#define RAISE_CODE 0xe0000007
+
+static DWORD WINAPI raise_proc(void *arg)
+{
+    RaiseException(RAISE_CODE, EXCEPTION_NONCONTINUABLE, 0, NULL);
+    ExitProcess(1);
+}
+
+/* mode is NULL to write to a bad address, or "raise" or "raise2" to raise an exception in one or two threads */
+static void doCrash(const char *mode)
 {
     volatile char* p;
 
@@ -202,6 +211,11 @@ static void doCrash(void)
 
     /* Just crash */
     trace("child: crashing...\n");
+    if (mode)
+    {
+        if (!strcmp(mode, "raise2")) CreateThread(NULL, 0, raise_proc, NULL, 0, NULL);
+        raise_proc(NULL);
+    }
     p=NULL;
     *p=0;
 }
@@ -557,7 +571,8 @@ static void doDebugger(int argc, char** argv)
     {
         next_event(&ctx, WAIT_EVENT_TIMEOUT);
         ok(ctx.ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT, "dwDebugEventCode = %ld\n", ctx.ev.dwDebugEventCode);
-        ok(ctx.ev.u.Exception.ExceptionRecord.ExceptionCode == STATUS_ACCESS_VIOLATION, "ExceptionCode = %lx\n",
+        ok(ctx.ev.u.Exception.ExceptionRecord.ExceptionCode ==
+           (strstr(myARGV[2], "raise") ? RAISE_CODE : STATUS_ACCESS_VIOLATION), "ExceptionCode = %lx\n",
            ctx.ev.u.Exception.ExceptionRecord.ExceptionCode);
     }
 
@@ -651,8 +666,8 @@ static void crash_and_debug(HKEY hkey, const char* argv0, const char* dbgtasks)
     ok(ret == ERROR_SUCCESS, "unable to set AeDebug/debugger: ret=%ld\n", ret);
     free(cmd);
 
-    cmd = malloc(strlen(argv0) + 16);
-    sprintf(cmd, "%s debugger crash", argv0);
+    cmd = malloc(strlen(argv0) + 22);
+    sprintf(cmd, "%s debugger crash%s", argv0, strstr(dbgtasks, "raise") ? " raise" : "");
 
     trace("running %s...\n", dbgtasks);
     memset(&startup, 0, sizeof(startup));
@@ -693,6 +708,8 @@ static void crash_and_debug(HKEY hkey, const char* argv0, const char* dbgtasks)
            broken(exit_code == WAIT_ABANDONED), /* NT4, W2K */
            "wrong exit code : %08lx\n", exit_code);
     }
+    else if (strstr(dbgtasks, "raise"))
+        ok(exit_code == RAISE_CODE, "wrong exit code : %08lx\n", exit_code);
     else
         ok(exit_code == STATUS_ACCESS_VIOLATION ||
            broken(exit_code == WAIT_ABANDONED), /* NT4, W2K, W2K3 */
@@ -730,7 +747,7 @@ static void crash_and_debug(HKEY hkey, const char* argv0, const char* dbgtasks)
     DeleteFileA(dbglog);
 }
 
-static void crash_and_winedbg(HKEY hkey, const char* argv0)
+static void crash_and_winedbg(HKEY hkey, const char* argv0, const char* mode, DWORD expect)
 {
     BOOL bRet;
     DWORD ret;
@@ -742,8 +759,8 @@ static void crash_and_winedbg(HKEY hkey, const char* argv0)
     ret=RegSetValueExA(hkey, "auto", 0, REG_SZ, (BYTE*)"1", 2);
     ok(ret == ERROR_SUCCESS, "unable to set AeDebug/auto: ret=%ld\n", ret);
 
-    cmd = malloc(strlen(argv0)+15+1);
-    sprintf(cmd, "%s debugger crash", argv0);
+    cmd = malloc(strlen(argv0)+16+strlen(mode)+1);
+    sprintf(cmd, "%s debugger crash %s", argv0, mode);
 
     memset(&startup, 0, sizeof(startup));
     startup.cb = sizeof(startup);
@@ -758,7 +775,7 @@ static void crash_and_winedbg(HKEY hkey, const char* argv0)
     ok(WaitForSingleObject(info.hProcess, 60000) == WAIT_OBJECT_0, "Timed out waiting for the child to crash\n");
     bRet = GetExitCodeProcess(info.hProcess, &exit_code);
     ok(bRet, "GetExitCodeProcess failed: err=%ld\n", GetLastError());
-    ok(exit_code == STATUS_ACCESS_VIOLATION, "exit code = %08lx\n", exit_code);
+    ok(exit_code == expect, "%s: exit code = %08lx\n", mode, exit_code);
     CloseHandle(info.hProcess);
 }
 
@@ -817,7 +834,9 @@ static void test_ExitCode(void)
             save_value(hkeyWinedbg, "ShowCrashDialog", &crash_dlg_value);
             RegSetValueExA(hkeyWinedbg, "ShowCrashDialog", 0, REG_DWORD, (BYTE *)&zero, sizeof(DWORD));
             ignore_exceptions(TRUE);
-            crash_and_winedbg(hkey, test_exe);
+            crash_and_winedbg(hkey, test_exe, "", STATUS_ACCESS_VIOLATION);
+            crash_and_winedbg(hkey, test_exe, "raise", RAISE_CODE);
+            crash_and_winedbg(hkey, test_exe, "raise2", RAISE_CODE);
             ignore_exceptions(FALSE);
             restore_value(hkeyWinedbg, &crash_dlg_value);
             RegCloseKey(hkeyWinedbg);
@@ -840,6 +859,7 @@ static void test_ExitCode(void)
     crash_and_debug(hkey, test_exe, "dbg,attach,event,detach");
     crash_and_debug(hkey, test_exe, "dbg,attach,detach,late");
     crash_and_debug(hkey, test_exe, "dbg,attach,process,event,detach");
+    crash_and_debug(hkey, test_exe, "dbg,attach,process,event,detach,raise");
 
     if (disposition == REG_CREATED_NEW_KEY)
     {
@@ -2546,7 +2566,7 @@ START_TEST(debugger)
     myARGC=winetest_get_mainargs(&myARGV);
     if (myARGC >= 3 && strcmp(myARGV[2], "crash") == 0)
     {
-        doCrash();
+        doCrash(myARGC >= 4 ? myARGV[3] : NULL);
     }
     else if (myARGC >= 3 && strncmp(myARGV[2], "dbg,", 4) == 0)
     {
