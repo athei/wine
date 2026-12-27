@@ -2640,6 +2640,21 @@ static struct accept_req *alloc_accept_req( struct sock *sock, struct sock *acce
     return req;
 }
 
+static int connect_host_socket( struct sock *sock, int unix_fd, const union unix_sockaddr *addr, socklen_t len )
+{
+#ifdef __APPLE__
+    /* connect() on macOS disconnects the socket for AF_UNSPEC as well, but returns an error.
+     * disconnectx() fails if the socket has no peer. */
+    if (addr->addr.sa_family == AF_UNSPEC && sock->state == SOCK_CONNECTIONLESS)
+    {
+        if (!disconnectx( unix_fd, SAE_ASSOCID_ANY, SAE_CONNID_ANY )) return 0;
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+#endif
+    return connect( unix_fd, &addr->addr, len );
+}
+
 static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
 {
     struct sock *sock = get_fd_user( fd );
@@ -2868,7 +2883,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         }
 
         memcpy( &peer_addr, &unix_addr, sizeof(unix_addr) );
-        ret = connect( unix_fd, &unix_addr.addr, unix_len );
+        ret = connect_host_socket( sock, unix_fd, &unix_addr, unix_len );
         if (ret < 0 && errno == ECONNABORTED)
         {
             /* On Linux with nonblocking socket if the previous connect() failed for any reason (including

@@ -16015,9 +16015,13 @@ static void test_connect_time(void)
 static void test_connect_udp(void)
 {
     const struct sockaddr_in bind_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    struct sockaddr_in addr, ret_addr;
+    struct sockaddr_in addr, ret_addr, server_addr, client_addr;
+    struct sockaddr_in6 addr6, ret_addr6;
+    OVERLAPPED overlapped = {0};
+    DWORD size, flags = 0;
     SOCKET client, server;
     char buffer[5];
+    WSABUF wsabuf;
     int ret, len;
 
     client = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -16029,6 +16033,14 @@ static void test_connect_udp(void)
     ret = send(client, "data", 4, 0);
     ok(ret == -1, "got %d\n", ret);
     ok(GetLastError() == WSAENOTCONN, "got error %lu\n", GetLastError());
+
+    /* A socket without a peer cannot be disconnected. */
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_UNSPEC;
+    SetLastError(0xdeadbeef);
+    ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
+    ok(ret == -1, "got %d\n", ret);
+    todo_wine ok(GetLastError() == WSAEAFNOSUPPORT, "got error %lu\n", GetLastError());
 
     SetLastError(0xdeadbeef);
     ret = recv(server, buffer, sizeof(buffer), 0);
@@ -16085,6 +16097,18 @@ static void test_connect_udp(void)
     ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
     ok(!ret, "got error %lu\n", GetLastError());
 
+    /* A receive that is pending goes on when the socket is disconnected. */
+    len = sizeof(client_addr);
+    ret = getsockname(client, (struct sockaddr *)&client_addr, &len);
+    ok(!ret, "got error %lu\n", GetLastError());
+    memset(buffer, 0xcc, sizeof(buffer));
+    wsabuf.buf = buffer;
+    wsabuf.len = sizeof(buffer);
+    overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ret = WSARecv(client, &wsabuf, 1, NULL, &flags, &overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(GetLastError() == ERROR_IO_PENDING, "got error %lu\n", GetLastError());
+
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_UNSPEC;
     ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
@@ -16094,7 +16118,81 @@ static void test_connect_udp(void)
     ok(ret == -1, "got %d\n", ret);
     ok(GetLastError() == WSAENOTCONN, "got error %lu\n", GetLastError());
 
+    SetLastError(0xdeadbeef);
+    ret = send(client, "data", 4, 0);
+    ok(ret == -1, "got %d\n", ret);
+    ok(GetLastError() == WSAENOTCONN, "got error %lu\n", GetLastError());
+
+    ret = WaitForSingleObject(overlapped.hEvent, 0);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+    ret = sendto(server, "data", 4, 0, (struct sockaddr *)&client_addr, sizeof(client_addr));
+    ok(ret == 4, "got %d\n", ret);
+    ret = WaitForSingleObject(overlapped.hEvent, 1000);
+    ok(!ret, "got %d\n", ret);
+    ret = GetOverlappedResult((HANDLE)client, &overlapped, &size, FALSE);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(size == 4, "got size %lu\n", size);
+    ok(!memcmp(buffer, "data", 4), "got %s\n", debugstr_an(buffer, 4));
+    CloseHandle(overlapped.hEvent);
+
+    SetLastError(0xdeadbeef);
+    ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
+    ok(ret == -1, "got %d\n", ret);
+    todo_wine ok(GetLastError() == WSAEAFNOSUPPORT, "got error %lu\n", GetLastError());
+
+    /* It can be connected again. */
+    len = sizeof(server_addr);
+    ret = getsockname(server, (struct sockaddr *)&server_addr, &len);
+    ok(!ret, "got error %lu\n", GetLastError());
+    ret = connect(client, (struct sockaddr *)&server_addr, sizeof(server_addr));
+    ok(!ret, "got error %lu\n", GetLastError());
+    ret = getpeername(client, (struct sockaddr *)&ret_addr, &len);
+    ok(!ret, "got error %lu\n", GetLastError());
+    ok(!memcmp(&ret_addr, &server_addr, sizeof(ret_addr)), "addresses didn't match\n");
+    ret = send(client, "data", 4, 0);
+    ok(ret == 4, "got %d\n", ret);
+    wait_for_data(server, 4, 1000);
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == 4, "got %d\n", ret);
+
     closesocket(server);
+    closesocket(client);
+
+    client = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (client == INVALID_SOCKET)
+    {
+        skip("IPv6 is not supported\n");
+        return;
+    }
+    memset(&addr6, 0, sizeof(addr6));
+    addr6.sin6_family = AF_INET6;
+    addr6.sin6_port = server_addr.sin_port;
+    addr6.sin6_addr.s6_addr[15] = 1;
+    ret = connect(client, (struct sockaddr *)&addr6, sizeof(addr6));
+    ok(!ret, "got error %lu\n", GetLastError());
+
+    /* The address has to be as long as one of the family of the socket. */
+    SetLastError(0xdeadbeef);
+    ret = connect(client, (struct sockaddr *)&addr, sizeof(addr));
+    todo_wine ok(ret == -1, "got %d\n", ret);
+    todo_wine ok(GetLastError() == WSAEFAULT, "got error %lu\n", GetLastError());
+
+    ret = connect(client, (struct sockaddr *)&addr6, sizeof(addr6));
+    ok(!ret, "got error %lu\n", GetLastError());
+    memset(&addr6, 0, sizeof(addr6));
+    addr6.sin6_family = AF_UNSPEC;
+    ret = connect(client, (struct sockaddr *)&addr6, sizeof(addr6));
+    ok(!ret, "got error %lu\n", GetLastError());
+    len = sizeof(ret_addr6);
+    SetLastError(0xdeadbeef);
+    ret = getpeername(client, (struct sockaddr *)&ret_addr6, &len);
+    ok(ret == -1, "got %d\n", ret);
+    ok(GetLastError() == WSAENOTCONN, "got error %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = send(client, "data", 4, 0);
+    ok(ret == -1, "got %d\n", ret);
+    ok(GetLastError() == WSAENOTCONN, "got error %lu\n", GetLastError());
+
     closesocket(client);
 }
 
