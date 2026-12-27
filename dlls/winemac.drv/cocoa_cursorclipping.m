@@ -93,14 +93,17 @@
 
 static void clip_cursor_location(CGRect cursorClipRect, CGPoint *location)
 {
+    /* The last pixel is half a point in retina mode. */
+    CGFloat pixel = retina_on ? 0.5 : 1;
+
     if (location->x < CGRectGetMinX(cursorClipRect))
         location->x = CGRectGetMinX(cursorClipRect);
     if (location->y < CGRectGetMinY(cursorClipRect))
         location->y = CGRectGetMinY(cursorClipRect);
-    if (location->x > CGRectGetMaxX(cursorClipRect) - 1)
-        location->x = CGRectGetMaxX(cursorClipRect) - 1;
-    if (location->y > CGRectGetMaxY(cursorClipRect) - 1)
-        location->y = CGRectGetMaxY(cursorClipRect) - 1;
+    if (location->x > CGRectGetMaxX(cursorClipRect) - pixel)
+        location->x = CGRectGetMaxX(cursorClipRect) - pixel;
+    if (location->y > CGRectGetMaxY(cursorClipRect) - pixel)
+        location->y = CGRectGetMaxY(cursorClipRect) - pixel;
 }
 
 
