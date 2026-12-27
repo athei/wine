@@ -2270,19 +2270,19 @@ static CROSS_PROCESS_WORK_LIST *get_cross_process_work_list(void)
 
 
 /***********************************************************************
- *           queue_emulator_write
+ *           queue_emulator_work
  *
- * Tell the emulator that the Unix side writes to pages it trapped, so that it drops the code it compiled
- * from them. Only changes the shared list, without a lock, so it can be called from a signal handler.
+ * Queue work for the emulator of this process, as another process does. Only changes the shared list,
+ * without a lock, so it can be called from a signal handler.
  */
-static void queue_emulator_write( void *addr, size_t size )
+static void queue_emulator_work( UINT id, void *addr, size_t size, ULONG arg0, ULONG arg1 )
 {
     CROSS_PROCESS_WORK_LIST *list = get_cross_process_work_list();
     CROSS_PROCESS_WORK_ENTRY *entry;
     CROSS_PROCESS_WORK_HDR prev, new;
 
     if (!list) return;
-    TRACE( "%p-%p\n", addr, (char *)addr + size );
+    TRACE( "%u %p-%p %x %x\n", id, addr, (char *)addr + size, arg0, arg1 );
     do
     {
         prev.hdr = list->free_list.hdr;
@@ -2294,9 +2294,12 @@ static void queue_emulator_write( void *addr, size_t size )
 
     if (entry)
     {
-        entry->id   = CrossProcessMemoryWrite;
-        entry->addr = (ULONG_PTR)addr;
-        entry->size = size;
+        entry->id      = id;
+        entry->addr    = (ULONG_PTR)addr;
+        entry->size    = size;
+        entry->args[0] = arg0;
+        entry->args[1] = arg1;
+        entry->args[2] = 0;
     }
     do
     {
@@ -2309,6 +2312,18 @@ static void queue_emulator_write( void *addr, size_t size )
         else new.first = prev.first | CROSS_PROCESS_LIST_FLUSH;  /* no free entry, drop all code */
         new.counter = prev.counter + 1;
     } while (InterlockedCompareExchange64( &list->work_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+}
+
+
+/***********************************************************************
+ *           queue_emulator_write
+ *
+ * Tell the emulator that the Unix side writes to pages it trapped, so that it drops the code it compiled
+ * from them.
+ */
+static void queue_emulator_write( void *addr, size_t size )
+{
+    queue_emulator_work( CrossProcessMemoryWrite, addr, size, 0, 0 );
 }
 
 
@@ -6070,6 +6085,56 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         ERR( "out of memory for allocation, base %p size %08lx\n", base, size );
 
     return status;
+}
+
+
+/***********************************************************************
+ *           virtual_enter_foreign_call
+ *
+ * Called before a memory call through a process handle, holds the lock of the memory calls until
+ * virtual_leave_foreign_call(). A native process doesn't tell the emulator of this one what it does to
+ * the pages, so the emulator has to get that from here if it may have compiled code from them. Returns
+ * the size of the range then, 0 if there is nothing to tell. self is set when this process has made the
+ * call itself, and has told its emulator.
+ *
+ * Only pages that are executable and not writable count. Of a writable page, the emulator either traps
+ * the writes, which leaves it like that, or checks the code before each run. FEX does neither once it has
+ * given up its traps for Mono, and a call on such pages is missed here.
+ */
+SIZE_T virtual_enter_foreign_call( void *addr, SIZE_T size, BOOL self, sigset_t *sigset )
+{
+    char *page, *end, *base = ROUND_ADDR( addr, page_mask );
+    struct file_view *view;
+    SIZE_T count;
+    BYTE vprot;
+
+    server_enter_uninterrupted_section( &virtual_mutex, sigset );
+
+    if (self || !get_cross_process_work_list() || !(view = find_view( base, 0 ))) return 0;
+    end = (char *)view->base + view->size;
+    if (size) size = ROUND_SIZE( addr, size, page_mask );
+    if (size && size < end - base) end = base + size;
+
+    for (page = base; page < end; page += count)
+    {
+        count = get_vprot_range_size( page, end - page, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE |
+                                      VPROT_WRITECOPY | VPROT_EXEC, &vprot );
+        if (!(vprot & VPROT_COMMITTED) || (vprot & (VPROT_WRITE | VPROT_WRITECOPY))) continue;
+        if ((vprot & VPROT_EXEC) || ((vprot & VPROT_READ) && needs_force_exec( page ))) return end - base;
+    }
+    return 0;
+}
+
+
+/***********************************************************************
+ *           virtual_leave_foreign_call
+ *
+ * Queue the call for the emulator, as a process with an emulator of its own does, if code_size isn't 0.
+ */
+void virtual_leave_foreign_call( SIZE_T code_size, UINT id, void *addr, ULONG arg0, ULONG arg1, sigset_t *sigset )
+{
+    if (code_size) queue_emulator_work( id, addr, code_size, arg0, arg1 );
+    server_leave_uninterrupted_section( &virtual_mutex, sigset );
 }
 
 

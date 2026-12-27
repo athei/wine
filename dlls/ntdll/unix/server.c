@@ -494,7 +494,8 @@ static NTSTATUS invoke_user_apc( CONTEXT *context, const struct user_apc *apc, N
  */
 static void invoke_system_apc( const union apc_call *call, union apc_result *result, BOOL self )
 {
-    SIZE_T size, bits;
+    SIZE_T size, bits, code_size;
+    sigset_t sigset;
     void *addr;
 
     memset( result, 0, sizeof(*result) );
@@ -529,9 +530,13 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         if ((ULONG_PTR)addr == call->virtual_alloc.addr && size == call->virtual_alloc.size &&
             bits == call->virtual_alloc.zero_bits)
         {
+            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
             result->virtual_alloc.status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, bits, &size,
                                                                     call->virtual_alloc.op_type,
                                                                     call->virtual_alloc.prot );
+            if (result->virtual_alloc.status) code_size = 0;
+            virtual_leave_foreign_call( code_size, CrossProcessPostVirtualAlloc, addr,
+                                        call->virtual_alloc.op_type, call->virtual_alloc.prot, &sigset );
             result->virtual_alloc.addr = wine_server_client_ptr( addr );
             result->virtual_alloc.size = size;
         }
@@ -578,10 +583,14 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             ext[count].ULong64 = call->virtual_alloc_ex.attributes;
             count++;
         }
+        code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
         result->virtual_alloc_ex.status = NtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr, &size,
                                                                      call->virtual_alloc_ex.op_type,
                                                                      call->virtual_alloc_ex.prot,
                                                                      ext, count );
+        if (result->virtual_alloc_ex.status) code_size = 0;
+        virtual_leave_foreign_call( code_size, CrossProcessPostVirtualAlloc, addr,
+                                    call->virtual_alloc_ex.op_type, call->virtual_alloc_ex.prot, &sigset );
         result->virtual_alloc_ex.addr = wine_server_client_ptr( addr );
         result->virtual_alloc_ex.size = size;
         break;
@@ -592,8 +601,12 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         size = call->virtual_free.size;
         if ((ULONG_PTR)addr == call->virtual_free.addr && size == call->virtual_free.size)
         {
+            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
             result->virtual_free.status = NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size,
                                                                call->virtual_free.op_type );
+            if (result->virtual_free.status) code_size = 0;
+            virtual_leave_foreign_call( code_size, CrossProcessPostVirtualFree, addr,
+                                        call->virtual_free.op_type, 0, &sigset );
             result->virtual_free.addr = wine_server_client_ptr( addr );
             result->virtual_free.size = size;
         }
@@ -629,9 +642,17 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         size = call->virtual_protect.size;
         if ((ULONG_PTR)addr == call->virtual_protect.addr && size == call->virtual_protect.size)
         {
+            /* only WriteProcessMemory() passes both, and it queues its calls itself */
+            static const ULONG write_process_flags = PAGE_TARGETS_NO_UPDATE | PAGE_ENCLAVE_NO_CHANGE;
             ULONG prot;
+
+            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
             result->virtual_protect.status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size,
                                                                      call->virtual_protect.prot, &prot );
+            if (result->virtual_protect.status ||
+                (call->virtual_protect.prot & write_process_flags) == write_process_flags) code_size = 0;
+            virtual_leave_foreign_call( code_size, CrossProcessPostVirtualProtect, addr,
+                                        call->virtual_protect.prot, 0, &sigset );
             result->virtual_protect.addr = wine_server_client_ptr( addr );
             result->virtual_protect.size = size;
             result->virtual_protect.prot = prot;
