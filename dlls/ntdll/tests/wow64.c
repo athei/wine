@@ -865,6 +865,7 @@ static void test_wow64_shared_info( HANDLE process )
     memset( buffer, 0xcc, sizeof(buffer) );
     status = pRtlWow64GetSharedInfoProcess( process, &wow64, info );
     ok( !status, "RtlWow64GetSharedInfoProcess failed %lx\n", status );
+    if (status) return;
     ok( wow64 == TRUE, "wrong wow64 %u\n", wow64 );
     todo_wine_if (!info->NativeSystemPageSize) /* not set in old wow64 */
     {
