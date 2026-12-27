@@ -45,6 +45,9 @@
 #ifdef HAVE_NETINET_TCP_FSM_H
 #include <netinet/tcp_fsm.h>
 #endif
+#ifdef __APPLE__
+# include <netinet/icmp6.h>
+#endif
 #include <poll.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -2057,12 +2060,23 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
     }
 
     sockfd = socket( unix_family, unix_type, unix_protocol );
-#ifdef linux
+#if defined(linux) || defined(__APPLE__)
     if (sockfd == -1 && errno == EPERM && unix_type == SOCK_RAW
         && ((unix_family == AF_INET && unix_protocol == IPPROTO_ICMP)
             || (unix_family == AF_INET6 && unix_protocol == IPPROTO_ICMPV6)))
     {
         sockfd = socket( unix_family, SOCK_DGRAM, unix_protocol );
+#ifdef __APPLE__
+        if (sockfd != -1 && unix_family == AF_INET6)
+        {
+            /* the host also delivers the echo requests that arrive, unlike for IPv4 */
+            struct icmp6_filter filter;
+
+            ICMP6_FILTER_SETPASSALL( &filter );
+            ICMP6_FILTER_SETBLOCK( ICMP6_ECHO_REQUEST, &filter );
+            setsockopt( sockfd, IPPROTO_ICMPV6, ICMP6_FILTER, &filter, sizeof(filter) );
+        }
+#else
         if (sockfd != -1)
         {
             const int val = 1;
@@ -2080,6 +2094,7 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
                 setsockopt( sockfd, IPPROTO_IP, IP_PKTINFO, (const char *)&val, sizeof(val) );
             }
         }
+#endif
     }
 #endif
 

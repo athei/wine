@@ -901,6 +901,33 @@ static ssize_t fixup_icmp_over_dgram( struct msghdr *hdr, union unix_sockaddr *u
     return recv_len;
 }
 
+/* ICMP over a datagram socket on macOS delivers the IP header, but with the length of the data behind it and
+ * the fragment offset in host byte order. */
+static void fixup_host_ip_header( int fd, struct msghdr *hdr, ssize_t recv_len )
+{
+#ifdef __APPLE__
+    struct ip_hdr *ip_h = hdr->msg_iov[0].iov_base;
+    unsigned int hdr_len;
+    socklen_t len;
+    int val;
+
+    if (recv_len < sizeof(*ip_h) || hdr->msg_iov[0].iov_len < sizeof(*ip_h)) return;
+    hdr_len = (ip_h->v_hl & 0xf) * 4;
+    if (ip_h->v_hl >> 4 != 4 || hdr_len < sizeof(*ip_h) || ip_h->protocol != IPPROTO_ICMP) return;
+
+    /* there is no option that returns the protocol */
+    len = sizeof(val);
+    if (getsockopt( fd, SOL_SOCKET, SO_TYPE, &val, &len ) || val != SOCK_DGRAM) return;
+    len = sizeof(val);
+    if (!getsockopt( fd, IPPROTO_UDP, UDP_NOCKSUM, &val, &len )) return;
+
+    ip_h->tot_len = htons( ip_h->tot_len + hdr_len );
+    ip_h->frag_off = htons( ip_h->frag_off );
+    ip_h->checksum = 0;
+    if (min( recv_len, hdr->msg_iov[0].iov_len ) >= hdr_len) ip_h->checksum = chksum( (BYTE *)ip_h, hdr_len, 0 );
+#endif
+}
+
 static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *size )
 {
     char control_buffer[512];
@@ -936,6 +963,8 @@ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *siz
     status = (hdr.msg_flags & MSG_TRUNC) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     if (async->icmp_over_dgram)
         ret = fixup_icmp_over_dgram( &hdr, &unix_addr, async->handle, ret, &status );
+    else
+        fixup_host_ip_header( fd, &hdr, ret );
 
     if (async->control)
     {

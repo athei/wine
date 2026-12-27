@@ -16276,7 +16276,7 @@ static void test_icmp(void)
     BYTE send_buf[sizeof(struct icmp_hdr) + sizeof(ping_data)];
     UINT16 recv_checksum, checksum;
     unsigned int reply_data;
-    struct sockaddr_in sa;
+    struct sockaddr_in sa, unspec = {.sin_family = AF_UNSPEC};
     struct ip_hdr *ip_h;
     struct in_addr addr;
     BYTE recv_buf[256];
@@ -16357,6 +16357,16 @@ static void test_icmp(void)
     ok(recv_checksum == checksum, "got checksum %#x, expected %#x.\n", recv_checksum, checksum);
 
     ok(reply_data == ping_data, "got reply_data %#x.\n", reply_data);
+
+    /* It can still be used after an attempt to disconnect it. */
+    ret = connect(s, (struct sockaddr *)&sa, sizeof(sa));
+    ok(!ret, "got error %d.\n", WSAGetLastError());
+    ret = connect(s, (struct sockaddr *)&unspec, sizeof(unspec));
+    todo_wine ok(!ret, "got error %d.\n", WSAGetLastError());
+    ret = connect(s, (struct sockaddr *)&sa, sizeof(sa));
+    todo_wine ok(!ret, "got error %d.\n", WSAGetLastError());
+    ret = send(s, (char *)send_buf, sizeof(send_buf), 0);
+    ok(ret == sizeof(send_buf), "got %d, error %d.\n", ret, WSAGetLastError());
 
     closesocket(s);
 }
