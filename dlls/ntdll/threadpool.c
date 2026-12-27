@@ -2995,12 +2995,11 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
 
     RtlLeaveCriticalSection( &this->cs );
 
-    /* This takes the locks of the queues, which come before the lock of the group. An I/O object that
-     * was released before stays in its queue until its last completion arrives. */
+    /* This takes the locks of the queues, which come before the lock of the group. An I/O object stays
+     * in its queue until its last completion arrives. */
     LIST_FOR_EACH_ENTRY( object, &members, struct threadpool_object, group_entry )
     {
-        if (object->type != TP_OBJECT_TYPE_IO || !object->u.io.shutting_down)
-            tp_object_prepare_shutdown( object );
+        if (object->type != TP_OBJECT_TYPE_IO) tp_object_prepare_shutdown( object );
     }
 
     /* Cancel pending callbacks if requested */
@@ -3015,15 +3014,14 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
     /* Wait for remaining callbacks to finish */
     LIST_FOR_EACH_ENTRY_SAFE( object, next, &members, struct threadpool_object, group_entry )
     {
+        BOOL released;
+
         tp_object_wait( object, TRUE );
 
-        if (object->type == TP_OBJECT_TYPE_IO && object->u.io.shutting_down)
-        {
-            tp_object_release( object );
-            continue;
-        }
+        if (object->type == TP_OBJECT_TYPE_IO) released = object->u.io.shutting_down;
+        else released = object->shutdown;
 
-        if (!object->shutdown)
+        if (!released)
         {
             /* Execute group cancellation callback if defined, and if this was actually a group cancel. */
             if (cancel_pending && object->group_cancel_callback)
@@ -3034,11 +3032,14 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
                 TRACE( "callback %p returned\n", object->group_cancel_callback );
             }
 
-            if (object->type != TP_OBJECT_TYPE_SIMPLE)
+            if (object->type == TP_OBJECT_TYPE_IO)
+                TpReleaseIoCompletion( (TP_IO *)object );
+            else if (object->type != TP_OBJECT_TYPE_SIMPLE)
                 tp_object_release( object );
         }
 
-        object->shutdown = TRUE;
+        /* An I/O object is shut down with its last completion, which may still be outstanding. */
+        if (object->type != TP_OBJECT_TYPE_IO) object->shutdown = TRUE;
         tp_object_release( object );
     }
 }

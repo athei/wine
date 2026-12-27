@@ -3323,6 +3323,140 @@ static void test_released_io_group(BOOL cancel)
     }
 }
 
+struct open_group_info
+{
+    struct unload_info unload;
+    HANDLE client;
+    BOOL release;
+    LONG completed, cancelled;
+};
+
+static void CALLBACK open_group_io_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, void *cvalue,
+                                      IO_STATUS_BLOCK *iosb, TP_IO *io)
+{
+    struct open_group_info *info = userdata;
+
+    ReleaseSemaphore(info->unload.semaphore, 1, NULL);
+    /* the group waits for this callback */
+    Sleep(200);
+    if (info->release) pTpReleaseIoCompletion(io);
+    InterlockedIncrement(&info->completed);
+}
+
+static void CALLBACK open_group_cancel_cb(void *object, void *userdata)
+{
+    struct open_group_info *info = object;
+
+    InterlockedIncrement(&info->cancelled);
+}
+
+static DWORD CALLBACK complete_read_thread(void *param)
+{
+    struct open_group_info *info = param;
+    DWORD size;
+    BOOL ret;
+
+    Sleep(200);
+    ret = WriteFile(info->client, "", 1, &size, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+    return 0;
+}
+
+/* A cleanup group is closed while its open I/O object, the only one of the process, has an operation
+ * pending, or has a callback running that releases the object. */
+static void test_open_io_group(BOOL cancel, BOOL release)
+{
+    static const char *names[] = { "wine_tp_open_test_a", "wine_tp_open_test_b" };
+    struct open_group_info info = {.release = release};
+    TP_CALLBACK_ENVIRON environment;
+    HANDLE server[2], client[2], thread;
+    TP_CLEANUP_GROUP *group;
+    struct io_cb_ctx userdata;
+    OVERLAPPED ovl[2] = {};
+    char in[2], name[60];
+    NTSTATUS status;
+    DWORD size, result;
+    unsigned int i;
+    TP_IO *io;
+    BOOL ret;
+
+    init_unload_test(&info.unload, &environment);
+    for (i = 0; i < ARRAY_SIZE(server); i++)
+    {
+        sprintf(name, "\\\\.\\pipe\\%s_%lu", names[i], GetCurrentProcessId());
+        server[i] = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
+        ok(server[i] != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
+        client[i] = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+        ok(client[i] != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
+    }
+    info.client = client[0];
+
+    status = pTpAllocCleanupGroup(&group);
+    ok(!status, "TpAllocCleanupGroup failed with status %lx\n", status);
+    environment.CleanupGroup = group;
+    environment.CleanupGroupCancelCallback = open_group_cancel_cb;
+    status = pTpAllocIoCompletion(&io, server[0], open_group_io_cb, &info, &environment);
+    ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
+    FreeLibrary(info.unload.library);
+
+    pTpStartAsyncIoOperation(io);
+    ret = ReadFile(server[0], &in[0], 1, NULL, &ovl[0]);
+    ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+    if (cancel)
+    {
+        pTpReleaseCleanupGroupMembers(group, TRUE, NULL);
+        ok(info.cancelled == 1, "cancel callback ran %ld times\n", info.cancelled);
+        /* the object is needed until the operation completes */
+        ok(GetModuleHandleA("version.dll") == info.unload.library, "version.dll is not loaded\n");
+    }
+    else
+    {
+        thread = CreateThread(NULL, 0, complete_read_thread, &info, 0, NULL);
+        ok(thread != NULL, "failed to create thread, error %lu\n", GetLastError());
+        if (release)
+        {
+            result = WaitForSingleObject(info.unload.semaphore, 5000);
+            ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        }
+        pTpReleaseCleanupGroupMembers(group, FALSE, NULL);
+        ok(info.completed == 1, "callback completed %ld times\n", info.completed);
+        ok(!info.cancelled, "cancel callback ran %ld times\n", info.cancelled);
+        result = WaitForSingleObject(thread, 5000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        CloseHandle(thread);
+    }
+    pTpReleaseCleanupGroup(group);
+
+    /* a new object gets its own completion, and no other */
+    memset(&userdata, 0, sizeof(userdata));
+    status = pTpAllocIoCompletion(&io, server[1], io_cb, &userdata, NULL);
+    ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
+    pTpStartAsyncIoOperation(io);
+    ret = ReadFile(server[1], &in[1], 1, NULL, &ovl[1]);
+    ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+    if (cancel)
+    {
+        ret = WriteFile(client[0], "", 1, &size, NULL);
+        ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+        result = WaitForSingleObject(info.unload.semaphore, 400);
+        ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
+        ok(!userdata.count, "callback ran %u times\n", userdata.count);
+    }
+    ret = WriteFile(client[1], "", 1, &size, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+    pTpWaitForIoCompletion(io, FALSE);
+    ok(userdata.count == 1, "callback ran %u times\n", userdata.count);
+    ok(userdata.ovl == &ovl[1], "expected %p, got %p\n", &ovl[1], userdata.ovl);
+    pTpReleaseIoCompletion(io);
+
+    finish_unload_test(&info.unload);
+    for (i = 0; i < ARRAY_SIZE(server); i++)
+    {
+        CloseHandle(server[i]);
+        CloseHandle(client[i]);
+    }
+}
+
 /* for tests that would hang or end the process when they fail */
 static void run_in_child_process(const char *name)
 {
@@ -3362,6 +3496,9 @@ START_TEST(threadpool)
         else if (!strcmp(argv[2], "released_io")) test_released_io();
         else if (!strcmp(argv[2], "released_io_group")) test_released_io_group(FALSE);
         else if (!strcmp(argv[2], "released_io_group_cancel")) test_released_io_group(TRUE);
+        else if (!strcmp(argv[2], "open_io_group")) test_open_io_group(FALSE, FALSE);
+        else if (!strcmp(argv[2], "open_io_group_cancel")) test_open_io_group(TRUE, FALSE);
+        else if (!strcmp(argv[2], "open_io_group_release")) test_open_io_group(FALSE, TRUE);
         return;
     }
 
@@ -3397,4 +3534,7 @@ START_TEST(threadpool)
     run_in_child_process("released_io");
     run_in_child_process("released_io_group");
     run_in_child_process("released_io_group_cancel");
+    run_in_child_process("open_io_group");
+    run_in_child_process("open_io_group_cancel");
+    run_in_child_process("open_io_group_release");
 }
