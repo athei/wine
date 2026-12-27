@@ -2616,6 +2616,154 @@ static void test_wait_all_abandoned(void)
     for (i = 0; i < ARRAY_SIZE(wait_all_objects); i++) CloseHandle( wait_all_objects[i] );
 }
 
+struct wait_all_params
+{
+    HANDLE   *handles;
+    DWORD     count;
+    DWORD     timeout;
+    DWORD     ret;
+    DWORD     error;
+    NTSTATUS  status;
+};
+
+static DWORD WINAPI wait_all_params_thread( void *arg )
+{
+    struct wait_all_params *params = arg;
+    LARGE_INTEGER timeout;
+
+    SetLastError( 0xdeadbeef );
+    params->ret = WaitForMultipleObjects( params->count, params->handles, TRUE, params->timeout );
+    params->error = GetLastError();
+    timeout.QuadPart = params->timeout * (LONGLONG)-10000;
+    params->status = pNtWaitForMultipleObjects( params->count, params->handles, WaitAll, FALSE, &timeout );
+    return 0;
+}
+
+/* wait in another thread, as the wait may not return */
+static BOOL wait_for_all_params( struct wait_all_params *params )
+{
+    HANDLE thread = CreateThread( NULL, 0, wait_all_params_thread, params, 0, NULL );
+    DWORD ret = WaitForSingleObject( thread, 2000 );
+
+    if (ret)
+    {
+        TerminateThread( thread, 0 );
+        WaitForSingleObject( thread, 2000 );
+    }
+    CloseHandle( thread );
+    return !ret;
+}
+
+/* A wait for all fails if it names an object twice, before it takes anything. */
+static void test_wait_all_duplicates(void)
+{
+    static const char *names[] = { "auto-reset event", "manual-reset event", "mutex", "semaphore" };
+    HANDLE object, other, events[MAXIMUM_WAIT_OBJECTS], handles[MAXIMUM_WAIT_OBJECTS];
+    unsigned int i, kind, variant, signaled;
+    struct wait_all_params params = { handles };
+    HANDLE duplicate, no_access;
+    DWORD ret;
+    BOOL res;
+
+    other = CreateEventW( NULL, FALSE, TRUE, NULL );
+    for (i = 0; i < ARRAY_SIZE(events); i++) events[i] = CreateEventW( NULL, TRUE, TRUE, NULL );
+
+    for (kind = 0; kind < ARRAY_SIZE(names); kind++)
+    {
+        for (signaled = 0; signaled < 2; signaled++)
+        {
+            switch (kind)
+            {
+            case 0: object = CreateEventW( NULL, FALSE, signaled, NULL ); break;
+            case 1: object = CreateEventW( NULL, TRUE, signaled, NULL ); break;
+            case 2: object = CreateMutexW( NULL, !signaled, NULL ); break;
+            default: object = CreateSemaphoreW( NULL, signaled, 1, NULL ); break;
+            }
+            res = DuplicateHandle( GetCurrentProcess(), object, GetCurrentProcess(), &duplicate, 0, FALSE,
+                                   DUPLICATE_SAME_ACCESS );
+            ok( res, "got error %lu\n", GetLastError() );
+
+            for (variant = 0; variant < 3; variant++)
+            {
+                winetest_push_context( "%s, %ssignaled, variant %u", names[kind], signaled ? "" : "not ", variant );
+
+                params.timeout = variant ? 100 : 0;
+                memcpy( handles, events, sizeof(handles) );
+                switch (variant)
+                {
+                case 0:
+                case 1:
+                    params.count = 2;
+                    handles[0] = handles[1] = object;
+                    break;
+                case 2:  /* two handles, and another object that must not be taken */
+                    params.count = MAXIMUM_WAIT_OBJECTS;
+                    handles[0] = object;
+                    handles[1] = other;
+                    handles[MAXIMUM_WAIT_OBJECTS - 1] = duplicate;
+                    break;
+                }
+
+                res = wait_for_all_params( &params );
+                ok( res, "the wait does not return\n" );
+                if (res)
+                {
+                    ok( params.ret == WAIT_FAILED, "got %#lx\n", params.ret );
+                    ok( params.error == ERROR_INVALID_PARAMETER, "got error %lu\n", params.error );
+                    ok( params.status == STATUS_INVALID_PARAMETER_MIX, "got %#lx\n", params.status );
+                }
+                ret = WaitForSingleObject( other, 0 );
+                ok( !ret, "got %#lx\n", ret );
+                SetEvent( other );
+
+                winetest_pop_context();
+                if (!res) break;
+            }
+
+            if (kind != 2 || signaled)
+            {
+                ret = WaitForSingleObject( object, 0 );
+                ok( ret == (signaled ? WAIT_OBJECT_0 : WAIT_TIMEOUT), "%s: got %#lx\n", names[kind], ret );
+            }
+            CloseHandle( duplicate );
+            CloseHandle( object );
+        }
+    }
+
+    /* the handles are checked first */
+    object = CreateEventW( NULL, FALSE, TRUE, NULL );
+    res = DuplicateHandle( GetCurrentProcess(), object, GetCurrentProcess(), &no_access, EVENT_MODIFY_STATE, FALSE, 0 );
+    ok( res, "got error %lu\n", GetLastError() );
+    params.count = 3;
+    params.timeout = 0;
+    handles[0] = handles[1] = object;
+    handles[2] = (HANDLE)0xdeadbee0;
+    res = wait_for_all_params( &params );
+    ok( res, "the wait does not return\n" );
+    ok( params.ret == WAIT_FAILED, "got %#lx\n", params.ret );
+    ok( params.error == ERROR_INVALID_HANDLE, "got error %lu\n", params.error );
+    ok( params.status == STATUS_INVALID_HANDLE, "got %#lx\n", params.status );
+    handles[2] = no_access;
+    res = wait_for_all_params( &params );
+    ok( res, "the wait does not return\n" );
+    ok( params.ret == WAIT_FAILED, "got %#lx\n", params.ret );
+    ok( params.error == ERROR_ACCESS_DENIED, "got error %lu\n", params.error );
+    ok( params.status == STATUS_ACCESS_DENIED, "got %#lx\n", params.status );
+
+    /* a wait for any object can name one twice */
+    ret = WaitForMultipleObjects( 2, handles, FALSE, 0 );
+    ok( ret == WAIT_OBJECT_0, "got %#lx\n", ret );
+    ret = WaitForMultipleObjects( 2, handles, FALSE, 0 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+    ret = WaitForMultipleObjects( 2, handles, FALSE, 10 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+
+    CloseHandle( no_access );
+    CloseHandle( object );
+    CloseHandle( other );
+    for (i = 0; i < ARRAY_SIZE(events); i++) CloseHandle( events[i] );
+}
+
 static void test_initonce(void)
 {
     INIT_ONCE initonce;
@@ -4557,6 +4705,7 @@ START_TEST(sync)
     test_WaitForMultipleObjects();
     test_wait_all_contended();
     test_wait_all_abandoned();
+    test_wait_all_duplicates();
     test_initonce();
     test_condvars_base(&aligned_cv);
     test_condvars_base(&unaligned_cv.cv);

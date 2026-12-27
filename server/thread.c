@@ -1146,6 +1146,16 @@ static int wait_on( const union select_op *select_op, unsigned int count, struct
     return current->wait ? 1 : 0;
 }
 
+/* check if two of the objects are the same, also through different handles */
+static int has_duplicates( struct object *objects[], unsigned int count )
+{
+    unsigned int i, j;
+
+    for (i = 1; i < count; i++)
+        for (j = 0; j < i; j++) if (objects[i] == objects[j]) return 1;
+    return 0;
+}
+
 static int wait_on_handles( const union select_op *select_op, unsigned int count, const obj_handle_t *handles,
                             int flags, abstime_t when )
 {
@@ -1159,7 +1169,14 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
         if (!(objects[i] = get_handle_obj( current->process, handles[i], SYNCHRONIZE, NULL )))
             break;
 
-    if (i == count) ret = wait_on( select_op, count, objects, flags, when );
+    if (i == count)
+    {
+        /* waiting for all of them would take an object twice that may be there only once */
+        if (select_op->op == SELECT_WAIT_ALL && has_duplicates( objects, count ))
+            set_error( STATUS_INVALID_PARAMETER_MIX );
+        else
+            ret = wait_on( select_op, count, objects, flags, when );
+    }
 
     while (i > 0) release_object( objects[--i] );
     return ret;
