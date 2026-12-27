@@ -159,7 +159,18 @@ done:
     return ret;
 }
 
-/* check if we have to force a prefix update, by detecting invalid/wrong arch ntdll */
+static BOOL service_exists( const WCHAR *name )
+{
+    WCHAR path[MAX_PATH];
+    HKEY hkey;
+
+    swprintf( path, ARRAY_SIZE(path), L"System\\CurrentControlSet\\Services\\%s", name );
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &hkey )) return FALSE;
+    RegCloseKey( hkey );
+    return TRUE;
+}
+
+/* check if we have to force a prefix update, by detecting invalid/wrong arch ntdll or missing services */
 static BOOL prefix_needs_update(void)
 {
     HANDLE file;
@@ -176,8 +187,14 @@ static BOOL prefix_needs_update(void)
     if (size < dos->e_lfanew) return TRUE;
     if (size - dos->e_lfanew < offsetof( IMAGE_NT_HEADERS, OptionalHeader )) return TRUE;
     nt = (IMAGE_NT_HEADERS *)((char *)buffer + dos->e_lfanew);
-    if (nt->FileHeader.Machine == machines[0].Machine) return FALSE;
-    TRACE( "forcing update for machine %x / %x\n", nt->FileHeader.Machine, machines[0].Machine );
+    if (nt->FileHeader.Machine != machines[0].Machine)
+    {
+        TRACE( "forcing update for machine %x / %x\n", nt->FileHeader.Machine, machines[0].Machine );
+        return TRUE;
+    }
+    /* wine.inf always installs this one. It is missing if services.exe did not run at the last update. */
+    if (service_exists( L"PlugPlay" )) return FALSE;
+    TRACE( "forcing update for missing services\n" );
     return TRUE;
 }
 
@@ -1612,12 +1629,13 @@ static void install_root_pnp_devices(void)
         const char *name;
         const char *hardware_id;
         const char *infpath;
+        const WCHAR *service;
     }
     root_devices[] =
     {
-        {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf"},
-        {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf"},
-        {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf"},
+        {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf", L"winebth"},
+        {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf", L"winebus"},
+        {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf", L"wineusb"},
     };
     SP_DEVINFO_DATA device = {sizeof(device)};
     unsigned int i;
@@ -1634,18 +1652,20 @@ static void install_root_pnp_devices(void)
         if (!SetupDiCreateDeviceInfoA( set, root_devices[i].name, &GUID_NULL, NULL, NULL, 0, &device))
         {
             if (GetLastError() != ERROR_DEVINST_ALREADY_EXISTS)
+            {
                 WINE_ERR("Failed to create device %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
-            continue;
+                continue;
+            }
+            /* The device stays registered if its driver could not install the service. */
+            if (service_exists( root_devices[i].service )) continue;
         }
-
-        if (!SetupDiSetDeviceRegistryPropertyA(set, &device, SPDRP_HARDWAREID,
+        else if (!SetupDiSetDeviceRegistryPropertyA(set, &device, SPDRP_HARDWAREID,
                 (const BYTE *)root_devices[i].hardware_id, strlen(root_devices[i].hardware_id) + 2))
         {
             WINE_ERR("Failed to set hardware id for %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
             continue;
         }
-
-        if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &device))
+        else if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &device))
         {
             WINE_ERR("Failed to register device %s, error %#lx.\n", debugstr_a(root_devices[i].name), GetLastError());
             continue;
