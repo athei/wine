@@ -2818,7 +2818,7 @@ static void _overlapped_read_async(unsigned line, HANDLE reader, void *buf, DWOR
 }
 
 #define overlapped_write_sync(a,b,c) _overlapped_write_sync(__LINE__,a,b,c)
-static void _overlapped_write_sync(unsigned line, HANDLE writer, void *buf, DWORD size)
+static void _overlapped_write_sync(unsigned line, HANDLE writer, const void *buf, DWORD size)
 {
     DWORD written_bytes = 0xdeadbeef;
     OVERLAPPED overlapped;
