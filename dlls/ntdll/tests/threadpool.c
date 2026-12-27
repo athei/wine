@@ -835,6 +835,99 @@ static void test_replace_waits(void)
     CloseHandle(expired_info.semaphore);
 }
 
+static struct
+{
+    HANDLE timeouts, signals;
+}
+repeat_info;
+
+static void CALLBACK repeat_cb(void *userdata, BOOLEAN timeout)
+{
+    ReleaseSemaphore(timeout ? repeat_info.timeouts : repeat_info.signals, 1, NULL);
+}
+
+/* Without WT_EXECUTEONLYONCE the timeout starts again each time the wait completes. */
+static void test_repeated_timeout(void)
+{
+    static const ULONG flags[] = { WT_EXECUTEDEFAULT, WT_EXECUTEINWAITTHREAD, WT_EXECUTEINIOTHREAD };
+    DWORD result, start, elapsed, registered, delay;
+    HANDLE wait, event;
+    unsigned int i, j;
+    NTSTATUS status;
+
+    event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ok(event != NULL, "failed to create event\n");
+
+    for (i = 0; i < ARRAY_SIZE(flags); i++)
+    {
+        winetest_push_context("flags %#lx", flags[i]);
+        repeat_info.timeouts = CreateSemaphoreW(NULL, 0, 1000, NULL);
+        ok(repeat_info.timeouts != NULL, "failed to create semaphore\n");
+        repeat_info.signals = CreateSemaphoreW(NULL, 0, 1000, NULL);
+        ok(repeat_info.signals != NULL, "failed to create semaphore\n");
+
+        start = GetTickCount();
+        status = RtlRegisterWait(&wait, event, repeat_cb, NULL, 100, flags[i]);
+        ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+        for (j = 0; j < 3; j++)
+        {
+            result = WaitForSingleObject(repeat_info.timeouts, 2000);
+            ok(result == WAIT_OBJECT_0, "timeout %u: WaitForSingleObject returned %lu\n", j, result);
+        }
+        elapsed = GetTickCount() - start;
+        ok(elapsed >= 250, "3 timeouts of 100 ms after %lu ms\n", elapsed);
+
+        /* the object is still waited for */
+        SetEvent(event);
+        result = WaitForSingleObject(repeat_info.signals, 2000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        result = WaitForSingleObject(event, 0);
+        ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
+        status = RtlDeregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+        ok(!status, "RtlDeregisterWaitEx failed with status %lx\n", status);
+        while (!WaitForSingleObject(repeat_info.timeouts, 0));
+
+        /* a signal starts the timeout again */
+        registered = GetTickCount();
+        status = RtlRegisterWait(&wait, event, repeat_cb, NULL, 600, flags[i]);
+        ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+        Sleep(300);
+        start = GetTickCount();
+        SetEvent(event);
+        result = WaitForSingleObject(repeat_info.signals, 2000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        delay = GetTickCount() - registered;
+        result = WaitForSingleObject(repeat_info.timeouts, 3000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        elapsed = GetTickCount() - start;
+        /* on a busy machine the first timeout can expire before the signal is seen */
+        if (delay < 550) ok(elapsed >= 550, "timeout of 600 ms after %lu ms\n", elapsed);
+        else trace("signal seen after %lu ms, not checking the timeout\n", delay);
+        status = RtlDeregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+        ok(!status, "RtlDeregisterWaitEx failed with status %lx\n", status);
+        while (!WaitForSingleObject(repeat_info.timeouts, 0));
+
+        /* a timeout of zero does not keep the thread busy, and the object is waited for after it */
+        status = RtlRegisterWait(&wait, event, repeat_cb, NULL, 0, flags[i]);
+        ok(!status, "RtlRegisterWait failed with status %lx\n", status);
+        result = WaitForSingleObject(repeat_info.timeouts, 2000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        SetEvent(event);
+        result = WaitForSingleObject(repeat_info.signals, 2000);
+        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        result = WaitForSingleObject(repeat_info.timeouts, 100);
+        ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
+        status = RtlDeregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+        ok(!status, "RtlDeregisterWaitEx failed with status %lx\n", status);
+
+        CloseHandle(repeat_info.timeouts);
+        CloseHandle(repeat_info.signals);
+        winetest_pop_context();
+    }
+
+    CloseHandle(event);
+}
+
 static void CALLBACK simple_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
 {
     HANDLE semaphore = userdata;
@@ -3093,6 +3186,7 @@ START_TEST(threadpool)
         else if (!strcmp(argv[2], "close_groups_timers")) test_close_busy_groups(TRUE);
         else if (!strcmp(argv[2], "remove_next_wait")) test_remove_next_wait();
         else if (!strcmp(argv[2], "replace_waits")) test_replace_waits();
+        else if (!strcmp(argv[2], "repeated_timeout")) test_repeated_timeout();
         else if (!strcmp(argv[2], "unload_worker")) test_unload_worker();
         else if (!strcmp(argv[2], "unload_wait")) test_unload_wait();
         else if (!strcmp(argv[2], "unload_io")) test_unload_io();
@@ -3104,6 +3198,7 @@ START_TEST(threadpool)
     test_removed_wait();
     run_in_child_process("remove_next_wait");
     run_in_child_process("replace_waits");
+    test_repeated_timeout();
 
     if (!init_threadpool())
         return;

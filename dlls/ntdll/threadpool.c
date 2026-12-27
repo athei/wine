@@ -199,6 +199,7 @@ struct threadpool_object
             HANDLE          handle;
             HANDLE          duped_handle;
             DWORD           flags;
+            ULONG           milliseconds; /* timeout of each wait without WT_EXECUTEONLYONCE */
             RTL_WAITORTIMERCALLBACKFUNC rtl_callback;
         } wait;
         struct
@@ -1326,6 +1327,27 @@ static void tp_timerqueue_unlock( struct threadpool_object *timer )
 }
 
 /***********************************************************************
+ *           tp_wait_restart_timeout    (internal)
+ *
+ * Starts the timeout of a wait object without WT_EXECUTEONLYONCE again, when
+ * the object was signaled or the timeout has expired. waitqueue.cs has to be
+ * held.
+ */
+static void tp_wait_restart_timeout( struct threadpool_object *wait )
+{
+    LARGE_INTEGER now;
+
+    /* A timeout of zero expires only once, or the callback would run all the time. */
+    if (!wait->u.wait.milliseconds || wait->u.wait.milliseconds == INFINITE)
+    {
+        wait->u.wait.timeout = MAXLONGLONG;
+        return;
+    }
+    NtQuerySystemTime( &now );
+    wait->u.wait.timeout = now.QuadPart + (ULONGLONG)wait->u.wait.milliseconds * 10000;
+}
+
+/***********************************************************************
  *           waitqueue_thread_proc    (internal)
  */
 static void CALLBACK waitqueue_thread_proc( void *param )
@@ -1371,6 +1393,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                 list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
                 wait->u.wait.wait_pending = FALSE;
             }
+            else tp_wait_restart_timeout( wait );
             tp_object_submit( wait, FALSE );
         }
 
@@ -1387,7 +1410,11 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                 list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
                 wait->u.wait.wait_pending = FALSE;
             }
-            else list_add_tail( &bucket->waiting, &wait->u.wait.wait_entry );
+            else
+            {
+                list_add_tail( &bucket->waiting, &wait->u.wait.wait_entry );
+                tp_wait_restart_timeout( wait );
+            }
 
             InterlockedIncrement( &wait->refcount );
             wait->num_pending_callbacks++;
@@ -1397,14 +1424,12 @@ static void CALLBACK waitqueue_thread_proc( void *param )
             tp_object_release_locked( wait, &waitqueue.cs );
         }
 
-        /* The lock is held from here on, so the handles match the list. An expired wait object that
-         * is still in it was handled above, or was added since, then the update event is set. */
+        /* The lock is held from here on, so the handles match the list. When the timeout of one has
+         * expired meanwhile, the wait below ends at once. */
         LIST_FOR_EACH_ENTRY( wait, &bucket->waiting, struct threadpool_object, u.wait.wait_entry )
         {
             assert( wait->type == TP_OBJECT_TYPE_WAIT );
             assert( wait->u.wait.wait_pending );
-            if (wait->u.wait.timeout <= now.QuadPart) continue;
-
             if (wait->u.wait.timeout < timeout.QuadPart)
                 timeout.QuadPart = wait->u.wait.timeout;
 
@@ -1455,6 +1480,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                         list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
                         wait->u.wait.wait_pending = FALSE;
                     }
+                    else tp_wait_restart_timeout( wait );
                     if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
                     {
                         wait->u.wait.signaled++;
@@ -1558,6 +1584,7 @@ static NTSTATUS tp_waitqueue_lock( struct threadpool_object *wait )
     wait->u.wait.timeout        = 0;
     wait->u.wait.handle         = NULL;
     wait->u.wait.duped_handle   = NULL;
+    wait->u.wait.milliseconds   = INFINITE;
 
     RtlEnterCriticalSection( &waitqueue.cs );
 
@@ -3509,6 +3536,7 @@ NTSTATUS WINAPI RtlRegisterWait( HANDLE *out, HANDLE handle, RTL_WAITORTIMERCALL
 
     object = impl_from_TP_WAIT(wait);
     object->u.wait.rtl_callback = callback;
+    object->u.wait.milliseconds = milliseconds;
 
     RtlEnterCriticalSection( &waitqueue.cs );
     TpSetWait( (TP_WAIT *)object, handle, get_nt_timeout( &timeout, milliseconds ) );
