@@ -4843,8 +4843,8 @@ static void test_select(void)
      * data to be received twice. Avoid that messing with further tests by
      * calling recv() here. */
     ret = recv(fdRead, tmp_buf, sizeof(tmp_buf), 0);
-    todo_wine ok(ret == -1, "got %d\n", ret);
-    todo_wine ok(GetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+    ok(ret == -1, "got %d\n", ret);
+    ok(GetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
 
     /* When the connection is closed the socket is set in the read descriptor */
     ret = closesocket(fdRead);
@@ -7633,7 +7633,7 @@ static void test_read_events(struct event_test_ctx *ctx)
 static void test_oob_events(struct event_test_ctx *ctx)
 {
     SOCKET server, client;
-    char buffer[1];
+    char buffer[2];
     int ret;
 
     tcp_socketpair(&client, &server);
@@ -7692,9 +7692,78 @@ static void test_oob_events(struct event_test_ctx *ctx)
 
     ret = recv(server, buffer, 1, MSG_OOB);
     ok(ret == 1, "got %d\n", ret);
+    check_events(ctx, 0, 0, 0);
+
+    /* Read the urgent byte before the data in front of it. */
+
+    ret = send(client, "ab", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_events(ctx, FD_READ, 0, 200);
+    ret = send(client, "c", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_events(ctx, FD_OOB, 0, 200);
+
+    ret = recv(server, buffer, 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'c', "got %#x\n", buffer[0]);
+    check_events(ctx, 0, 0, 200);
+
+    ret = sync_recv(server, buffer, 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_events(ctx, 0, 0, 200);
+
+    /* Normal data arrives while the urgent byte is not read. */
+
+    ret = send(client, "d", 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+    check_events(ctx, FD_READ, 0, 200);
+    ret = sync_recv(server, buffer, 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+
+    ret = send(client, "e", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_events(ctx, FD_OOB, 0, 200);
+    ret = send(client, "fg", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_events(ctx, FD_READ, 0, 200);
+
+    ret = recv(server, buffer, 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'e', "got %#x\n", buffer[0]);
+    ret = sync_recv(server, buffer, 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_events(ctx, 0, 0, 200);
+
+    /* With SO_OOBINLINE the byte is normal data. */
+
+    ret = 1;
+    ret = setsockopt(server, SOL_SOCKET, SO_OOBINLINE, (char *)&ret, sizeof(ret));
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    ret = send(client, "h", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_events(ctx, FD_READ, 0, 200);
+    ret = recv(server, buffer, 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+    check_events(ctx, 0, 0, 200);
+
+    select_events(ctx, server, FD_OOB);
+    ret = send(client, "i", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_events(ctx, 0, 0, 200);
+    ret = sync_recv(server, buffer, 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+
+    ret = 0;
+    ret = setsockopt(server, SOL_SOCKET, SO_OOBINLINE, (char *)&ret, sizeof(ret));
+    ok(!ret, "got error %u\n", WSAGetLastError());
+
+    /* A reset is no urgent data. */
+
+    select_events(ctx, server, FD_OOB);
+    close_with_rst(client);
+    check_events(ctx, 0, 0, 200);
 
     closesocket(server);
-    closesocket(client);
 }
 
 static void test_close_events(struct event_test_ctx *ctx)
@@ -7871,6 +7940,434 @@ static void test_events(void)
 
     DestroyWindow(ctx.window);
     winetest_pop_context();
+}
+
+#define SELECT_READ   1
+#define SELECT_EXCEPT 2
+
+static int select_socket(SOCKET s, int sets, int timeout)
+{
+    struct timeval tv = {.tv_sec = timeout / 1000, .tv_usec = (timeout % 1000) * 1000};
+    fd_set read, except;
+    int ret;
+
+    FD_ZERO(&read);
+    FD_ZERO(&except);
+    if (sets & SELECT_READ) FD_SET(s, &read);
+    if (sets & SELECT_EXCEPT) FD_SET(s, &except);
+    ret = select(0, &read, NULL, &except, &tv);
+    ok(ret >= 0, "got error %u\n", WSAGetLastError());
+    return (FD_ISSET(s, &read) ? SELECT_READ : 0) | (FD_ISSET(s, &except) ? SELECT_EXCEPT : 0);
+}
+
+#define check_select(a, b, c) check_select_(__LINE__, a, b, c)
+static void check_select_(int line, SOCKET s, int expect, int timeout)
+{
+    int ret = select_socket(s, SELECT_READ | SELECT_EXCEPT, timeout);
+
+    ok_(__FILE__, line)(ret == expect, "got sets %#x\n", ret);
+}
+
+static void urgent_socketpair(SOCKET *client, SOCKET *server)
+{
+    char buffer[1];
+    int ret;
+
+    tcp_socketpair(client, server);
+
+    /* macOS loses urgent data on about half of the connections on which nothing was received before. */
+    ret = send(*client, "a", 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+    ret = recv(*server, buffer, 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+
+    set_blocking(*server, FALSE);
+}
+
+struct pending_recv
+{
+    OVERLAPPED overlapped;
+    char buffer[4];
+};
+
+static void check_pending_(int line, SOCKET s, struct pending_recv *recv, const char *expect)
+{
+    DWORD size = 0xdeadbeef;
+    int ret;
+
+    ret = WaitForSingleObject(recv->overlapped.hEvent, 2000);
+    ok_(__FILE__, line)(!ret, "got %d\n", ret);
+    if (ret)
+    {
+        CancelIoEx((HANDLE)s, &recv->overlapped);
+        WaitForSingleObject(recv->overlapped.hEvent, 1000);
+    }
+    ret = GetOverlappedResult((HANDLE)s, &recv->overlapped, &size, FALSE);
+    ok_(__FILE__, line)(ret, "got error %lu\n", GetLastError());
+    ok_(__FILE__, line)(size == strlen(expect), "got size %lu\n", size);
+    if (ret) ok_(__FILE__, line)(!memcmp(recv->buffer, expect, strlen(expect)), "got %s\n", debugstr_an(recv->buffer, size));
+}
+#define check_pending(a, b, c) check_pending_(__LINE__, a, b, c)
+
+static void test_urgent_data(void)
+{
+    struct pending_recv pending[3];
+    OVERLAPPED overlapped = {0};
+    DWORD size, flags;
+    SOCKET client, server;
+    char buffer[4];
+    WSABUF wsabuf;
+    unsigned int i;
+    int ret;
+
+    overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+    winetest_push_context("one byte");
+    urgent_socketpair(&client, &server);
+    check_select(server, 0, 0);
+
+    ret = send(client, "a", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_select(server, SELECT_EXCEPT, 2000);
+    check_select(server, SELECT_EXCEPT, 0);
+    check_poll(server, POLLWRNORM | POLLRDBAND);
+
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == WSAEWOULDBLOCK, "got error %u\n", WSAGetLastError());
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'a', "got %#x\n", buffer[0]);
+    check_select(server, 0, 0);
+    check_poll(server, POLLWRNORM);
+
+    ret = send(client, "b", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_select(server, SELECT_EXCEPT, 2000);
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'b', "got %#x\n", buffer[0]);
+
+    closesocket(client);
+    closesocket(server);
+    winetest_pop_context();
+
+    winetest_push_context("data in front");
+    urgent_socketpair(&client, &server);
+
+    ret = send(client, "ab", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    ret = send(client, "c", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ret = select_socket(server, SELECT_EXCEPT, 2000);
+    ok(ret == SELECT_EXCEPT, "got sets %#x\n", ret);
+    check_select(server, SELECT_READ | SELECT_EXCEPT, 0);
+
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'c', "got %#x\n", buffer[0]);
+    check_select(server, SELECT_READ, 0);
+    ret = select_socket(server, SELECT_EXCEPT, 100);
+    ok(!ret, "got sets %#x\n", ret);
+    check_poll(server, POLLWRNORM | POLLRDNORM);
+
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_select(server, 0, 0);
+    check_select(server, 0, 100);
+    check_poll(server, POLLWRNORM);
+
+    ret = send(client, "de", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_select(server, SELECT_READ, 2000);
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == 2, "got %d\n", ret);
+
+    ret = send(client, "f", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_select(server, SELECT_EXCEPT, 2000);
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'f', "got %#x\n", buffer[0]);
+
+    closesocket(client);
+    closesocket(server);
+    winetest_pop_context();
+
+    /* The same with a receive that waits for the normal data. */
+
+    winetest_push_context("data in front, pending receive");
+    urgent_socketpair(&client, &server);
+
+    ret = send(client, "ab", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    ret = send(client, "c", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ret = select_socket(server, SELECT_EXCEPT, 2000);
+    ok(ret == SELECT_EXCEPT, "got sets %#x\n", ret);
+
+    /* Looking at the byte does not read it. */
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB | MSG_PEEK);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'c', "got %#x\n", buffer[0]);
+    check_select(server, SELECT_READ | SELECT_EXCEPT, 0);
+    ret = recv(server, buffer, 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'c', "got %#x\n", buffer[0]);
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == 1, "got %d\n", ret);
+
+    wsabuf.buf = buffer;
+    wsabuf.len = sizeof(buffer);
+    flags = 0;
+    ret = WSARecv(server, &wsabuf, 1, NULL, &flags, &overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    ret = send(client, "de", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    ret = WaitForSingleObject(overlapped.hEvent, 2000);
+    ok(!ret, "got %d\n", ret);
+    if (ret) CancelIo((HANDLE)server);
+
+    ret = send(client, "f", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_select(server, SELECT_EXCEPT, 2000);
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'f', "got %#x\n", buffer[0]);
+
+    /* A byte that was only looked at is reported after the data in front of it, too. */
+    ret = send(client, "gh", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    ret = send(client, "i", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ret = select_socket(server, SELECT_EXCEPT, 2000);
+    ok(ret == SELECT_EXCEPT, "got sets %#x\n", ret);
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB | MSG_PEEK);
+    ok(ret == 1, "got %d\n", ret);
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_select(server, SELECT_EXCEPT, 2000);
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'i', "got %#x\n", buffer[0]);
+
+    closesocket(client);
+    closesocket(server);
+    winetest_pop_context();
+
+    winetest_push_context("data behind");
+    urgent_socketpair(&client, &server);
+
+    ret = send(client, "a", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ret = send(client, "bc", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    ret = select_socket(server, SELECT_READ, 2000);
+    ok(ret == SELECT_READ, "got sets %#x\n", ret);
+    check_select(server, SELECT_READ | SELECT_EXCEPT, 0);
+    check_poll(server, POLLWRNORM | POLLRDNORM | POLLRDBAND);
+
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'a', "got %#x\n", buffer[0]);
+    check_select(server, SELECT_READ, 0);
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == 2, "got %d\n", ret);
+    ok(!memcmp(buffer, "bc", 2), "got %s\n", debugstr_an(buffer, 2));
+    check_select(server, 0, 0);
+
+    closesocket(client);
+    closesocket(server);
+    winetest_pop_context();
+
+    winetest_push_context("inline");
+    urgent_socketpair(&client, &server);
+    ret = 1;
+    ret = setsockopt(server, SOL_SOCKET, SO_OOBINLINE, (char *)&ret, sizeof(ret));
+    ok(!ret, "got error %u\n", WSAGetLastError());
+
+    ret = send(client, "a", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_select(server, SELECT_READ, 2000);
+    check_poll(server, POLLWRNORM | POLLRDNORM);
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == WSAEINVAL, "got error %u\n", WSAGetLastError());
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == 1, "got %d\n", ret);
+    check_select(server, 0, 0);
+
+    closesocket(client);
+    closesocket(server);
+    winetest_pop_context();
+
+    winetest_push_context("reset");
+    urgent_socketpair(&client, &server);
+    close_with_rst(client);
+    check_select(server, SELECT_READ, 2000);
+    ret = select_socket(server, SELECT_EXCEPT, 100);
+    ok(!ret, "got sets %#x\n", ret);
+    closesocket(server);
+    winetest_pop_context();
+
+    /* An urgent byte does not complete a receive of normal data. */
+
+    winetest_push_context("pending receive");
+    urgent_socketpair(&client, &server);
+
+    wsabuf.buf = buffer;
+    wsabuf.len = sizeof(buffer);
+    flags = 0;
+    ret = WSARecv(server, &wsabuf, 1, NULL, &flags, &overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+
+    ret = send(client, "a", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_select(server, SELECT_EXCEPT, 2000);
+    ret = WaitForSingleObject(overlapped.hEvent, 200);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+    ret = recv(server, buffer, 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ok(buffer[0] == 'a', "got %#x\n", buffer[0]);
+
+    ret = send(client, "bc", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    ret = WaitForSingleObject(overlapped.hEvent, 2000);
+    ok(!ret, "got %d\n", ret);
+    ret = GetOverlappedResult((HANDLE)server, &overlapped, &size, FALSE);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(size == 2, "got size %lu\n", size);
+    ok(!memcmp(buffer, "bc", 2), "got %s\n", debugstr_an(buffer, 2));
+    winetest_pop_context();
+
+    winetest_push_context("pending urgent receive");
+    flags = MSG_OOB;
+    ret = WSARecv(server, &wsabuf, 1, NULL, &flags, &overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    ret = WaitForSingleObject(overlapped.hEvent, 200);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+
+    ret = send(client, "d", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    ret = WaitForSingleObject(overlapped.hEvent, 2000);
+    ok(!ret, "got %d\n", ret);
+    if (ret) CancelIo((HANDLE)server);
+    size = 0xdeadbeef;
+    ret = GetOverlappedResult((HANDLE)server, &overlapped, &size, TRUE);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(size == 1, "got size %lu\n", size);
+    ok(buffer[0] == 'd', "got %#x\n", buffer[0]);
+    check_select(server, 0, 0);
+
+    ret = send(client, "e", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_select(server, SELECT_EXCEPT, 2000);
+    flags = MSG_OOB;
+    ret = WSARecv(server, &wsabuf, 1, &size, &flags, &overlapped, NULL);
+    ok(!ret, "got error %u\n", WSAGetLastError());
+    ok(size == 1, "got size %lu\n", size);
+    ok(buffer[0] == 'e', "got %#x\n", buffer[0]);
+    if (ret) CancelIo((HANDLE)server);
+
+    closesocket(client);
+    closesocket(server);
+    winetest_pop_context();
+
+    /* Receives of normal data end in their order, and those of urgent data wait for the urgent byte only. */
+
+    winetest_push_context("all pending");
+    urgent_socketpair(&client, &server);
+
+    for (i = 0; i < ARRAY_SIZE(pending); ++i)
+    {
+        memset(&pending[i].overlapped, 0, sizeof(pending[i].overlapped));
+        pending[i].overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        wsabuf.buf = pending[i].buffer;
+        wsabuf.len = sizeof(pending[i].buffer);
+        flags = i == 2 ? MSG_OOB : 0;
+        ret = WSARecv(server, &wsabuf, 1, NULL, &flags, &pending[i].overlapped, NULL);
+        ok(ret == -1, "got %d\n", ret);
+        ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    }
+
+    ret = send(client, "ab", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_pending(server, &pending[0], "ab");
+    ret = WaitForSingleObject(pending[1].overlapped.hEvent, 200);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+    ret = WaitForSingleObject(pending[2].overlapped.hEvent, 0);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+
+    ret = send(client, "c", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_pending(server, &pending[2], "c");
+    ret = WaitForSingleObject(pending[1].overlapped.hEvent, 200);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+
+    ret = send(client, "de", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_pending(server, &pending[1], "de");
+
+    /* A pending receive of urgent data does not hold up one of normal data. */
+
+    ResetEvent(pending[2].overlapped.hEvent);
+    wsabuf.buf = pending[2].buffer;
+    flags = MSG_OOB;
+    ret = WSARecv(server, &wsabuf, 1, NULL, &flags, &pending[2].overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    ret = send(client, "fg", 2, 0);
+    ok(ret == 2, "got %d\n", ret);
+    check_select(server, SELECT_READ, 2000);
+    ret = recv(server, buffer, sizeof(buffer), 0);
+    ok(ret == 2, "got %d, error %u\n", ret, WSAGetLastError());
+    ret = WaitForSingleObject(pending[2].overlapped.hEvent, 200);
+    ok(ret == WAIT_TIMEOUT, "got %d\n", ret);
+    ret = send(client, "h", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_pending(server, &pending[2], "h");
+
+    ResetEvent(pending[2].overlapped.hEvent);
+    flags = MSG_OOB;
+    ret = WSARecv(server, &wsabuf, 1, NULL, &flags, &pending[2].overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    closesocket(client);
+    check_pending(server, &pending[2], "");
+
+    closesocket(server);
+    winetest_pop_context();
+
+    winetest_push_context("inline, pending receive");
+    urgent_socketpair(&client, &server);
+    ret = 1;
+    ret = setsockopt(server, SOL_SOCKET, SO_OOBINLINE, (char *)&ret, sizeof(ret));
+    ok(!ret, "got error %u\n", WSAGetLastError());
+
+    ResetEvent(pending[0].overlapped.hEvent);
+    wsabuf.buf = pending[0].buffer;
+    flags = 0;
+    ret = WSARecv(server, &wsabuf, 1, NULL, &flags, &pending[0].overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    ret = recv(server, buffer, sizeof(buffer), MSG_OOB);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == WSAEINVAL, "got error %u\n", WSAGetLastError());
+    ret = send(client, "i", 1, MSG_OOB);
+    ok(ret == 1, "got %d\n", ret);
+    check_pending(server, &pending[0], "i");
+
+    closesocket(client);
+    closesocket(server);
+    winetest_pop_context();
+
+    for (i = 0; i < ARRAY_SIZE(pending); ++i) CloseHandle(pending[i].overlapped.hEvent);
+    CloseHandle(overlapped.hEvent);
 }
 
 static void test_ipv6only(void)
@@ -16900,6 +17397,7 @@ START_TEST( sock )
     test_write_watch();
 
     test_events();
+    test_urgent_data();
     test_select_after_WSAEventSelect();
 
     test_ipv6only();

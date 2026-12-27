@@ -584,9 +584,27 @@ static inline void init_epoll(void)
     kqueue_fd = kqueue();
 }
 
+/* Urgent data has a filter of its own, which is only registered while somebody waits for POLLPRI. */
+static inline int set_urgent_filter( struct kevent *ev, struct fd *fd, int user, int events )
+{
+#ifdef EVFILT_EXCEPT
+    int old = (pollfd[user].fd == -1) ? 0 : pollfd[user].events;
+
+    if (events == -1) events = 0;
+    if (!((old ^ events) & POLLPRI)) return 0;
+    /* the filter also returns for normal data and for a closed connection, so get each event only once */
+    EV_SET( ev, fd->unix_fd, EVFILT_EXCEPT, (events & POLLPRI) ? EV_ADD | EV_CLEAR : EV_DELETE,
+            NOTE_OOB, 0, (void *)(long)user );
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
 {
-    struct kevent ev[2];
+    struct kevent ev[3];
+    int count = 2;
 
     if (kqueue_fd == -1) return;
 
@@ -610,8 +628,9 @@ static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
         ev[0].flags |= (events & POLLIN) ? EV_ENABLE : EV_DISABLE;
         ev[1].flags |= (events & POLLOUT) ? EV_ENABLE : EV_DISABLE;
     }
+    count += set_urgent_filter( &ev[2], fd, user, events );
 
-    if (kevent( kqueue_fd, ev, 2, NULL, 0, NULL ) == -1)
+    if (kevent( kqueue_fd, ev, count, NULL, 0, NULL ) == -1)
     {
         if (errno == ENOMEM)  /* not enough memory, give up on kqueue */
         {
@@ -628,11 +647,13 @@ static inline void remove_epoll_user( struct fd *fd, int user )
 
     if (pollfd[user].fd != -1)
     {
-        struct kevent ev[2];
+        struct kevent ev[3];
+        int count = 2;
 
         EV_SET( &ev[0], fd->unix_fd, EVFILT_READ, EV_DELETE, 0, 0, 0 );
         EV_SET( &ev[1], fd->unix_fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0 );
-        kevent( kqueue_fd, ev, 2, NULL, 0, NULL );
+        count += set_urgent_filter( &ev[2], fd, user, -1 );
+        kevent( kqueue_fd, ev, count, NULL, 0, NULL );
     }
 }
 
@@ -664,6 +685,15 @@ static inline void main_loop_epoll(void)
         for (i = 0; i < ret; i++)
         {
             long user = (long)events[i].udata;
+#ifdef EVFILT_EXCEPT
+            if (events[i].filter == EVFILT_EXCEPT)
+            {
+                /* fflags is an errno if the connection is closed */
+                if (!(events[i].flags & (EV_EOF | EV_ERROR)) && (events[i].fflags & NOTE_OOB))
+                    pollfd[user].revents |= POLLPRI;
+                continue;
+            }
+#endif
             if (events[i].filter == EVFILT_READ) pollfd[user].revents |= POLLIN;
             else if (events[i].filter == EVFILT_WRITE) pollfd[user].revents |= POLLOUT;
             if (events[i].flags & EV_EOF) pollfd[user].revents |= POLLHUP;
