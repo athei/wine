@@ -1197,6 +1197,14 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT_ARM64EC *dispatch
 
     dispatch->FunctionEntry = RtlLookupFunctionEntry( pc, &dispatch->ImageBase, dispatch->HistoryTable );
 
+    /* RtlVirtualUnwind2() compares pc with lr to find these, which the adjusted pc never matches;
+     * an x64 frame returns to the address on its stack, and its pc is lr below an ARM64EC one */
+    if (!dispatch->FunctionEntry && context->Pc == context->Lr && RtlIsEcCode( context->Pc ))
+    {
+        WARN( "no unwind data for pc %p, which returns to itself\n", (void *)context->Pc );
+        return STATUS_BAD_FUNCTION_TABLE;
+    }
+
     if (RtlVirtualUnwind2( type, dispatch->ImageBase, pc, dispatch->FunctionEntry, &context->AMD64_Context,
                            NULL, &dispatch->HandlerData, &dispatch->EstablisherFrame,
                            NULL, NULL, NULL, &dispatch->LanguageHandler, 0 ))
@@ -1322,6 +1330,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     for (;;)
     {
         status = virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context );
+        if (status == STATUS_BAD_FUNCTION_TABLE) break;  /* no way to get past this frame */
         if (status != STATUS_SUCCESS) return status;
 
     unwind_done:
