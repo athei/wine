@@ -56,6 +56,7 @@ struct ime_private
 {
     BOOL in_composition;
     HFONT hfont;
+    BOOL driver_open; /* last open status from the driver that the context got */
 };
 
 static const char *debugstr_imn( WPARAM wparam )
@@ -220,6 +221,28 @@ static UINT ime_set_composition_status( HIMC himc, BOOL composition )
     ImmUnlockIMC( himc );
 
     return msg;
+}
+
+/* The driver's open status only reaches the active context. Give it to a context that becomes
+ * active later, but only once: a context that the application closes after that stays closed. */
+static BOOL ime_update_open_status( HIMC himc, BOOL force )
+{
+    BOOL status = NtUserGetThreadInfo()->ime_open, update = FALSE;
+    struct ime_private *priv;
+    INPUTCONTEXT *ctx;
+
+    if (NtUserQueryInputContext( himc, NtUserInputContextThreadId ) != GetCurrentThreadId()) return FALSE;
+    if (!(ctx = ImmLockIMC( himc ))) return FALSE;
+    if ((priv = ImmLockIMCC( ctx->hPrivate )))
+    {
+        update = force || priv->driver_open != status;
+        /* before ImmSetOpenStatus, as the application may change the status or the focus in IMN_SETOPENSTATUS */
+        priv->driver_open = status;
+        ImmUnlockIMCC( ctx->hPrivate );
+    }
+    ImmUnlockIMC( himc );
+
+    return !update || ImmSetOpenStatus( himc, status );
 }
 
 static void ime_ui_paint( HIMC himc, HWND hwnd )
@@ -424,7 +447,7 @@ static LRESULT ime_ui_notify( HIMC himc, HWND hwnd, WPARAM wparam, LPARAM lparam
     switch (wparam)
     {
     case IMN_WINE_SET_OPEN_STATUS:
-        return ImmSetOpenStatus( himc, lparam );
+        return ime_update_open_status( himc, TRUE );
     case IMN_WINE_SET_COMP_STRING:
         return ime_set_comp_string( himc, lparam );
     default:
@@ -547,6 +570,7 @@ BOOL WINAPI ImeSetActiveContext( HIMC himc, BOOL flag )
         }
         ime_send_message( himc, msg, 0, 0 );
     }
+    if (flag) ime_update_open_status( himc, FALSE );
     return TRUE;
 }
 
