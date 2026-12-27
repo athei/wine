@@ -1325,6 +1325,19 @@ static void take_normal_data( struct sock *sock )
     if (is_data_behind_mark( sock )) sock->oob_taken = 0;
 }
 
+/* macOS returns POLLHUP when either side has shut its end down. Was it only this side? */
+static int is_own_shutdown( struct sock *sock, int event )
+{
+#ifdef __APPLE__
+    struct pollfd pollfd = {.fd = get_unix_fd( sock->fd ), .events = POLLIN};
+
+    if (sock->type != WS_SOCK_STREAM || (event & (POLLERR | POLLHUP)) != POLLHUP) return 0;
+    return poll( &pollfd, 1, 0 ) >= 0 && !(pollfd.revents & (POLLERR | POLLHUP));
+#else
+    return 0;
+#endif
+}
+
 static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
 {
     if (event & (POLLIN | POLLPRI))
@@ -1542,6 +1555,8 @@ static void sock_poll_event( struct fd *fd, int event )
     case SOCK_CONNECTIONLESS:
         if (sock->reset)
             event &= ~(POLLIN | POLLERR | POLLHUP);
+        else if (!error && is_own_shutdown( sock, event ))
+            event &= ~POLLHUP;
 
         if (sock->type == WS_SOCK_STREAM && (event & POLLIN) && !has_normal_data( sock ))
         {
@@ -4001,6 +4016,14 @@ static void poll_socket( struct sock *poll_sock, struct async *async, int exclus
         if (pollfd.events >= 0 && poll( &pollfd, 1, 0 ) >= 0)
         {
 #ifdef __APPLE__
+            /* poll() returns POLLHUP instead of POLLOUT when one side has shut its end down */
+            if ((pollfd.revents & (POLLHUP | POLLOUT)) == POLLHUP && (pollfd.events & POLLOUT))
+            {
+                struct pollfd write_fd = {.fd = pollfd.fd, .events = POLLOUT};
+
+                if (sock->wr_shutdown || (poll( &write_fd, 1, 0 ) > 0 && (write_fd.revents & POLLOUT)))
+                    pollfd.revents |= POLLOUT;
+            }
             /* poll() does not report urgent data, sock_poll_event() looks for it */
             pollfd.revents |= pollfd.events & POLLPRI;
 #endif

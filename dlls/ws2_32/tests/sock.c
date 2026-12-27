@@ -9928,7 +9928,7 @@ static void test_WSAPoll(void)
     ok(buffer[0] == 'A', "got %#x\n", buffer[0]);
 
     check_poll(client, POLLWRNORM);
-    check_poll_todo(server, POLLWRNORM);
+    check_poll(server, POLLWRNORM);
 
     /* Test shutdown. */
 
@@ -9936,14 +9936,14 @@ static void test_WSAPoll(void)
     ok(!ret, "got error %u\n", WSAGetLastError());
 
     check_poll(client, POLLWRNORM);
-    check_poll_todo(server, POLLWRNORM);
+    check_poll(server, POLLWRNORM);
 
     ret = shutdown(client, SD_SEND);
     ok(!ret, "got error %u\n", WSAGetLastError());
 
     check_poll(client, POLLWRNORM);
-    check_poll_mask_todo(server, 0, POLLHUP);
-    check_poll_todo(server, POLLWRNORM | POLLHUP);
+    check_poll_mask(server, 0, POLLHUP);
+    check_poll(server, POLLWRNORM | POLLHUP);
 
     closesocket(client);
     closesocket(server);
@@ -9981,8 +9981,8 @@ static void test_WSAPoll(void)
     ret = shutdown(client, SD_SEND);
 
     check_poll(client, POLLWRNORM);
-    check_poll_mask_todo(server, 0, POLLHUP);
-    check_poll_todo(server, POLLWRNORM | POLLRDNORM | POLLHUP);
+    check_poll_mask(server, 0, POLLHUP);
+    check_poll(server, POLLWRNORM | POLLRDNORM | POLLHUP);
 
     closesocket(client);
     closesocket(server);

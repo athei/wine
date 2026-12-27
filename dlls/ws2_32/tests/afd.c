@@ -524,7 +524,24 @@ static void test_poll(void)
 
     check_poll(client, event, AFD_POLL_WRITE | AFD_POLL_CONNECT);
     check_poll_mask(server, event, AFD_POLL_READ, AFD_POLL_READ);
-    check_poll_todo(server, event, AFD_POLL_WRITE | AFD_POLL_CONNECT | AFD_POLL_READ | AFD_POLL_HUP);
+    check_poll(server, event, AFD_POLL_WRITE | AFD_POLL_CONNECT | AFD_POLL_READ | AFD_POLL_HUP);
+
+    /* The client can still receive. */
+
+    ResetEvent(overlapped.hEvent);
+    wsabuf.buf = large_buffer;
+    wsabuf.len = 1;
+    flags = 0;
+    ret = WSARecv(client, &wsabuf, 1, NULL, &flags, &overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    ret = send(server, "a", 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+    ret = WaitForSingleObject(overlapped.hEvent, 1000);
+    ok(!ret, "got %d\n", ret);
+    ret = GetOverlappedResult((HANDLE)client, &overlapped, &size, FALSE);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(size == 1, "got size %lu\n", size);
 
     /* Test closing a socket while polling on it. Note that AFD_POLL_CLOSE
      * is always returned, regardless of whether it's polled for. */
