@@ -790,7 +790,12 @@ void memory_disasm_one_x86_insn(ADDRESS64 *addr, int display)
     }
     cs_option( handle, CS_OPT_SYNTAX, CS_OPT_SYNTAX_ATT );
     cs_option( handle, CS_OPT_DETAIL, CS_OPT_ON );
-    count = cs_disasm( handle, buffer, len, addr->Offset, 0, &insn );
+    if (!(count = cs_disasm( handle, buffer, len, addr->Offset, 0, &insn )))
+    {
+        if (display) dbg_printf( "-- invalid instruction --" );
+        addr->Offset++;
+        return;
+    }
 
     if (display)
     {

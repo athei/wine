@@ -250,7 +250,12 @@ void be_arm64_disasm_one_insn(ADDRESS64 *addr, int display)
             cs_open( CS_ARCH_ARM64, 0, &handle );
         }
         cs_option( handle, CS_OPT_DETAIL, CS_OPT_ON );
-        count = cs_disasm( handle, buffer, len, addr->Offset, 0, &insn );
+        if (!(count = cs_disasm( handle, buffer, len, addr->Offset, 0, &insn )))
+        {
+            dbg_printf( "-- invalid instruction --" );
+            addr->Offset += 4;
+            return;
+        }
         dbg_printf( "%s %s", insn[0].mnemonic, insn[0].op_str );
         if (insn[0].id == ARM64_INS_B || insn[0].id == ARM64_INS_BL)
         {

@@ -51,7 +51,12 @@ void be_arm_disasm_one_insn(ADDRESS64 *addr, int display)
     }
     cs_option( handle, CS_OPT_MODE, pc & 1 ? CS_MODE_THUMB : CS_MODE_ARM );
     cs_option( handle, CS_OPT_DETAIL, CS_OPT_ON );
-    count = cs_disasm( handle, buffer, len, pc, 0, &insn );
+    if (!(count = cs_disasm( handle, buffer, len, pc, 0, &insn )))
+    {
+        if (display) dbg_printf( "-- invalid instruction --" );
+        addr->Offset = pc + (pc & 1 ? 2 : 4);
+        return;
+    }
     if (display) dbg_printf( "%s %s", insn[0].mnemonic, insn[0].op_str );
     if (insn[0].id == ARM_INS_B || insn[0].id == ARM_INS_BL)
     {
