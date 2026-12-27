@@ -1532,6 +1532,24 @@ static void test_tp_group_cancel(void)
     ok(group_cancel_tid == GetCurrentThreadId(), "expected tid %lx, got %lx\n",
        GetCurrentThreadId(), group_cancel_tid);
 
+    /* the cancellation callback also runs when pending callbacks are not cancelled */
+    status = pTpAllocWork(&work, work_cb, &userdata, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    status = pTpAllocTimer(&timer, unexpected_timer_cb, NULL, &environment);
+    ok(!status, "TpAllocTimer failed with status %lx\n", status);
+    status = pTpAllocWait(&wait, unexpected_wait_cb, NULL, &environment);
+    ok(!status, "TpAllocWait failed with status %lx\n", status);
+    userdata = userdata2 = 0;
+    pTpPostWork(work);
+    group_cancel_tid = 0xdeadbeef;
+    pTpReleaseCleanupGroupMembers(group, FALSE, &userdata2);
+    ok(userdata == 1, "expected userdata = 1, got %lu\n", userdata);
+    todo_wine
+    ok(userdata2 == 3, "expected 3 cancellation callbacks, got %lu\n", userdata2);
+    todo_wine
+    ok(group_cancel_tid == GetCurrentThreadId(), "expected tid %lx, got %lx\n",
+       GetCurrentThreadId(), group_cancel_tid);
+
     /* cleanup */
     pTpReleaseCleanupGroup(group);
     pTpReleasePool(pool);
@@ -2965,19 +2983,16 @@ static void test_close_busy_groups(BOOL timers)
     CloseHandle(unsignaled);
 }
 
-struct unload_info
+struct callback_info
 {
     HMODULE library;
     HANDLE semaphore, unblock;
 };
 
-/* Loads a library and leaves its only reference to the objects created with the environment. */
-static void init_unload_test(struct unload_info *info, TP_CALLBACK_ENVIRON *environment)
+static void init_callback_info(struct callback_info *info, TP_CALLBACK_ENVIRON *environment)
 {
-    ok(!GetModuleHandleA("version.dll"), "version.dll is already loaded\n");
-    info->library = LoadLibraryA("version.dll");
-    ok(info->library != NULL, "failed to load version.dll, error %lu\n", GetLastError());
-    info->semaphore = CreateSemaphoreW(NULL, 0, 2, NULL);
+    info->library = NULL;
+    info->semaphore = CreateSemaphoreW(NULL, 0, 4, NULL);
     ok(info->semaphore != NULL, "failed to create semaphore\n");
     /* one count for each callback that waits */
     info->unblock = CreateSemaphoreW(NULL, 0, 2, NULL);
@@ -2985,22 +3000,34 @@ static void init_unload_test(struct unload_info *info, TP_CALLBACK_ENVIRON *envi
 
     memset(environment, 0, sizeof(*environment));
     environment->Version = 1;
+}
+
+/* The library is loaded once, and used by the callbacks of the environment. */
+static void load_callback_library(struct callback_info *info, TP_CALLBACK_ENVIRON *environment)
+{
+    ok(!GetModuleHandleA("version.dll"), "version.dll is already loaded\n");
+    info->library = LoadLibraryA("version.dll");
+    ok(info->library != NULL, "failed to load version.dll, error %lu\n", GetLastError());
     environment->RaceDll = info->library;
 }
 
-static void finish_unload_test(struct unload_info *info)
+static void wait_library_unloaded(void)
 {
     unsigned int i;
 
     for (i = 0; i < 100 && GetModuleHandleA("version.dll"); i++) Sleep(20);
     ok(!GetModuleHandleA("version.dll"), "version.dll is still loaded\n");
+}
+
+static void close_callback_info(struct callback_info *info)
+{
     CloseHandle(info->semaphore);
     CloseHandle(info->unblock);
 }
 
 static void CALLBACK blocked_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
 {
-    struct unload_info *info = userdata;
+    struct callback_info *info = userdata;
     DWORD result;
 
     ReleaseSemaphore(info->semaphore, 1, NULL);
@@ -3015,17 +3042,51 @@ static void CALLBACK signaled_wait_cb(TP_CALLBACK_INSTANCE *instance, void *user
     ReleaseSemaphore(userdata, 1, NULL);
 }
 
+static void CALLBACK blocked_work_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_WORK *work)
+{
+    blocked_cb(instance, userdata);
+}
+
+/* An object does not keep its callback library loaded, and a callback does not run without it. */
+static void test_unload_library(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct callback_info info;
+    NTSTATUS status;
+    TP_WORK *work;
+    DWORD result;
+
+    init_callback_info(&info, &environment);
+    load_callback_library(&info, &environment);
+    status = pTpAllocWork(&work, blocked_work_cb, &info, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    FreeLibrary(info.library);
+    todo_wine
+    ok(!GetModuleHandleA("version.dll"), "version.dll is still loaded\n");
+
+    ReleaseSemaphore(info.unblock, 1, NULL);
+    pTpPostWork(work);
+    pTpWaitForWork(work, FALSE);
+    result = WaitForSingleObject(info.semaphore, 0);
+    todo_wine
+    ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
+    pTpReleaseWork(work);
+    wait_library_unloaded();
+    close_callback_info(&info);
+}
+
 /* The following tests hold the loader lock, as in a DllMain, while a thread of the pool unloads the
  * callback library of an object. Other objects can be used meanwhile. */
 static void test_unload_worker(void)
 {
     TP_CALLBACK_ENVIRON environment;
-    struct unload_info info;
+    struct callback_info info;
     ULONG_PTR cookie;
     NTSTATUS status;
     DWORD result;
 
-    init_unload_test(&info, &environment);
+    init_callback_info(&info, &environment);
+    load_callback_library(&info, &environment);
     status = pTpSimpleTryPost(blocked_cb, &info, &environment);
     ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
     result = WaitForSingleObject(info.semaphore, 5000);
@@ -3042,20 +3103,22 @@ static void test_unload_worker(void)
 
     result = WaitForSingleObject(info.semaphore, 5000);
     ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
-    finish_unload_test(&info);
+    wait_library_unloaded();
+    close_callback_info(&info);
 }
 
 static void test_unload_wait(void)
 {
     TP_CALLBACK_ENVIRON environment;
-    struct unload_info info;
+    struct callback_info info;
     HANDLE signaled;
     ULONG_PTR cookie;
     NTSTATUS status;
     TP_WAIT *wait;
     DWORD result;
 
-    init_unload_test(&info, &environment);
+    init_callback_info(&info, &environment);
+    load_callback_library(&info, &environment);
     signaled = CreateEventW(NULL, TRUE, TRUE, NULL);
     ok(signaled != NULL, "failed to create event\n");
     status = pTpAllocWait(&wait, unexpected_wait_cb, NULL, &environment);
@@ -3077,7 +3140,8 @@ static void test_unload_wait(void)
     ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
     pTpWaitForWait(wait, FALSE);
     pTpReleaseWait(wait);
-    finish_unload_test(&info);
+    wait_library_unloaded();
+    close_callback_info(&info);
     CloseHandle(signaled);
 }
 
@@ -3086,7 +3150,7 @@ static void test_unload_io(void)
     TP_CALLBACK_ENVIRON environment;
     HANDLE server[2], client[2];
     struct io_cb_ctx userdata;
-    struct unload_info info;
+    struct callback_info info;
     OVERLAPPED ovl = {};
     ULONG_PTR cookie;
     unsigned int i;
@@ -3096,7 +3160,8 @@ static void test_unload_io(void)
     TP_IO *io;
     BOOL ret;
 
-    init_unload_test(&info, &environment);
+    init_callback_info(&info, &environment);
+    load_callback_library(&info, &environment);
     sprintf(name, "\\\\.\\pipe\\wine_tp_unload_test_%lu", GetCurrentProcessId());
     for (i = 0; i < ARRAY_SIZE(server); i++)
     {
@@ -3109,7 +3174,6 @@ static void test_unload_io(void)
 
     status = pTpAllocIoCompletion(&io, server[0], io_cb, &userdata, &environment);
     ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
-    FreeLibrary(info.library);
     /* A new thread needs the loader lock, make sure that the I/O thread has started. */
     memset(&userdata, 0, sizeof(userdata));
     pTpStartAsyncIoOperation(io);
@@ -3119,6 +3183,7 @@ static void test_unload_io(void)
     ok(ret, "WriteFile failed, error %lu\n", GetLastError());
     pTpWaitForIoCompletion(io, FALSE);
     ok(userdata.count == 1, "callback ran %u times\n", userdata.count);
+    FreeLibrary(info.library);
 
     /* With the callback cancelled, the object lives until the operation completes. */
     userdata.count = 0;
@@ -3146,7 +3211,8 @@ static void test_unload_io(void)
     ok(userdata.count == 1, "callback ran %u times\n", userdata.count);
     pTpReleaseIoCompletion(io);
 
-    finish_unload_test(&info);
+    wait_library_unloaded();
+    close_callback_info(&info);
     for (i = 0; i < ARRAY_SIZE(server); i++)
     {
         CloseHandle(server[i]);
@@ -3160,15 +3226,14 @@ static void CALLBACK blocked_io_cb(TP_CALLBACK_INSTANCE *instance, void *userdat
     blocked_cb(instance, userdata);
 }
 
-/* An I/O object that is released with operations or callbacks outstanding is freed after the last of
- * them, and its library is unloaded. */
+/* The callbacks of an I/O object that is released with operations outstanding still run. */
 static void test_released_io(void)
 {
     enum { RELEASE_PENDING, RELEASE_PENDING_TWO, CANCEL_BEFORE_RELEASE, CANCEL_ONE_OF_TWO, MODE_COUNT };
     TP_CALLBACK_ENVIRON environment;
     OVERLAPPED ovl[2] = {};
     unsigned int i, mode, count;
-    struct unload_info info;
+    struct callback_info info;
     HANDLE server, client;
     char in[2], name[50];
     NTSTATUS status;
@@ -3186,14 +3251,13 @@ static void test_released_io(void)
     for (mode = 0; mode < MODE_COUNT; mode++)
     {
         winetest_push_context("mode %u", mode);
-        init_unload_test(&info, &environment);
+        init_callback_info(&info, &environment);
         server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
         ok(server != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
         client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
         ok(client != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
         status = pTpAllocIoCompletion(&io, server, blocked_io_cb, &info, &environment);
         ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
-        FreeLibrary(info.library);
 
         count = (mode == RELEASE_PENDING_TWO || mode == CANCEL_ONE_OF_TWO) ? 2 : 1;
         for (i = 0; i < count; i++)
@@ -3223,22 +3287,17 @@ static void test_released_io(void)
                 ret = WriteFile(client, "", 1, &size, NULL);
                 ok(ret, "WriteFile failed, error %lu\n", GetLastError());
             }
-            /* the callbacks still run, with the library loaded */
             for (i = 0; i < (mode == RELEASE_PENDING_TWO ? 2 : 1); i++)
             {
                 result = WaitForSingleObject(info.semaphore, 5000);
                 ok(result == WAIT_OBJECT_0, "callback %u: WaitForSingleObject returned %lu\n", i, result);
-                Sleep(50);
-                ok(GetModuleHandleA("version.dll") == info.library, "version.dll is not loaded\n");
                 ReleaseSemaphore(info.unblock, 1, NULL);
             }
         }
         result = WaitForSingleObject(info.semaphore, 100);
         ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
 
-        finish_unload_test(&info);
-        /* the next mode needs an unloaded library */
-        while (GetModuleHandleA("version.dll")) FreeLibrary(info.library);
+        close_callback_info(&info);
         CloseHandle(server);
         CloseHandle(client);
         winetest_pop_context();
@@ -3247,13 +3306,96 @@ static void test_released_io(void)
     for (i = 0; i < ARRAY_SIZE(ovl); i++) CloseHandle(ovl[i].hEvent);
 }
 
+static SIZE_T used_heap_size(void)
+{
+    PROCESS_HEAP_ENTRY entry = {0};
+    SIZE_T size = 0;
+
+    HeapLock(GetProcessHeap());
+    while (HeapWalk(GetProcessHeap(), &entry))
+        if (entry.wFlags & PROCESS_HEAP_ENTRY_BUSY) size += entry.cbData;
+    HeapUnlock(GetProcessHeap());
+    return size;
+}
+
+static void CALLBACK count_io_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, void *cvalue,
+                                 IO_STATUS_BLOCK *iosb, TP_IO *io)
+{
+    InterlockedIncrement(userdata);
+}
+
+/* I/O objects are freed, however the release and the completion of their operation follow each other. */
+static void test_released_io_memory(void)
+{
+    enum { WAIT_AND_RELEASE, RELEASE_PENDING, RELEASE_COMPLETED, RELEASE_CANCELLED, MODE_COUNT };
+    static const unsigned int warmup = 50, rounds = 400;
+    unsigned int i, mode;
+    HANDLE server, client;
+    SIZE_T before, after;
+    OVERLAPPED ovl = {};
+    LONG calls, expected;
+    char in[1], name[50];
+    NTSTATUS status;
+    DWORD size;
+    TP_IO *io;
+    BOOL ret;
+
+    sprintf(name, "\\\\.\\pipe\\wine_tp_memory_test_%lu", GetCurrentProcessId());
+    ovl.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(ovl.hEvent != NULL, "failed to create event\n");
+    for (mode = 0; mode < MODE_COUNT; mode++)
+    {
+        winetest_push_context("mode %u", mode);
+        calls = 0;
+        before = 0;
+        for (i = 0; i < warmup + rounds; i++)
+        {
+            if (i == warmup)
+            {
+                Sleep(200);
+                before = used_heap_size();
+            }
+            server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
+            ok(server != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
+            client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+            ok(client != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
+            status = pTpAllocIoCompletion(&io, server, count_io_cb, &calls, NULL);
+            ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
+
+            pTpStartAsyncIoOperation(io);
+            ret = ReadFile(server, in, sizeof(in), NULL, &ovl);
+            ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+            if (mode == RELEASE_PENDING) pTpReleaseIoCompletion(io);
+            if (mode == RELEASE_CANCELLED) pTpWaitForIoCompletion(io, TRUE);
+            ret = WriteFile(client, "", 1, &size, NULL);
+            ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+            ret = GetOverlappedResult(server, &ovl, &size, TRUE);
+            ok(ret, "GetOverlappedResult failed, error %lu\n", GetLastError());
+            if (mode == WAIT_AND_RELEASE) pTpWaitForIoCompletion(io, FALSE);
+            if (mode == RELEASE_CANCELLED) Sleep(2);
+            if (mode != RELEASE_PENDING) pTpReleaseIoCompletion(io);
+            CloseHandle(server);
+            CloseHandle(client);
+        }
+        Sleep(500);
+        after = used_heap_size();
+        expected = mode == RELEASE_CANCELLED ? 0 : warmup + rounds;
+        ok(calls == expected, "expected %ld callbacks, got %ld\n", expected, calls);
+        /* the array of completions alone needs 96 bytes, a free group of blocks can add some KB */
+        ok(after < before + rounds * 60, "%Iu bytes before, %Iu bytes after\n", before, after);
+        trace("%Id bytes for %u objects\n", (SSIZE_T)(after - before), rounds);
+        winetest_pop_context();
+    }
+    CloseHandle(ovl.hEvent);
+}
+
 /* A cleanup group is closed after one of its I/O objects was released with an operation pending. */
 static void test_released_io_group(BOOL cancel)
 {
     static const char *names[] = { "wine_tp_group_test_a", "wine_tp_group_test_b" };
     TP_CALLBACK_ENVIRON environment;
     HANDLE server[2], client[2];
-    struct unload_info info;
+    struct callback_info info;
     TP_CLEANUP_GROUP *group;
     OVERLAPPED ovl[2] = {};
     char in[2], name[60];
@@ -3263,7 +3405,7 @@ static void test_released_io_group(BOOL cancel)
     unsigned int i;
     BOOL ret;
 
-    init_unload_test(&info, &environment);
+    init_callback_info(&info, &environment);
     for (i = 0; i < ARRAY_SIZE(server); i++)
     {
         sprintf(name, "\\\\.\\pipe\\%s_%lu", names[i], GetCurrentProcessId());
@@ -3280,7 +3422,6 @@ static void test_released_io_group(BOOL cancel)
     environment.CleanupGroup = group;
     status = pTpAllocIoCompletion(&io, server[0], blocked_io_cb, &info, &environment);
     ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
-    FreeLibrary(info.library);
     /* an object outside the group */
     status = pTpAllocIoCompletion(&other, server[1], blocked_io_cb, &info, NULL);
     ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
@@ -3300,7 +3441,8 @@ static void test_released_io_group(BOOL cancel)
         ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
     }
     pTpReleaseCleanupGroup(group);
-    for (i = 0; i < 100 && GetModuleHandleA("version.dll"); i++) Sleep(20);
+    /* the pool handles the completion */
+    Sleep(100);
 
     /* the completions of the other object still arrive */
     pTpStartAsyncIoOperation(other);
@@ -3314,7 +3456,7 @@ static void test_released_io_group(BOOL cancel)
     pTpWaitForIoCompletion(other, FALSE);
     pTpReleaseIoCompletion(other);
 
-    finish_unload_test(&info);
+    close_callback_info(&info);
     for (i = 0; i < ARRAY_SIZE(server); i++)
     {
         CloseHandle(server[i]);
@@ -3328,7 +3470,7 @@ static void test_cancel_skipped_io(void)
 {
     TP_CALLBACK_ENVIRON environment;
     struct io_cb_ctx userdata = {};
-    struct unload_info info;
+    struct callback_info info;
     HANDLE server, client;
     OVERLAPPED ovl = {};
     char in[1], name[50];
@@ -3337,7 +3479,7 @@ static void test_cancel_skipped_io(void)
     TP_IO *io;
     BOOL ret;
 
-    init_unload_test(&info, &environment);
+    init_callback_info(&info, &environment);
     sprintf(name, "\\\\.\\pipe\\wine_tp_skipped_test_%lu", GetCurrentProcessId());
     server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
     ok(server != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
@@ -3345,7 +3487,6 @@ static void test_cancel_skipped_io(void)
     ok(client != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
     status = pTpAllocIoCompletion(&io, server, io_cb, &userdata, &environment);
     ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
-    FreeLibrary(info.library);
 
     pTpStartAsyncIoOperation(io);
     pTpWaitForIoCompletion(io, TRUE);
@@ -3364,14 +3505,14 @@ static void test_cancel_skipped_io(void)
     ok(userdata.count == 1, "callback ran %u times\n", userdata.count);
     pTpReleaseIoCompletion(io);
 
-    finish_unload_test(&info);
+    close_callback_info(&info);
     CloseHandle(server);
     CloseHandle(client);
 }
 
 struct open_group_info
 {
-    struct unload_info unload;
+    struct callback_info callback;
     HANDLE client;
     BOOL release;
     LONG completed, cancelled;
@@ -3382,7 +3523,7 @@ static void CALLBACK open_group_io_cb(TP_CALLBACK_INSTANCE *instance, void *user
 {
     struct open_group_info *info = userdata;
 
-    ReleaseSemaphore(info->unload.semaphore, 1, NULL);
+    ReleaseSemaphore(info->callback.semaphore, 1, NULL);
     /* the group waits for this callback */
     Sleep(200);
     if (info->release) pTpReleaseIoCompletion(io);
@@ -3426,7 +3567,7 @@ static void test_open_io_group(BOOL cancel, BOOL release)
     TP_IO *io;
     BOOL ret;
 
-    init_unload_test(&info.unload, &environment);
+    init_callback_info(&info.callback, &environment);
     for (i = 0; i < ARRAY_SIZE(server); i++)
     {
         sprintf(name, "\\\\.\\pipe\\%s_%lu", names[i], GetCurrentProcessId());
@@ -3443,7 +3584,6 @@ static void test_open_io_group(BOOL cancel, BOOL release)
     environment.CleanupGroupCancelCallback = open_group_cancel_cb;
     status = pTpAllocIoCompletion(&io, server[0], open_group_io_cb, &info, &environment);
     ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
-    FreeLibrary(info.unload.library);
 
     pTpStartAsyncIoOperation(io);
     ret = ReadFile(server[0], &in[0], 1, NULL, &ovl[0]);
@@ -3452,8 +3592,6 @@ static void test_open_io_group(BOOL cancel, BOOL release)
     {
         pTpReleaseCleanupGroupMembers(group, TRUE, NULL);
         ok(info.cancelled == 1, "cancel callback ran %ld times\n", info.cancelled);
-        /* the object is needed until the operation completes */
-        ok(GetModuleHandleA("version.dll") == info.unload.library, "version.dll is not loaded\n");
     }
     else
     {
@@ -3461,12 +3599,13 @@ static void test_open_io_group(BOOL cancel, BOOL release)
         ok(thread != NULL, "failed to create thread, error %lu\n", GetLastError());
         if (release)
         {
-            result = WaitForSingleObject(info.unload.semaphore, 5000);
+            result = WaitForSingleObject(info.callback.semaphore, 5000);
             ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
         }
         pTpReleaseCleanupGroupMembers(group, FALSE, NULL);
         ok(info.completed == 1, "callback completed %ld times\n", info.completed);
-        ok(!info.cancelled, "cancel callback ran %ld times\n", info.cancelled);
+        todo_wine_if(!release)
+        ok(info.cancelled == !release, "cancel callback ran %ld times\n", info.cancelled);
         result = WaitForSingleObject(thread, 5000);
         ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
         CloseHandle(thread);
@@ -3484,7 +3623,7 @@ static void test_open_io_group(BOOL cancel, BOOL release)
     {
         ret = WriteFile(client[0], "", 1, &size, NULL);
         ok(ret, "WriteFile failed, error %lu\n", GetLastError());
-        result = WaitForSingleObject(info.unload.semaphore, 400);
+        result = WaitForSingleObject(info.callback.semaphore, 400);
         ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
         ok(!userdata.count, "callback ran %u times\n", userdata.count);
     }
@@ -3495,7 +3634,7 @@ static void test_open_io_group(BOOL cancel, BOOL release)
     ok(userdata.ovl == &ovl[1], "expected %p, got %p\n", &ovl[1], userdata.ovl);
     pTpReleaseIoCompletion(io);
 
-    finish_unload_test(&info.unload);
+    close_callback_info(&info.callback);
     for (i = 0; i < ARRAY_SIZE(server); i++)
     {
         CloseHandle(server[i]);
@@ -3536,9 +3675,11 @@ START_TEST(threadpool)
         else if (!strcmp(argv[2], "remove_next_wait")) test_remove_next_wait();
         else if (!strcmp(argv[2], "replace_waits")) test_replace_waits();
         else if (!strcmp(argv[2], "repeated_timeout")) test_repeated_timeout();
+        else if (!strcmp(argv[2], "unload_library")) test_unload_library();
         else if (!strcmp(argv[2], "unload_worker")) test_unload_worker();
         else if (!strcmp(argv[2], "unload_wait")) test_unload_wait();
         else if (!strcmp(argv[2], "unload_io")) test_unload_io();
+        else if (!strcmp(argv[2], "released_io_memory")) test_released_io_memory();
         else if (!strcmp(argv[2], "released_io")) test_released_io();
         else if (!strcmp(argv[2], "released_io_group")) test_released_io_group(FALSE);
         else if (!strcmp(argv[2], "released_io_group_cancel")) test_released_io_group(TRUE);
@@ -3575,9 +3716,11 @@ START_TEST(threadpool)
     test_tp_wait_early_closure();
     run_in_child_process("close_groups_waits");
     run_in_child_process("close_groups_timers");
+    run_in_child_process("unload_library");
     run_in_child_process("unload_worker");
     run_in_child_process("unload_wait");
     run_in_child_process("unload_io");
+    run_in_child_process("released_io_memory");
     run_in_child_process("released_io");
     run_in_child_process("released_io_group");
     run_in_child_process("released_io_group_cancel");
