@@ -261,6 +261,7 @@ struct sock
     timeout_t           connect_time;/* time the socket was connected */
     struct sock        *deferred;    /* socket that waits for a deferred accept */
     struct async_queue  read_q;      /* queue for asynchronous reads */
+    struct async_queue  oob_q;       /* queue for asynchronous reads of urgent data */
     struct async_queue  write_q;     /* queue for asynchronous writes */
     struct async_queue  ifchange_q;  /* queue for interface change notifications */
     struct async_queue  accept_q;    /* queue for asynchronous accepts */
@@ -1287,14 +1288,24 @@ static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
     if ((event & POLLOUT) && sock->connect_req && sock->connect_req->iosb->status == STATUS_PENDING)
         complete_async_connect( sock );
 
-    if ((event & (POLLIN | POLLPRI)) && async_queued( &sock->read_q ))
+    if ((event & POLLIN) && async_queued( &sock->read_q ))
     {
         if (async_waiting( &sock->read_q ))
         {
             if (debug_level) fprintf( stderr, "activating read queue for socket %p\n", sock );
             async_wake_up( &sock->read_q, STATUS_ALERTED );
         }
-        event &= ~(POLLIN | POLLPRI);
+        event &= ~POLLIN;
+    }
+
+    if ((event & POLLPRI) && async_queued( &sock->oob_q ))
+    {
+        if (async_waiting( &sock->oob_q ))
+        {
+            if (debug_level) fprintf( stderr, "activating urgent read queue for socket %p\n", sock );
+            async_wake_up( &sock->oob_q, STATUS_ALERTED );
+        }
+        event &= ~POLLPRI;
     }
 
     if ((event & POLLOUT) && async_queue_has_waiting_asyncs( &sock->write_q ))
@@ -1313,6 +1324,7 @@ static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
         struct accept_req *req, *next;
 
         async_wake_up( &sock->read_q, status );
+        async_wake_up( &sock->oob_q, status );
         async_wake_up( &sock->write_q, status );
 
         LIST_FOR_EACH_ENTRY_SAFE( req, next, &sock->accept_list, struct accept_req, entry )
@@ -1331,6 +1343,7 @@ static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
     if (sock->reset)
     {
         async_wake_up( &sock->read_q, STATUS_CONNECTION_RESET );
+        async_wake_up( &sock->oob_q, STATUS_CONNECTION_RESET );
         async_wake_up( &sock->write_q, STATUS_CONNECTION_RESET );
 
         if (sock->accept_recv_req && sock->accept_recv_req->iosb->status == STATUS_PENDING)
@@ -1620,31 +1633,42 @@ static int sock_get_poll_events( struct fd *fd )
         }
         else if (async_queued( &sock->read_q ))
         {
-            /* Clear POLLIN and POLLPRI if we have an alerted async, even if
-             * we're polling this socket for READ or OOB. We can't signal the
-             * poll if the pending async will read all of the data [cf. the
-             * matching logic in sock_dispatch_asyncs()], but we also don't
-             * want to spin polling for POLLIN if we're not going to use it. */
+            /* Clear POLLIN if we have an alerted async, even if we're polling
+             * this socket for READ. We can't signal the poll if the pending
+             * async will read all of the data [cf. the matching logic in
+             * sock_dispatch_asyncs()], but we also don't want to spin polling
+             * for POLLIN if we're not going to use it. */
             if (async_waiting( &sock->read_q ))
-                ev |= POLLIN | POLLPRI;
+                ev |= POLLIN;
             else
-                ev &= ~(POLLIN | POLLPRI);
+                ev &= ~POLLIN;
         }
         else
         {
             /* Don't ask for POLLIN if we got a hangup. We won't receive more
              * data anyway, but we will get POLLIN if SOCK_SHUTDOWN_EOF. */
-            if (!sock->hangup)
-            {
-                if (mask & AFD_POLL_READ)
-                    ev |= POLLIN;
-                if (mask & AFD_POLL_OOB)
-                    ev |= POLLPRI;
-            }
-
-            /* We use POLLIN with 0 bytes recv() as hangup indication for stream sockets. */
-            if (sock->state == SOCK_CONNECTED && (mask & AFD_POLL_HUP) && !(sock->reported_events & AFD_POLL_READ))
+            if (!sock->hangup && (mask & AFD_POLL_READ))
                 ev |= POLLIN;
+
+            /* We use POLLIN with 0 bytes recv() as hangup indication for stream sockets.
+             * A hangup also ends the reads of urgent data. */
+            if (sock->state == SOCK_CONNECTED && ((mask & AFD_POLL_HUP) || async_waiting( &sock->oob_q )) &&
+                !(sock->reported_events & AFD_POLL_READ))
+                ev |= POLLIN;
+        }
+
+        if (async_queued( &sock->oob_q ))
+        {
+            /* As with read asyncs above, clear POLLPRI if we have an alerted
+             * async. */
+            if (async_waiting( &sock->oob_q ))
+                ev |= POLLPRI;
+            else
+                ev &= ~POLLPRI;
+        }
+        else if (!sock->accept_recv_req && !sock->hangup && (mask & AFD_POLL_OOB))
+        {
+            ev |= POLLPRI;
         }
 
         if (async_queued( &sock->write_q ))
@@ -1784,6 +1808,7 @@ static void sock_destroy( struct object *obj )
     async_wake_up( &sock->ifchange_q, STATUS_CANCELLED );
     sock_release_ifchange( sock );
     free_async_queue( &sock->read_q );
+    free_async_queue( &sock->oob_q );
     free_async_queue( &sock->write_q );
     free_async_queue( &sock->ifchange_q );
     free_async_queue( &sock->accept_q );
@@ -1839,6 +1864,7 @@ static struct sock *create_socket(void)
     sock->icmp_fixup_data_len = 0;
     sock->bound_addr[0] = sock->bound_addr[1] = NULL;
     init_async_queue( &sock->read_q );
+    init_async_queue( &sock->oob_q );
     init_async_queue( &sock->write_q );
     init_async_queue( &sock->ifchange_q );
     init_async_queue( &sock->accept_q );
@@ -4209,11 +4235,15 @@ DECL_HANDLER(recv_socket)
     struct sock *sock = (struct sock *)get_handle_obj( current->process, req->async.handle, 0, &sock_ops );
     unsigned int status = STATUS_PENDING;
     timeout_t timeout = 0;
+    struct async_queue *queue;
     struct async *async;
     struct fd *fd;
+    int urgent;
 
     if (!sock) return;
     fd = sock->fd;
+    urgent = req->oob && is_tcp_socket( sock ) && !is_oobinline( sock );
+    queue = urgent ? &sock->oob_q : &sock->read_q;
 
     if (!req->force_async && !sock->nonblocking && is_fd_overlapped( fd ))
         timeout = (timeout_t)sock->rcvtimeo * -10000;
@@ -4224,14 +4254,14 @@ DECL_HANDLER(recv_socket)
         status = STATUS_CONNECTION_RESET;
     else if (is_unconnected( sock ))
         status = STATUS_INVALID_CONNECTION;
-    else if (!async_queued( &sock->read_q ))
+    else if (!async_queued( queue ))
     {
-        /* If read_q is not empty, we cannot really tell if the already queued
+        /* If the queue is not empty, we cannot really tell if the already queued
          * asyncs will not consume all available data; if there's no data
          * available, the current request won't be immediately satiable.
          */
         if ((!req->force_async && sock->nonblocking) ||
-            check_fd_events( sock->fd, req->oob && !is_oobinline( sock ) ? POLLPRI : POLLIN ))
+            check_fd_events( sock->fd, urgent ? POLLPRI : POLLIN ))
         {
             /* Give the client opportunity to complete synchronously.
              * If it turns out that the I/O request is not actually immediately satiable,
@@ -4261,7 +4291,7 @@ DECL_HANDLER(recv_socket)
             async_set_timeout( async, timeout, STATUS_IO_TIMEOUT );
 
         if (status == STATUS_PENDING || status == STATUS_ALERTED)
-            queue_async( &sock->read_q, async );
+            queue_async( queue, async );
 
         /* always reselect; we changed reported_events above */
         sock_reselect( sock );
