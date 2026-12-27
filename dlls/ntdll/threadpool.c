@@ -205,7 +205,8 @@ struct threadpool_object
         struct
         {
             PTP_IO_CALLBACK callback;
-            /* locked via .pool->cs */
+            /* Locked via .pool->cs. Each operation that was started is in pending_count, or in skipped_count
+             * when its callback was cancelled, until its completion arrives. */
             unsigned int    pending_count, skipped_count, completion_count, completion_max;
             BOOL            shutting_down;
             struct io_completion *completions;
@@ -1676,8 +1677,8 @@ static void CALLBACK ioqueue_thread_proc( void *param )
     struct threadpool_object *io;
     IO_STATUS_BLOCK iosb;
     ULONG_PTR key, value;
-    BOOL destroy, skip;
     NTSTATUS status;
+    BOOL destroy;
 
     TRACE( "starting I/O completion thread\n" );
     set_thread_name(L"wine_threadpool_ioqueue");
@@ -1691,59 +1692,44 @@ static void CALLBACK ioqueue_thread_proc( void *param )
             ERR("NtRemoveIoCompletion failed, status %#lx.\n", status);
         RtlEnterCriticalSection( &ioqueue.cs );
 
-        destroy = skip = FALSE;
         io = (struct threadpool_object *)key;
 
         TRACE( "io %p, iosb.Status %#lx.\n", io, iosb.Status );
 
-        if (io && (io->shutdown || io->u.io.shutting_down))
-        {
-            RtlEnterCriticalSection( &io->pool->cs );
-            if (!io->u.io.pending_count)
-            {
-                if (io->u.io.skipped_count)
-                    --io->u.io.skipped_count;
-
-                if (io->u.io.skipped_count)
-                    skip = TRUE;
-                else
-                    destroy = TRUE;
-            }
-            RtlLeaveCriticalSection( &io->pool->cs );
-            if (skip) continue;
-        }
-
-        if (destroy)
-        {
-            --ioqueue.objcount;
-            TRACE( "Releasing io %p.\n", io );
-            io->shutdown = TRUE;
-            tp_object_release_locked( io, &ioqueue.cs );
-        }
-        else if (io)
+        if (io)
         {
             RtlEnterCriticalSection( &io->pool->cs );
 
-            TRACE( "pending_count %u.\n", io->u.io.pending_count );
+            TRACE( "pending_count %u, skipped_count %u.\n", io->u.io.pending_count, io->u.io.skipped_count );
 
             if (io->u.io.pending_count)
             {
                 --io->u.io.pending_count;
-                if (!array_reserve((void **)&io->u.io.completions, &io->u.io.completion_max,
+                if (array_reserve((void **)&io->u.io.completions, &io->u.io.completion_max,
                         io->u.io.completion_count + 1, sizeof(*io->u.io.completions)))
                 {
-                    ERR( "Failed to allocate memory.\n" );
-                    RtlLeaveCriticalSection( &io->pool->cs );
-                    continue;
+                    completion = &io->u.io.completions[io->u.io.completion_count++];
+                    completion->iosb = iosb;
+                    completion->cvalue = value;
+
+                    tp_object_submit( io, FALSE );
                 }
-
-                completion = &io->u.io.completions[io->u.io.completion_count++];
-                completion->iosb = iosb;
-                completion->cvalue = value;
-
-                tp_object_submit( io, FALSE );
+                else ERR( "Failed to allocate memory.\n" );
             }
+            else if (io->u.io.skipped_count) --io->u.io.skipped_count;
+
+            /* After the last completion of a released object only its callbacks are left, they have
+             * references of their own. */
+            destroy = io->u.io.shutting_down && !io->shutdown && !io->u.io.pending_count && !io->u.io.skipped_count;
             RtlLeaveCriticalSection( &io->pool->cs );
+
+            if (destroy)
+            {
+                --ioqueue.objcount;
+                TRACE( "Releasing io %p.\n", io );
+                io->shutdown = TRUE;
+                tp_object_release_locked( io, &ioqueue.cs );
+            }
         }
 
         if (!ioqueue.objcount)
@@ -2313,6 +2299,8 @@ static HMODULE tp_object_unref( struct threadpool_object *object )
 
     if (object->type == TP_OBJECT_TYPE_WAIT)
         tp_wait_close_duped_handle( object );
+    else if (object->type == TP_OBJECT_TYPE_IO)
+        RtlFreeHeap( GetProcessHeap(), 0, object->u.io.completions );
 
     tp_threadpool_unlock( object->pool );
 
@@ -3007,10 +2995,12 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
 
     RtlLeaveCriticalSection( &this->cs );
 
-    /* This takes the locks of the queues, which come before the lock of the group. */
+    /* This takes the locks of the queues, which come before the lock of the group. An I/O object that
+     * was released before stays in its queue until its last completion arrives. */
     LIST_FOR_EACH_ENTRY( object, &members, struct threadpool_object, group_entry )
     {
-        tp_object_prepare_shutdown( object );
+        if (object->type != TP_OBJECT_TYPE_IO || !object->u.io.shutting_down)
+            tp_object_prepare_shutdown( object );
     }
 
     /* Cancel pending callbacks if requested */
@@ -3026,6 +3016,12 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
     LIST_FOR_EACH_ENTRY_SAFE( object, next, &members, struct threadpool_object, group_entry )
     {
         tp_object_wait( object, TRUE );
+
+        if (object->type == TP_OBJECT_TYPE_IO && object->u.io.shutting_down)
+        {
+            tp_object_release( object );
+            continue;
+        }
 
         if (!object->shutdown)
         {
