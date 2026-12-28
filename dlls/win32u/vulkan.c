@@ -301,12 +301,48 @@ struct swapchain
     struct vulkan_swapchain obj;
     struct surface *surface;
     VkExtent2D extents;
+    struct vulkan_device *device;
+    struct list entry; /* in live_swapchains while it counts for its client surface */
 };
+
+static pthread_mutex_t swapchains_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct list live_swapchains = LIST_INIT( live_swapchains );
 
 static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
 {
     struct vulkan_swapchain *obj = vulkan_swapchain_from_handle( handle );
     return CONTAINING_RECORD( obj, struct swapchain, obj );
+}
+
+static void add_client_swapchain( struct swapchain *swapchain )
+{
+    pthread_mutex_lock( &swapchains_lock );
+    list_add_tail( &live_swapchains, &swapchain->entry );
+    InterlockedIncrement( &swapchain->surface->client->swapchains );
+    pthread_mutex_unlock( &swapchains_lock );
+}
+
+/* Stop counting a swapchain, or the first one left of a device or a surface:
+ * applications destroy those without destroying their swapchains first.
+ * Returns the swapchain's window, or 0 if there is none left. */
+static HWND remove_client_swapchain( const struct swapchain *swapchain, const struct vulkan_device *device,
+                                     const struct surface *surface )
+{
+    struct swapchain *ptr;
+    HWND hwnd = 0;
+
+    pthread_mutex_lock( &swapchains_lock );
+    LIST_FOR_EACH_ENTRY( ptr, &live_swapchains, struct swapchain, entry )
+    {
+        if (ptr != swapchain && ptr->device != device && ptr->surface != surface) continue;
+        list_remove( &ptr->entry );
+        InterlockedDecrement( &ptr->surface->client->swapchains );
+        hwnd = ptr->surface->hwnd;
+        break;
+    }
+    pthread_mutex_unlock( &swapchains_lock );
+
+    return hwnd;
 }
 
 struct semaphore
@@ -979,10 +1015,12 @@ static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCa
     struct vulkan_device *device = vulkan_device_from_handle( client_device );
     struct vulkan_instance *instance = device->physical_device->instance;
     unsigned int i;
+    HWND hwnd;
 
     if (!device) return;
 
     if (capture_mask) capture_device_destroyed( device );
+    while ((hwnd = remove_client_swapchain( NULL, device, NULL ))) invalidate_window_surface( hwnd );
     device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
     for (i = 0; i < device->queue_count; i++)
         instance->p_remove_object( instance, &device->queues[i].obj );
@@ -1777,6 +1815,9 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
     TRACE( "instance %p, handle 0x%s, allocator %p\n", instance, wine_dbgstr_longlong( client_surface ), allocator );
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
 
+    while (remove_client_swapchain( NULL, NULL, surface )) continue;
+    /* what GDI drew while the surface covered it has to show now */
+    invalidate_window_surface( surface->hwnd );
     instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
     use_window_client_surface( surface->client, FALSE );
     client_surface_release( surface->client );
@@ -2123,6 +2164,8 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;
     swapchain->extents = create_info->imageExtent;
+    swapchain->device = device;
+    add_client_swapchain( swapchain );
     instance->p_insert_object( instance, &swapchain->obj.obj );
 
     *ret = swapchain->obj.client.swapchain;
@@ -2139,6 +2182,7 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
     if (!swapchain) return;
 
+    remove_client_swapchain( swapchain, NULL, NULL );
     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
     instance->p_remove_object( instance, &swapchain->obj.obj );
 

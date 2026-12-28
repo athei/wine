@@ -2669,6 +2669,28 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
     return ret;
 }
 
+/* Make the next flush of a toplevel window's surface cover all of it. A child
+ * window has no surface of its own but draws into its parent's, so this does
+ * nothing for it. */
+void invalidate_window_surface( HWND hwnd )
+{
+    struct window_surface *surface;
+    WND *win;
+
+    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
+    if ((surface = win->surface)) window_surface_add_ref( surface );
+    release_win_ptr( win );
+    if (!surface) return;
+
+    if (surface != &dummy_surface)
+    {
+        window_surface_lock( surface );
+        surface->bounds = surface->rect;
+        window_surface_unlock( surface );
+    }
+    window_surface_release( surface );
+}
+
 static BOOL expose_window_surface( HWND hwnd, UINT flags, const RECT *rect )
 {
     struct window_surface *surface;
