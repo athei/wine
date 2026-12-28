@@ -38,8 +38,17 @@ static VkResult macdrv_vulkan_surface_create(struct client_surface *client, cons
 {
     VkResult res;
     struct macdrv_client_surface *surface = impl_from_client_surface(client);
+    struct macdrv_win_data *data;
 
     TRACE("%s %p %p\n", debugstr_client_surface(client), instance, handle);
+
+    /* win32u reuses client surfaces: the frames of an earlier Vulkan surface don't count */
+    if ((data = get_win_data(client->hwnd)))
+    {
+        surface->presented = false;
+        surface->vulkan = has_vulkan_client_surface = true;
+        release_win_data(data);
+    }
 
     if (!macdrv_client_surface_acquire_metal_swapchain(surface)) return VK_ERROR_INCOMPATIBLE_DRIVER;
 
