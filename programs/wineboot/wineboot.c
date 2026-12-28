@@ -1507,6 +1507,21 @@ static BOOL start_services_process(void)
     PROCESS_INFORMATION pi;
     HANDLE wait_handles[2];
 
+    /* An explicit wineboot --init runs after the one that ntdll started for the session.
+     * services.exe holds the event as long as it runs. A second one would share its pipe,
+     * and services would report their status to the wrong one. */
+    if ((wait_handles[0] = OpenEventW( SYNCHRONIZE, FALSE, svcctl_started_event )))
+    {
+        BOOL started = !WaitForSingleObject( wait_handles[0], 0 );
+
+        CloseHandle( wait_handles[0] );
+        if (started)
+        {
+            WINE_TRACE( "services.exe is running already\n" );
+            return TRUE;
+        }
+    }
+
     if (!create_native_process( L"C:\\windows\\system32\\services.exe", NULL,
                                 TRUE, DETACHED_PROCESS, L"C:\\windows\\system32", &pi))
     {
