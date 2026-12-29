@@ -1045,8 +1045,14 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
         objs[i] = syncs[i]->fd;
     }
 
-    if (alertable) alert_fd = get_inproc_alert_fd();
-    ret = linux_wait_objs( inproc_device_fd, count, objs, type, alert_fd, timeout );
+    /* such a wait could never take all of them */
+    if (type == WaitAll && do_msync() && msync_has_duplicates( handles, objs, count ))
+        ret = STATUS_INVALID_PARAMETER_MIX;
+    else
+    {
+        if (alertable) alert_fd = get_inproc_alert_fd();
+        ret = linux_wait_objs( inproc_device_fd, count, objs, type, alert_fd, timeout );
+    }
 
     while (count--) release_inproc_sync( syncs[count] );
     return ret;

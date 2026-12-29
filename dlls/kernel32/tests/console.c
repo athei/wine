@@ -1235,7 +1235,7 @@ static BOOL filter_spurious_event(HANDLE input)
 
 static void test_wait(HANDLE input, HANDLE orig_output)
 {
-    HANDLE output, unbound_output, unbound_input;
+    HANDLE output, unbound_output, unbound_input, handles[5];
     LARGE_INTEGER zero;
     INPUT_RECORD ir;
     DWORD res, count;
@@ -1319,6 +1319,20 @@ static void test_wait(HANDLE input, HANDLE orig_output)
     status = NtWaitForSingleObject(output, FALSE, &zero);
     ok(!status || broken(status == STATUS_ACCESS_DENIED /* win2k8 */),
        "NtWaitForSingleObject returned %lx\n", status);
+
+    /* these are different objects, although they are signaled together */
+    handles[0] = input;
+    handles[1] = output;
+    handles[2] = orig_output;
+    handles[3] = unbound_output;
+    handles[4] = unbound_input;
+    status = NtWaitForMultipleObjects(ARRAY_SIZE(handles), handles, WaitAll, FALSE, &zero);
+    ok(!status || broken(status == STATUS_ACCESS_DENIED /* win2k8 */),
+       "NtWaitForMultipleObjects returned %lx\n", status);
+    handles[4] = input;
+    status = NtWaitForMultipleObjects(ARRAY_SIZE(handles), handles, WaitAll, FALSE, &zero);
+    ok(status == STATUS_INVALID_PARAMETER_MIX || broken(status == STATUS_ACCESS_DENIED /* win2k8 */),
+       "NtWaitForMultipleObjects returned %lx\n", status);
 
     ret = SetConsoleActiveScreenBuffer(orig_output);
     ok(ret, "SetConsoleActiveScreenBuffer failed: %lu\n", GetLastError());

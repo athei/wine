@@ -1392,9 +1392,7 @@ static inline BOOL is_available( const void *obj_shm )
     return !!__atomic_load_n( (const int *)obj_shm, __ATOMIC_SEQ_CST );
 }
 
-/* Whether two of the objects are the same, also through different handles. The
- * input and the screen buffers of a console are signaled together and share one
- * object here, so they count as the same; to the server they are different ones.
+/* Whether two of the objects are the same.
  * This runs in every wait for all, so it compares an object with the earlier
  * ones only if one of them has the same low bits, and the inner loop has no
  * branch, for the compiler to use vector instructions. */
@@ -1411,6 +1409,28 @@ static BOOL has_duplicates( const int *objs, int count )
         seen |= bit;
     }
     return found;
+}
+
+/* Whether two of the handles are for the same object. The input and the screen
+ * buffers of a console are signaled together and share one object here, but they
+ * are different ones to the server. A wait takes nothing from such an object, so
+ * it can name it twice. */
+BOOL msync_has_duplicates( const HANDLE *handles, const int *objs, int count )
+{
+    int i, j;
+
+    if (!has_duplicates( objs, count )) return FALSE;
+
+    for (i = 1; i < count; i++)
+    {
+        for (j = 0; j < i; j++)
+        {
+            if (objs[i] != objs[j]) continue;
+            if (((struct event *)get_shm( objs[i] ))->msync_type != MSYNC_MANUAL_SERVER) return TRUE;
+            if (NtCompareObjects( handles[i], handles[j] ) != STATUS_NOT_SAME_OBJECT) return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 static NTSTATUS do_single_wait( int obj, void *obj_shm, int alert_obj, void *alert_obj_shm,
@@ -1598,9 +1618,6 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
         NTSTATUS status = STATUS_SUCCESS;
         /* the states of the auto-reset events before this attempt took them */
         uint64_t events[MAXIMUM_WAIT_OBJECTS];
-
-        /* such a wait could never take all of them */
-        if (has_duplicates( objs, count )) return STATUS_INVALID_PARAMETER_MIX;
 
         while (1)
         {
@@ -1837,6 +1854,11 @@ uint64_t msync_suspend_wait( struct thread_data *data )
 
 void msync_resume_wait( struct thread_data *data, uint64_t suspended )
 {
+}
+
+BOOL msync_has_duplicates( const HANDLE *handles, const int *objs, int count )
+{
+    return FALSE;
 }
 
 #endif /* __APPLE__ */
