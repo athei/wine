@@ -6330,6 +6330,16 @@ static void test_reparse_points(void)
     ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
     NtClose( handle2 );
 
+    swprintf( path, ARRAY_SIZE(path), L"\\??\\GLOBALROOT\\??\\%stestreparse_dir\\", temp_path );
+    data_size = init_reparse_mount_point( &data, path );
+    status = NtFsControlFile( handle, NULL, NULL, NULL, &io, FSCTL_SET_REPARSE_POINT, data, data_size, NULL, 0 );
+    ok( !status, "got %#lx\n", status );
+
+    status = NtCreateFile( &handle2, GENERIC_READ, &attr, &io, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           FILE_OPEN, FILE_DIRECTORY_FILE, NULL, 0 );
+    ok( !status, "got %#lx\n", status );
+    if (!status) NtClose( handle2 );
+
     swprintf( path, ARRAY_SIZE(path), L"\\??\\%stestreparse_dir\\", temp_path );
     data_size = init_reparse_mount_point( &data, path );
     status = NtFsControlFile( handle, NULL, NULL, NULL, &io, FSCTL_SET_REPARSE_POINT, data, data_size, NULL, 0 );
@@ -7610,6 +7620,121 @@ static void test_root_directory(void)
     NtClose( symlink );
 }
 
+static void test_globalroot(void)
+{
+    static const WCHAR *const prefixes[] =
+    {
+        L"\\??\\GLOBALROOT\\??\\",
+        L"\\??\\globalroot\\??\\GLOBALROOT\\DosDevices\\",
+        L"\\GLOBAL??\\",
+    };
+    struct { UNICODE_STRING str; WCHAR buffer[512]; } expect_name, name;
+    union { FILE_RENAME_INFORMATION info; WCHAR buffer[512]; } rename;
+    WCHAR temp_path[MAX_PATH], path[MAX_PATH + 64], nt_name[MAX_PATH + 64];
+    FILE_NETWORK_OPEN_INFORMATION full_info;
+    FILE_BASIC_INFORMATION basic_info;
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING string;
+    HANDLE file, mapping;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+    void *view;
+    SIZE_T size;
+    ULONG len;
+    BOOL ret;
+
+    InitializeObjectAttributes( &attr, &string, OBJ_CASE_INSENSITIVE, 0, NULL );
+    GetTempPathW( MAX_PATH, temp_path );
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(prefixes); ++i)
+    {
+        winetest_push_context( "prefix %s", debugstr_w(prefixes[i]) );
+
+        swprintf( nt_name, ARRAY_SIZE(nt_name), L"%s%swinetest_globalroot", prefixes[i], temp_path );
+        RtlInitUnicodeString( &string, nt_name );
+        status = NtCreateFile( &file, GENERIC_WRITE | SYNCHRONIZE, &attr, &io, NULL, 0, 0, FILE_CREATE,
+                               FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 );
+        ok( !status, "got %#lx\n", status );
+        if (status)
+        {
+            winetest_pop_context();
+            continue;
+        }
+        ok( io.Information == FILE_CREATED, "got %#Ix\n", io.Information );
+        ret = WriteFile( file, "data", 4, &len, NULL );
+        ok( ret, "got error %lu\n", GetLastError() );
+        CloseHandle( file );
+
+        status = NtQueryAttributesFile( &attr, &basic_info );
+        ok( !status, "got %#lx\n", status );
+        status = NtQueryFullAttributesFile( &attr, &full_info );
+        ok( !status, "got %#lx\n", status );
+        ok( full_info.EndOfFile.QuadPart == 4, "got size %#I64x\n", full_info.EndOfFile.QuadPart );
+
+        /* the prefix is not part of the name of the file */
+
+        swprintf( path, ARRAY_SIZE(path), L"%swinetest_globalroot", temp_path );
+        file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
+        ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
+        status = NtQueryObject( file, ObjectNameInformation, &expect_name, sizeof(expect_name), NULL );
+        ok( !status, "got %#lx\n", status );
+        CloseHandle( file );
+
+        status = NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ,
+                             FILE_SYNCHRONOUS_IO_NONALERT );
+        ok( !status, "got %#lx\n", status );
+        status = NtQueryObject( file, ObjectNameInformation, &name, sizeof(name), NULL );
+        ok( !status, "got %#lx\n", status );
+        ok( RtlEqualUnicodeString( &name.str, &expect_name.str, TRUE ), "expected %s, got %s\n",
+            debugstr_w(expect_name.str.Buffer), debugstr_w(name.str.Buffer) );
+
+        /* the name of a mapped file can be opened through GLOBALROOT */
+
+        mapping = CreateFileMappingW( file, NULL, PAGE_READONLY, 0, 0, NULL );
+        ok( !!mapping, "got error %lu\n", GetLastError() );
+        CloseHandle( file );
+        view = MapViewOfFile( mapping, FILE_MAP_READ, 0, 0, 0 );
+        ok( !!view, "got error %lu\n", GetLastError() );
+        status = NtQueryVirtualMemory( GetCurrentProcess(), view, MemoryMappedFilenameInformation,
+                                       &name, sizeof(name), &size );
+        ok( !status, "got %#lx\n", status );
+        swprintf( path, ARRAY_SIZE(path), L"\\\\.\\GLOBALROOT%.*s",
+                  (int)(name.str.Length / sizeof(WCHAR)), name.str.Buffer );
+        file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
+        ok( file != INVALID_HANDLE_VALUE, "failed to open %s, error %lu\n", debugstr_w(path), GetLastError() );
+        CloseHandle( file );
+        UnmapViewOfFile( view );
+        CloseHandle( mapping );
+
+        /* rename to a name with the prefix */
+
+        status = NtOpenFile( &file, DELETE | SYNCHRONIZE, &attr, &io, 0, FILE_SYNCHRONOUS_IO_NONALERT );
+        ok( !status, "got %#lx\n", status );
+        swprintf( nt_name, ARRAY_SIZE(nt_name), L"%s%swinetest_globalroot2", prefixes[i], temp_path );
+        RtlInitUnicodeString( &string, nt_name );
+        memset( &rename, 0, sizeof(rename) );
+        rename.info.FileNameLength = string.Length;
+        memcpy( rename.info.FileName, string.Buffer, string.Length );
+        status = NtSetInformationFile( file, &io, &rename, sizeof(rename.info) + string.Length,
+                                       FileRenameInformation );
+        ok( !status, "got %#lx\n", status );
+        CloseHandle( file );
+
+        swprintf( path, ARRAY_SIZE(path), L"%swinetest_globalroot", temp_path );
+        ret = DeleteFileW( path );
+        ok( !ret, "the file was not renamed\n" );
+        swprintf( path, ARRAY_SIZE(path), L"%swinetest_globalroot2", temp_path );
+        ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "got error %lu\n", GetLastError() );
+
+        status = NtDeleteFile( &attr );
+        ok( !status, "got %#lx\n", status );
+        ret = DeleteFileW( path );
+        ok( !ret, "the file was not deleted\n" );
+
+        winetest_pop_context();
+    }
+}
+
 START_TEST(file)
 {
     HMODULE hkernel32 = GetModuleHandleA("kernel32.dll");
@@ -7693,4 +7818,5 @@ START_TEST(file)
     test_file_map_large_size();
     test_find_file();
     test_root_directory();
+    test_globalroot();
 }

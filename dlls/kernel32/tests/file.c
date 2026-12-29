@@ -1629,10 +1629,12 @@ static void test_CreateFileW(void)
     HANDLE hFile;
     WCHAR temp_path[MAX_PATH];
     WCHAR filename[MAX_PATH];
+    WCHAR path[MAX_PATH + 32];
     static const WCHAR emptyW[]={'\0'};
     static const WCHAR prefix[] = {'p','f','x',0};
     static const WCHAR bogus[] = { '\\', '\\', '.', '\\', 'B', 'O', 'G', 'U', 'S', 0 };
-    DWORD ret;
+    static const WCHAR * const globalroot[] = { L"\\\\?\\GLOBALROOT\\??\\", L"\\\\.\\GLOBALROOT\\??\\" };
+    DWORD i, ret;
 
     ret = GetTempPathW(MAX_PATH, temp_path);
     if (ret == 0 && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED)
@@ -1711,6 +1713,17 @@ static void test_CreateFileW(void)
     CloseHandle(hFile);
     ret = RemoveDirectoryW(filename);
     ok(ret, "DeleteFileW: error %ld\n", GetLastError());
+
+    /* device paths can go through the root of the object namespace */
+    ret = GetModuleFileNameW(NULL, temp_path, ARRAY_SIZE(temp_path));
+    ok(ret, "GetModuleFileNameW error %lu\n", GetLastError());
+    for (i = 0; i < ARRAY_SIZE(globalroot); i++)
+    {
+        swprintf(path, ARRAY_SIZE(path), L"%s%s", globalroot[i], temp_path);
+        hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        ok(hFile != INVALID_HANDLE_VALUE, "failed to open %s, error %lu\n", debugstr_w(path), GetLastError());
+        CloseHandle(hFile);
+    }
 }
 
 static void test_CreateFile2(void)

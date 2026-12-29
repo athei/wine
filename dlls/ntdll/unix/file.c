@@ -3056,6 +3056,56 @@ static inline int get_dos_prefix_len( const UNICODE_STRING *name )
 
 
 /***********************************************************************
+ *           resolve_global_prefix
+ *
+ * Replace a prefix that leads to the DOS namespace through \??\GLOBALROOT or \GLOBAL??
+ * with \??\. Other names are left alone, the server follows the links in them.
+ */
+static void resolve_global_prefix( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name )
+{
+    static const WCHAR globalW[] = {'\\','G','L','O','B','A','L','?','?','\\'};
+    static const WCHAR globalrootW[] = {'G','L','O','B','A','L','R','O','O','T','\\'};
+    const WCHAR *name = attr->ObjectName->Buffer;
+    ULONG prefix_len, len = attr->ObjectName->Length / sizeof(WCHAR);
+    BOOL found = FALSE;
+    UNICODE_STRING str;
+
+    if (attr->RootDirectory) return;
+
+    for (;;)
+    {
+        str.Buffer = (WCHAR *)name;
+        str.Length = len * sizeof(WCHAR);
+        if (!(prefix_len = get_dos_prefix_len( &str )))
+        {
+            if (len < ARRAY_SIZE(globalW) || wcsnicmp( name, globalW, ARRAY_SIZE(globalW) )) return;
+            prefix_len = ARRAY_SIZE(globalW);
+            found = TRUE;
+        }
+        name += prefix_len;
+        len -= prefix_len;
+        if (len < ARRAY_SIZE(globalrootW) || wcsnicmp( name, globalrootW, ARRAY_SIZE(globalrootW) )) break;
+        /* the backslash starts the next name */
+        name += ARRAY_SIZE(globalrootW) - 1;
+        len -= ARRAY_SIZE(globalrootW) - 1;
+        found = TRUE;
+    }
+    if (!found) return;
+
+    str.Length = sizeof(nt_prefixW) + len * sizeof(WCHAR);
+    str.MaximumLength = str.Length + sizeof(WCHAR);
+    if (!(str.Buffer = malloc( str.MaximumLength ))) return;
+    memcpy( str.Buffer, nt_prefixW, sizeof(nt_prefixW) );
+    memcpy( str.Buffer + ARRAY_SIZE(nt_prefixW), name, len * sizeof(WCHAR) );
+    str.Buffer[str.Length / sizeof(WCHAR)] = 0;
+
+    free( nt_name->Buffer );
+    *nt_name = str;
+    attr->ObjectName = nt_name;
+}
+
+
+/***********************************************************************
  *           remove_last_component
  *
  * Remove the last component of the path. Helper for find_drive_rootA.
@@ -3672,6 +3722,7 @@ static NTSTATUS resolve_absolute_reparse_point( const WCHAR *target, unsigned in
     nt_name->MaximumLength = nt_name->Length + sizeof(WCHAR);
     attr->RootDirectory = 0;
     attr->ObjectName = nt_name;
+    resolve_global_prefix( attr, nt_name );
 
     status = nt_to_unix_file_name_no_root( attr, nt_name, &new_unix_name, disposition, open_reparse, reparse_count );
     if (!status || status == STATUS_NO_SUCH_FILE)
@@ -4047,12 +4098,18 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
 NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
                                 char **unix_name_ret, UINT disposition, BOOL open_reparse )
 {
-    ULONG lenA, lenW = attr->ObjectName->Length / sizeof(WCHAR);
+    ULONG lenA, lenW;
     UNICODE_STRING *orig = attr->ObjectName;
     NTSTATUS status;
 
     nt_name->Buffer = NULL;
     *unix_name_ret = NULL;
+
+#ifndef _WIN64
+    get_redirect( attr, nt_name );
+#endif
+    resolve_global_prefix( attr, nt_name );
+    lenW = attr->ObjectName->Length / sizeof(WCHAR);
 
     if (!attr->RootDirectory && lenW > ARRAY_SIZE(unix_prefixW) &&
         !wcsncmp( attr->ObjectName->Buffer, unix_prefixW, ARRAY_SIZE(unix_prefixW) ))
@@ -4070,17 +4127,12 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
         status = find_drive_nt_root( unix_name, lenA, &buffer, disposition );
         if (buffer)
         {
+            free( nt_name->Buffer );
             init_unicode_string( nt_name, buffer );
             attr->ObjectName = nt_name;
         }
     }
-    else
-    {
-#ifndef _WIN64
-        get_redirect( attr, nt_name );
-#endif
-        status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
-    }
+    else status = nt_to_unix_file_name( attr, nt_name, unix_name_ret, disposition, open_reparse );
 
     if (!status || status == STATUS_NO_SUCH_FILE)
     {
