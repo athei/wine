@@ -420,6 +420,7 @@ unsigned int close_handle( struct process *process, obj_handle_t handle )
         return STATUS_HANDLE_NOT_CLOSABLE;
 
     table = handle_is_global(handle) ? global_table : process->handles;
+    if (!table) return STATUS_SUCCESS;  /* it was a job with this process, whose end closed all its handles */
     table->entries[index].ptr = NULL;
     if (index < table->free) table->free = index;
     if (index == table->last) shrink_handle_table( table );

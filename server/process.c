@@ -320,23 +320,34 @@ static void release_job_process( struct process *process )
 
 static void terminate_job( struct job *job, int exit_code )
 {
-    struct process *process, *next_process;
-    struct job *j, *next_job;
+    struct process *process;
+    struct list *ptr;
+    struct job *j;
 
-    LIST_FOR_EACH_ENTRY_SAFE( j, next_job, &job->child_job_list, struct job, parent_job_entry )
+    /* a process that ends closes its handles, which can free any other entry of
+     * both lists: hold the current entry, and get the next one only after that */
+
+    ptr = list_head( &job->child_job_list );
+    while (ptr)
     {
+        j = LIST_ENTRY( ptr, struct job, parent_job_entry );
         assert( j->parent == job );
-
         grab_object( j );
         terminate_job( j, exit_code );
+        ptr = list_next( &job->child_job_list, ptr );
         release_object( j );
     }
 
     job->terminating = 1;
-    LIST_FOR_EACH_ENTRY_SAFE( process, next_process, &job->process_list, struct process, job_entry )
+    ptr = list_head( &job->process_list );
+    while (ptr)
     {
+        process = LIST_ENTRY( ptr, struct process, job_entry );
         assert( process->job == job );
+        grab_object( process );
         if (process->running_threads) terminate_process( process, NULL, exit_code );
+        ptr = list_next( &job->process_list, ptr );
+        release_object( process );
     }
     job->terminating = 0;
     signal_sync( job->sync );
@@ -350,7 +361,11 @@ static int job_close_handle( struct object *obj, struct process *process, obj_ha
     if (obj->handle_count == 1)  /* last handle */
     {
         if (job->limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        {
+            grab_object( job );  /* a process of the job may hold this handle, its end closes it */
             terminate_job( job, 0 );
+            release_object( job );
+        }
     }
     return 1;
 }
@@ -1549,10 +1564,15 @@ DECL_HANDLER(terminate_process)
     }
 
     terminate_process( process, current, exit_code );
-    reply->self = (current->process == process);
-    if (reply->self) reply->exit_code = current->exit_code;
-    /* the thread ends without returning to user mode, where a suspend would stop it */
-    if (reply->self && req->handle) while (current->suspend) resume_thread( current );
+    /* the end of the process also ends the current one if that is in a job which the process held,
+     * or on a console which it hosted */
+    if (current)
+    {
+        reply->self = (current->process == process);
+        if (reply->self) reply->exit_code = current->exit_code;
+        /* the thread ends without returning to user mode, where a suspend would stop it */
+        if (reply->self && req->handle) while (current->suspend) resume_thread( current );
+    }
     release_object( process );
 }
 

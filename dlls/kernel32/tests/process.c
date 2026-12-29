@@ -3124,6 +3124,163 @@ static void test_KillOnJobClose(void)
     CloseHandle(pi.hThread);
 }
 
+static HANDLE create_kill_on_close_job(void)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit_info = {{{0}}};
+    HANDLE job;
+    BOOL ret;
+
+    job = pCreateJobObjectW(NULL, NULL);
+    ok(job != NULL, "CreateJobObject error %lu\n", GetLastError());
+    limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    ret = pSetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit_info, sizeof(limit_info));
+    ok(ret, "SetInformationJobObject error %lu\n", GetLastError());
+    return job;
+}
+
+/* The process ends in the middle of its own call: it closes the job it is in, or ends the process that holds it. */
+static void test_KillOnJobClose_child(DWORD holder, BOOL ended_child)
+{
+    PROCESS_INFORMATION pi;
+    HANDLE job, process;
+    DWORD ret;
+
+    if (holder)
+    {
+        process = OpenProcess(PROCESS_TERMINATE, FALSE, holder);
+        ok(process != NULL, "OpenProcess error %lu\n", GetLastError());
+        TerminateProcess(process, 5);
+    }
+    else
+    {
+        job = create_kill_on_close_job();
+        ret = pAssignProcessToJobObject(job, GetCurrentProcess());
+        ok(ret, "AssignProcessToJobObject error %lu\n", GetLastError());
+        if (ended_child)
+        {
+            /* its handle stays open, and ends with this process */
+            create_process("exit", &pi);
+            ret = WaitForSingleObject(pi.hProcess, 30000);
+            ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", ret);
+            CloseHandle(pi.hThread);
+            Sleep(1500);  /* until Wine has seen the end of its Unix process */
+        }
+        CloseHandle(job);
+    }
+    Sleep(5000);
+    ExitProcess(1);
+}
+
+static void test_KillOnJobClose_self(void)
+{
+    PROCESS_INFORMATION holder, pi;
+    char buffer[MAX_PATH + 40];
+    STARTUPINFOA si = {0};
+    HANDLE job, handle;
+    DWORD ret, code;
+    int i;
+
+    for (i = 0; i < 2; i++)
+    {
+        winetest_push_context("ended child %d", i);
+        create_process(i ? "close_job 0 1" : "close_job 0 0", &pi);
+        ret = WaitForSingleObject(pi.hProcess, 60000);
+        ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", ret);
+        ret = GetExitCodeProcess(pi.hProcess, &code);
+        ok(ret && !code, "got exit code %lu\n", code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        winetest_pop_context();
+    }
+
+    create_process("wait", &holder);
+    sprintf(buffer, "\"%s\" process close_job %lu 0", selfname, holder.dwProcessId);
+    ret = CreateProcessA(NULL, buffer, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    ok(ret, "CreateProcess error %lu\n", GetLastError());
+    job = create_kill_on_close_job();
+    ret = pAssignProcessToJobObject(job, pi.hProcess);
+    ok(ret, "AssignProcessToJobObject error %lu\n", GetLastError());
+    ret = DuplicateHandle(GetCurrentProcess(), job, holder.hProcess, &handle, 0, FALSE,
+                          DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    ok(ret, "DuplicateHandle error %lu\n", GetLastError());
+    ResumeThread(pi.hThread);
+
+    ret = WaitForSingleObject(holder.hProcess, 30000);
+    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", ret);
+    ret = GetExitCodeProcess(holder.hProcess, &code);
+    ok(ret && code == 5, "got exit code %lu\n", code);
+    ret = WaitForSingleObject(pi.hProcess, 30000);
+    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", ret);
+    ret = GetExitCodeProcess(pi.hProcess, &code);
+    ok(ret && !code, "got exit code %lu\n", code);
+    CloseHandle(holder.hProcess);
+    CloseHandle(holder.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+}
+
+/* A process of the job has the only handles to an ended process of the job, or to a child job with an ended process.
+ * They go away with it, while TerminateJobObject() still goes through the job. */
+static void test_TerminateJobObject_handles(BOOL nested)
+{
+    PROCESS_INFORMATION holder, ended;
+    HANDLE job, child_job[2], handle;
+    char buffer[MAX_PATH + 19];
+    STARTUPINFOA si = {0};
+    DWORD ret, code;
+
+    winetest_push_context("nested %d", nested);
+
+    job = pCreateJobObjectW(NULL, NULL);
+    ok(job != NULL, "CreateJobObject error %lu\n", GetLastError());
+
+    create_process("wait", &holder);
+    sprintf(buffer, "\"%s\" process exit", selfname);
+    ret = CreateProcessA(NULL, buffer, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &ended);
+    ok(ret, "CreateProcess error %lu\n", GetLastError());
+    ret = pAssignProcessToJobObject(job, holder.hProcess);
+    ok(ret, "AssignProcessToJobObject error %lu\n", GetLastError());
+    ret = pAssignProcessToJobObject(job, ended.hProcess);
+    ok(ret, "AssignProcessToJobObject error %lu\n", GetLastError());
+
+    if (nested)
+    {
+        child_job[0] = pCreateJobObjectW(NULL, NULL);
+        child_job[1] = pCreateJobObjectW(NULL, NULL);
+        ret = pAssignProcessToJobObject(child_job[0], holder.hProcess);
+        ok(ret || broken(GetLastError() == ERROR_ACCESS_DENIED) /* Supported since Windows 8. */,
+           "AssignProcessToJobObject error %lu\n", GetLastError());
+        ret = pAssignProcessToJobObject(child_job[1], ended.hProcess);
+        ok(ret || broken(GetLastError() == ERROR_ACCESS_DENIED) /* Supported since Windows 8. */,
+           "AssignProcessToJobObject error %lu\n", GetLastError());
+        CloseHandle(child_job[0]);
+        ret = DuplicateHandle(GetCurrentProcess(), child_job[1], holder.hProcess, &handle, 0, FALSE,
+                              DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+        ok(ret, "DuplicateHandle error %lu\n", GetLastError());
+    }
+
+    ResumeThread(ended.hThread);
+    ret = WaitForSingleObject(ended.hProcess, 30000);
+    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", ret);
+    CloseHandle(ended.hThread);
+    ret = DuplicateHandle(GetCurrentProcess(), ended.hProcess, holder.hProcess, &handle, 0, FALSE,
+                          DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+    ok(ret, "DuplicateHandle error %lu\n", GetLastError());
+    Sleep(1500);  /* until Wine has seen the end of its Unix process */
+
+    ret = pTerminateJobObject(job, 5);
+    ok(ret, "TerminateJobObject error %lu\n", GetLastError());
+    ret = WaitForSingleObject(holder.hProcess, 30000);
+    ok(ret == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", ret);
+    ret = GetExitCodeProcess(holder.hProcess, &code);
+    ok(ret && code == 5, "got exit code %lu\n", code);
+    CloseHandle(holder.hProcess);
+    CloseHandle(holder.hThread);
+    CloseHandle(job);
+
+    winetest_pop_context();
+}
+
 static void test_WaitForJobObject(void)
 {
     HANDLE job, sem;
@@ -5833,6 +5990,11 @@ START_TEST(process)
             test_handle_list_attribute(TRUE, h, h2);
             return;
         }
+        else if (!strcmp(myARGV[2], "close_job") && myARGC >= 5)
+        {
+            test_KillOnJobClose_child(atoi(myARGV[3]), atoi(myARGV[4]));
+            return;
+        }
         else if (!strcmp(myARGV[2], "nested_jobs") && myARGC >= 4)
         {
             test_nested_jobs_child(atoi(myARGV[3]));
@@ -5906,6 +6068,9 @@ START_TEST(process)
     test_CompletionPort();
     test_job_desktop();
     test_KillOnJobClose();
+    test_KillOnJobClose_self();
+    test_TerminateJobObject_handles(FALSE);
+    test_TerminateJobObject_handles(TRUE);
     test_WaitForJobObject();
     test_nested_jobs();
     job = test_AddSelfToJob();
