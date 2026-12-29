@@ -140,6 +140,7 @@ typedef struct _wine_modref
     struct file_id        id;
     ULONG                 CheckSum;
     BOOL                  system;
+    BOOL                  built;     /* protected by module_ref_lock, see set_modref_built */
 } WINE_MODREF;
 
 /* context passed around when resolving imports */
@@ -193,6 +194,14 @@ static PEB_LDR_DATA ldr =
 };
 
 static RTL_RB_TREE base_address_index_tree;
+
+/* Taken for each change of base_address_index_tree and of a LoadCount, so that a
+ * thread can take and release references without the loader_section. It can't take
+ * the first one or release the last one like this. Everything else changes with the
+ * loader_section held too, so a thread that holds that one can read the tree and
+ * compare a LoadCount with 0 or -1 without this lock.
+ * No other lock is taken and no other code runs while it is held. */
+static RTL_SRWLOCK module_ref_lock = RTL_SRWLOCK_INIT;
 
 static RTL_BITMAP tls_bitmap;
 static RTL_BITMAP tls_expansion_bitmap;
@@ -596,6 +605,127 @@ static WINE_MODREF *get_modref( HMODULE hmod )
 
 
 /**********************************************************************
+ *	    addref_modref
+ *
+ * The loader_section must be locked while calling this function.
+ */
+static void addref_modref( WINE_MODREF *wm )
+{
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
+    if (wm->ldr.LoadCount != -1) wm->ldr.LoadCount++;
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
+}
+
+
+/**********************************************************************
+ *	    release_modref
+ *
+ * Returns the references that are left. The module must have one, and not be pinned.
+ * The loader_section must be locked while calling this function.
+ */
+static int release_modref( WINE_MODREF *wm )
+{
+    int count;
+
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
+    count = --wm->ldr.LoadCount;
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
+    return count;
+}
+
+
+/**********************************************************************
+ *	    pin_modref
+ *
+ * The loader_section must be locked while calling this function.
+ */
+static void pin_modref( WINE_MODREF *wm )
+{
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
+    wm->ldr.LoadCount = -1;
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
+}
+
+
+/**********************************************************************
+ *	    set_modref_built
+ *
+ * The module has its imports and stays. This sets its first references; from here on a thread without
+ * the loader_section can take one too, also while the DllMain of the module runs.
+ * The loader_section must be locked while calling this function.
+ */
+static void set_modref_built( WINE_MODREF *wm, int count )
+{
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
+    wm->ldr.LoadCount = count;
+    wm->built = TRUE;
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
+}
+
+
+/**********************************************************************
+ *	    remove_modref_address
+ *
+ * The loader_section must be locked while calling this function.
+ */
+static void remove_modref_address( WINE_MODREF *wm )
+{
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
+    RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
+}
+
+
+/* find a module with module_ref_lock held, but not the loader_section, which protects cached_modref */
+static LDR_DATA_TABLE_ENTRY *find_module_locked( HMODULE module )
+{
+    RTL_BALANCED_NODE *node = rtl_rb_tree_get( &base_address_index_tree, module, base_address_compare );
+
+    return node ? CONTAINING_RECORD( node, LDR_DATA_TABLE_ENTRY, BaseAddressIndexNode ) : NULL;
+}
+
+
+/**********************************************************************
+ *	    loader_addref_module
+ *
+ * Take a reference to a module without the loader_section, which a thread may hold that waits for the
+ * current one. Fails if the module is not loaded, if its imports are not resolved yet, or if its
+ * unloading has begun.
+ */
+BOOL loader_addref_module( HMODULE module )
+{
+    LDR_DATA_TABLE_ENTRY *mod;
+    BOOL ret;
+
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
+    ret = (mod = find_module_locked( module )) && CONTAINING_RECORD( mod, WINE_MODREF, ldr )->built &&
+          mod->LoadCount;
+    if (ret && mod->LoadCount != -1) mod->LoadCount++;
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
+    return ret;
+}
+
+
+/**********************************************************************
+ *	    loader_release_module
+ *
+ * Release a reference to a module. Takes the loader_section only to unload it.
+ */
+void loader_release_module( HMODULE module )
+{
+    LDR_DATA_TABLE_ENTRY *mod;
+    BOOL last;
+
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
+    mod = find_module_locked( module );
+    last = mod && mod->LoadCount == 1;
+    if (mod && mod->LoadCount > 1) mod->LoadCount--;
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
+    if (last) LdrUnloadDll( module );
+}
+
+
+/**********************************************************************
  *	    find_basename_module
  *
  * Find a module from its base name.
@@ -893,8 +1023,11 @@ static BOOL add_module_dependency_after( LDR_DDAG_NODE *from, LDR_DDAG_NODE *to,
     {
         /* Dependency already exists; consume the module reference stolen from the caller */
         WINE_MODREF *wm = CONTAINING_RECORD( to->Modules.Flink, WINE_MODREF, ldr.NodeModuleLink );
-        assert( wm->ldr.LoadCount != 1 );
-        if (wm->ldr.LoadCount != -1) wm->ldr.LoadCount--;
+        if (wm->ldr.LoadCount != -1)
+        {
+            int count = release_modref( wm );
+            assert( count );
+        }
         return TRUE;
     }
 
@@ -985,7 +1118,7 @@ static NTSTATUS find_forwarded_export( const struct import_context *imp_context,
     if (wm->ldr.DdagNode != node_ntdll && wm->ldr.DdagNode != node_kernel32)
     {
         /* Prepare for the callee stealing the reference */
-        if (!wm_loaded && wm->ldr.LoadCount != -1) wm->ldr.LoadCount++;
+        if (!wm_loaded) addref_modref( wm );
         add_module_dependency( context.importer->ldr.DdagNode, wm->ldr.DdagNode );
         if (context.dynamic && wm_loaded && process_attach( wm->ldr.DdagNode, NULL ) != STATUS_SUCCESS)
         {
@@ -1542,6 +1675,7 @@ static WINE_MODREF *alloc_module( HMODULE hModule, const UNICODE_STRING *nt_name
     WINE_MODREF *wm;
     const WCHAR *p;
     const IMAGE_NT_HEADERS *nt = RtlImageNtHeader(hModule);
+    int ret;
 
     if (!(wm = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*wm) ))) return NULL;
 
@@ -1597,8 +1731,11 @@ static WINE_MODREF *alloc_module( HMODULE hModule, const UNICODE_STRING *nt_name
     InsertTailList(&NtCurrentTeb()->Peb->LdrData->InMemoryOrderModuleList,
                    &wm->ldr.InMemoryOrderLinks);
     InsertTailList(&hash_table[hash_basename( &wm->ldr.BaseDllName )], &wm->ldr.HashLinks);
-    if (rtl_rb_tree_put( &base_address_index_tree, wm->ldr.DllBase, &wm->ldr.BaseAddressIndexNode, base_address_compare ))
-        ERR( "rtl_rb_tree_put failed.\n" );
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
+    ret = rtl_rb_tree_put( &base_address_index_tree, wm->ldr.DllBase, &wm->ldr.BaseAddressIndexNode,
+                           base_address_compare );
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
+    if (ret) ERR( "rtl_rb_tree_put failed.\n" );
     /* wait until init is called for inserting into InInitializationOrderModuleList */
 
     if (!(nt->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_NX_COMPAT))
@@ -1792,7 +1929,7 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
 
     /* Tag current MODREF to prevent recursive loop */
     wm->ldr.Flags |= LDR_LOAD_IN_PROGRESS;
-    if (lpReserved) wm->ldr.LoadCount = -1;  /* pin it if imported by the main exe */
+    if (lpReserved) pin_modref( wm );  /* pin it if imported by the main exe */
     if (wm->ldr.ActivationContext) RtlActivateActivationContext( 0, wm->ldr.ActivationContext, &cookie );
 
     /* Recursively attach all DLLs this one depends on */
@@ -2419,7 +2556,7 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
             RemoveEntryList(&wm->ldr.InLoadOrderLinks);
             RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
             RemoveEntryList(&wm->ldr.HashLinks);
-            RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
+            remove_modref_address( wm );
 
             /* FIXME: there are several more dangling references
              * left. Including dlls loaded by this dll before the
@@ -2447,7 +2584,7 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
     TRACE_(loaddll)( "Loaded %s at %p: %s\n", debugstr_w(wm->ldr.FullDllName.Buffer), *module,
                      is_builtin ? "builtin" : "native" );
 
-    wm->ldr.LoadCount = 1;
+    set_modref_built( wm, 1 );
     *pwm = wm;
     *module = NULL;
     return STATUS_SUCCESS;
@@ -2472,6 +2609,7 @@ static void *build_ntdll_module(void)
     wm = alloc_module( module, &nt_name, TRUE );
     assert( wm );
     wm->ldr.Flags &= ~LDR_DONT_RESOLVE_REFS;
+    set_modref_built( wm, 1 );
     node_ntdll = wm->ldr.DdagNode;
     TRACE_(loaddll)( "Loaded %s at %p: builtin\n", debugstr_w(wm->ldr.FullDllName.Buffer), module);
     return module;
@@ -2936,7 +3074,7 @@ static NTSTATUS load_native_dll( LPCWSTR load_path, const UNICODE_STRING *nt_nam
 
     if ((*pwm = find_existing_module( module )))  /* already loaded */
     {
-        if ((*pwm)->ldr.LoadCount != -1) (*pwm)->ldr.LoadCount++;
+        addref_modref( *pwm );
         TRACE( "found %s for %s at %p, count=%d\n",
                debugstr_us(&(*pwm)->ldr.FullDllName), debugstr_us(nt_name),
                (*pwm)->ldr.DllBase, (*pwm)->ldr.LoadCount);
@@ -2977,7 +3115,7 @@ static NTSTATUS load_so_dll( LPCWSTR load_path, const UNICODE_STRING *nt_name,
     {
         TRACE( "Found %s at %p for builtin %s\n",
                debugstr_w(wm->ldr.FullDllName.Buffer), wm->ldr.DllBase, debugstr_us(nt_name) );
-        if (wm->ldr.LoadCount != -1) wm->ldr.LoadCount++;
+        addref_modref( wm );
     }
     else
     {
@@ -3028,7 +3166,7 @@ static WINE_MODREF *build_main_module(void)
                            FALSE, &wm );
     if (status) goto failed;
     RtlFreeUnicodeString( &nt_name );
-    wm->ldr.LoadCount = -1;
+    pin_modref( wm );
     return wm;
 failed:
     MESSAGE( "wine: failed to create main module for %s, status %lx\n",
@@ -3476,7 +3614,7 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
 
     if (*pwm)  /* found already loaded module */
     {
-        if ((*pwm)->ldr.LoadCount != -1) (*pwm)->ldr.LoadCount++;
+        addref_modref( *pwm );
 
         TRACE("Found %s for %s at %p, count=%d\n",
               debugstr_w((*pwm)->ldr.FullDllName.Buffer), debugstr_w(libname),
@@ -3724,10 +3862,8 @@ NTSTATUS WINAPI LdrAddRefDll( ULONG flags, HMODULE module )
 
     if ((wm = get_modref( module )))
     {
-        if (flags & LDR_ADDREF_DLL_PIN)
-            wm->ldr.LoadCount = -1;
-        else
-            if (wm->ldr.LoadCount != -1) wm->ldr.LoadCount++;
+        if (flags & LDR_ADDREF_DLL_PIN) pin_modref( wm );
+        else addref_modref( wm );
         TRACE( "(%s) ldr.LoadCount: %d\n", debugstr_w(wm->ldr.BaseDllName.Buffer), wm->ldr.LoadCount );
     }
     else ret = STATUS_INVALID_PARAMETER;
@@ -4054,7 +4190,10 @@ void WINAPI RtlExitUserProcess( DWORD status )
 {
     RtlEnterCriticalSection( &loader_section );
     RtlAcquirePebLock();
+    /* no other thread may end while it holds this lock */
+    RtlAcquireSRWLockExclusive( &module_ref_lock );
     NtTerminateProcess( 0, status );
+    RtlReleaseSRWLockExclusive( &module_ref_lock );
     LdrShutdownProcess();
     for (;;) NtTerminateProcess( GetCurrentProcess(), status );
 }
@@ -4134,7 +4273,7 @@ static void free_modref( WINE_MODREF *wm )
     RemoveEntryList(&wm->ldr.InLoadOrderLinks);
     RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
     RemoveEntryList(&wm->ldr.HashLinks);
-    RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
+    remove_modref_address( wm );
     if (wm->ldr.InInitializationOrderLinks.Flink)
         RemoveEntryList(&wm->ldr.InInitializationOrderLinks);
 
@@ -4213,6 +4352,7 @@ static NTSTATUS MODULE_DecRefCount( LDR_DDAG_NODE *node, void *context )
 {
     LDR_DATA_TABLE_ENTRY *mod;
     WINE_MODREF *wm;
+    int count;
 
     mod = CONTAINING_RECORD( node->Modules.Flink, LDR_DATA_TABLE_ENTRY, NodeModuleLink );
     wm = CONTAINING_RECORD( mod, WINE_MODREF, ldr );
@@ -4223,10 +4363,10 @@ static NTSTATUS MODULE_DecRefCount( LDR_DDAG_NODE *node, void *context )
     if ( wm->ldr.LoadCount <= 0 )
         return STATUS_SUCCESS;
 
-    --wm->ldr.LoadCount;
-    TRACE("(%s) ldr.LoadCount: %d\n", debugstr_w(wm->ldr.BaseDllName.Buffer), wm->ldr.LoadCount );
+    count = release_modref( wm );
+    TRACE("(%s) ldr.LoadCount: %d\n", debugstr_w(wm->ldr.BaseDllName.Buffer), count );
 
-    if ( wm->ldr.LoadCount == 0 )
+    if ( count == 0 )
     {
         wm->ldr.Flags |= LDR_UNLOAD_IN_PROGRESS;
         walk_node_dependencies( node, context, MODULE_DecRefCount );
@@ -4436,7 +4576,7 @@ static void build_wow64_main_module(void)
     RtlDosPathNameToNtPathName_U_WithStatus( params->ImagePathName.Buffer, &nt_name, NULL, NULL );
     wm = alloc_module( module, &nt_name, FALSE );
     assert( wm );
-    wm->ldr.LoadCount = -1;
+    set_modref_built( wm, -1 );
     RtlFreeUnicodeString( &nt_name );
 }
 

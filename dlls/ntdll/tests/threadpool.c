@@ -3054,11 +3054,13 @@ struct callback_info
 {
     HMODULE library;
     HANDLE semaphore, unblock;
+    TP_POOL *pool;
+    BOOL notified;
 };
 
 static void init_callback_info(struct callback_info *info, TP_CALLBACK_ENVIRON *environment)
 {
-    info->library = NULL;
+    memset(info, 0, sizeof(*info));
     info->semaphore = CreateSemaphoreW(NULL, 0, 4, NULL);
     ok(info->semaphore != NULL, "failed to create semaphore\n");
     /* one count for each callback that waits */
@@ -3253,7 +3255,7 @@ static void test_cancel_waited_io(void)
     CloseHandle(client);
 }
 
-/* An object does not keep its callback library loaded, and a callback does not run without it. */
+/* The callback library of an object is only kept loaded while a callback runs. */
 static void test_unload_library(void)
 {
     TP_CALLBACK_ENVIRON environment;
@@ -3266,23 +3268,314 @@ static void test_unload_library(void)
     load_callback_library(&info, &environment);
     status = pTpAllocWork(&work, blocked_work_cb, &info, &environment);
     ok(!status, "TpAllocWork failed with status %lx\n", status);
+    pTpPostWork(work);
+    result = WaitForSingleObject(info.semaphore, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
     FreeLibrary(info.library);
-    todo_wine
-    ok(!GetModuleHandleA("version.dll"), "version.dll is still loaded\n");
-
+    ok(GetModuleHandleA("version.dll") == info.library, "version.dll is not loaded\n");
     ReleaseSemaphore(info.unblock, 1, NULL);
+    pTpWaitForWork(work, FALSE);
+    wait_library_unloaded();
+
+    /* a callback does not run without its library */
     pTpPostWork(work);
     pTpWaitForWork(work, FALSE);
-    result = WaitForSingleObject(info.semaphore, 0);
-    todo_wine
-    ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
     pTpReleaseWork(work);
-    wait_library_unloaded();
+    status = pTpSimpleTryPost(blocked_cb, &info, &environment);
+    ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+    result = WaitForSingleObject(info.semaphore, 200);
+    ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
+
+    /* an object does not keep it */
+    load_callback_library(&info, &environment);
+    status = pTpAllocWork(&work, blocked_work_cb, &info, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    FreeLibrary(info.library);
+    ok(!GetModuleHandleA("version.dll"), "version.dll is still loaded\n");
+    pTpReleaseWork(work);
     close_callback_info(&info);
 }
 
-/* The following tests hold the loader lock, as in a DllMain, while a thread of the pool unloads the
- * callback library of an object. Other objects can be used meanwhile. */
+/* The library is freed before the callbacks of a wait, a timer and an I/O object are due. */
+static void test_unload_library_due(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct io_cb_ctx userdata = {};
+    struct callback_info info;
+    HANDLE server, client, event;
+    OVERLAPPED ovl = {};
+    LARGE_INTEGER when;
+    char in[1], name[50];
+    NTSTATUS status;
+    TP_TIMER *timer;
+    TP_WAIT *wait;
+    DWORD size;
+    TP_IO *io;
+    BOOL ret;
+
+    init_callback_info(&info, &environment);
+    load_callback_library(&info, &environment);
+    event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ok(event != NULL, "failed to create event\n");
+    sprintf(name, "\\\\.\\pipe\\wine_tp_library_test_%lu", GetCurrentProcessId());
+    server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
+    ok(server != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
+    client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+    ok(client != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
+
+    status = pTpAllocWait(&wait, unexpected_wait_cb, NULL, &environment);
+    ok(!status, "TpAllocWait failed with status %lx\n", status);
+    pTpSetWait(wait, event, NULL);
+    status = pTpAllocTimer(&timer, unexpected_timer_cb, NULL, &environment);
+    ok(!status, "TpAllocTimer failed with status %lx\n", status);
+    status = pTpAllocIoCompletion(&io, server, io_cb, &userdata, &environment);
+    ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
+    pTpStartAsyncIoOperation(io);
+    ret = ReadFile(server, in, sizeof(in), NULL, &ovl);
+    ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+    when.QuadPart = -500 * 10000;
+    pTpSetTimer(timer, &when, 0, 0);
+
+    FreeLibrary(info.library);
+    ok(!GetModuleHandleA("version.dll"), "version.dll is still loaded\n");
+    SetEvent(event);
+    ret = WriteFile(client, "", 1, &size, NULL);
+    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+    Sleep(1000);
+    pTpWaitForWait(wait, FALSE);
+    pTpWaitForTimer(timer, FALSE);
+    pTpWaitForIoCompletion(io, FALSE);
+    ok(!userdata.count, "callback ran %u times\n", userdata.count);
+    pTpReleaseWait(wait);
+    pTpReleaseTimer(timer);
+    pTpReleaseIoCompletion(io);
+
+    close_callback_info(&info);
+    CloseHandle(event);
+    CloseHandle(server);
+    CloseHandle(client);
+}
+
+static void CALLBACK post_unloaded_callback(ULONG reason, LDR_DLL_NOTIFICATION_DATA *data, void *context)
+{
+    struct callback_info *info = context;
+    TP_CALLBACK_ENVIRON environment;
+    NTSTATUS status;
+    DWORD result;
+
+    if (reason != LDR_DLL_NOTIFICATION_REASON_UNLOADED || data->Unloaded.DllBase != info->library) return;
+
+    memset(&environment, 0, sizeof(environment));
+    environment.Version = 1;
+    environment.Pool = info->pool;
+    environment.RaceDll = info->library;
+    status = pTpSimpleTryPost(unexpected_simple_cb, NULL, &environment);
+    ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+
+    /* the only thread of the pool gets to this one after the first */
+    environment.RaceDll = NULL;
+    status = pTpSimpleTryPost(simple_cb, info->semaphore, &environment);
+    ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+    result = WaitForSingleObject(info->semaphore, 2000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    info->notified = TRUE;
+}
+
+/* A callback is due while its library is being unloaded, which has no reference left but is still there. */
+static void test_unload_library_ending(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct callback_info info;
+    NTSTATUS status;
+    void *cookie;
+    DWORD result;
+
+    init_callback_info(&info, &environment);
+    status = pTpAllocPool(&info.pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    pTpSetPoolMaxThreads(info.pool, 1);
+    /* A new thread needs the loader lock, make sure that the pool has its thread. */
+    environment.Pool = info.pool;
+    status = pTpSimpleTryPost(simple_cb, info.semaphore, &environment);
+    ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+    result = WaitForSingleObject(info.semaphore, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+
+    load_callback_library(&info, &environment);
+    status = LdrRegisterDllNotification(0, post_unloaded_callback, &info, &cookie);
+    ok(!status, "LdrRegisterDllNotification failed with status %lx\n", status);
+    FreeLibrary(info.library);
+    ok(info.notified, "the notification was not called\n");
+    ok(!GetModuleHandleA("version.dll"), "version.dll is still loaded\n");
+    LdrUnregisterDllNotification(cookie);
+
+    pTpReleasePool(info.pool);
+    close_callback_info(&info);
+}
+
+static void CALLBACK read_library_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
+{
+    const volatile WORD *header = userdata;
+    unsigned int i;
+
+    for (i = 0; i < 100; i++)
+        if (*header != IMAGE_DOS_SIGNATURE) break;
+    ok(i == 100, "the library changed\n");
+}
+
+static LONG stop_loading;
+
+static DWORD CALLBACK load_other_thread(void *param)
+{
+    unsigned int i;
+
+    while (!ReadAcquire(&stop_loading))
+    {
+        for (i = 0; i < 4; i++) FreeLibrary(LoadLibraryA("lz32.dll"));
+        Sleep(1);  /* the loader lock is not fair, let the other thread have it */
+    }
+    return 0;
+}
+
+/* The library is freed while callbacks begin and end, and another thread changes the list of modules. */
+static void test_unload_library_race(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    TP_CLEANUP_GROUP *group;
+    unsigned int i, j;
+    NTSTATUS status;
+    HMODULE library;
+    HANDLE thread;
+
+    status = pTpAllocCleanupGroup(&group);
+    ok(!status, "TpAllocCleanupGroup failed with status %lx\n", status);
+    memset(&environment, 0, sizeof(environment));
+    environment.Version = 1;
+    environment.CleanupGroup = group;
+    thread = CreateThread(NULL, 0, load_other_thread, NULL, 0, NULL);
+    ok(thread != NULL, "failed to create thread, error %lu\n", GetLastError());
+
+    for (i = 0; i < 200; i++)
+    {
+        library = LoadLibraryA("version.dll");
+        ok(library != NULL, "failed to load version.dll, error %lu\n", GetLastError());
+        environment.RaceDll = library;
+        for (j = 0; j < 8; j++)
+        {
+            status = pTpSimpleTryPost(read_library_cb, library, &environment);
+            ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+        }
+        if (i % 2) SwitchToThread();
+        FreeLibrary(library);
+    }
+
+    WriteRelease(&stop_loading, TRUE);
+    WaitForSingleObject(thread, 5000);
+    CloseHandle(thread);
+    pTpReleaseCleanupGroupMembers(group, FALSE, NULL);
+    pTpReleaseCleanupGroup(group);
+    wait_library_unloaded();
+}
+
+struct reload_info
+{
+    TP_CALLBACK_ENVIRON environment;
+    HANDLE started, unblock;
+    LONG count, stop;
+};
+
+static void CALLBACK reload_library_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
+{
+    struct reload_info *info = userdata;
+    DWORD result;
+
+    /* the first one runs until the library has been freed again */
+    if (InterlockedIncrement(&info->count) != 1) return;
+    SetEvent(info->started);
+    result = WaitForSingleObject(info->unblock, 10000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+}
+
+static DWORD CALLBACK post_reload_callbacks(void *param)
+{
+    struct reload_info *info = param;
+    NTSTATUS status;
+    unsigned int i;
+
+    while (!ReadAcquire(&info->stop) && !ReadAcquire(&info->count))
+    {
+        status = pTpSimpleTryPost(reload_library_cb, info, &info->environment);
+        ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+        for (i = 0; i < 500; i++) YieldProcessor();
+    }
+    return 0;
+}
+
+/* A library is loaded again at the same address while callbacks that name it are due. One that begins
+ * while the loader still works on the library keeps it like any other. */
+static void test_reload_library(void)
+{
+    TP_CLEANUP_GROUP *group;
+    struct reload_info info;
+    HMODULE library, stale;
+    unsigned int i;
+    NTSTATUS status;
+    HANDLE thread;
+    DWORD result;
+
+    status = pTpAllocCleanupGroup(&group);
+    ok(!status, "TpAllocCleanupGroup failed with status %lx\n", status);
+    memset(&info, 0, sizeof(info));
+    info.environment.Version = 1;
+    info.environment.CleanupGroup = group;
+    info.started = CreateEventW(NULL, FALSE, FALSE, NULL);
+    info.unblock = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+    for (i = 0; i < 20; i++)
+    {
+        winetest_push_context("round %u", i);
+        stale = LoadLibraryA("version.dll");
+        ok(stale != NULL, "failed to load version.dll, error %lu\n", GetLastError());
+        FreeLibrary(stale);
+        ok(!GetModuleHandleA("version.dll"), "version.dll is still loaded\n");
+
+        info.environment.RaceDll = stale;
+        info.count = info.stop = 0;
+        thread = CreateThread(NULL, 0, post_reload_callbacks, &info, 0, NULL);
+        ok(thread != NULL, "failed to create thread, error %lu\n", GetLastError());
+        Sleep(20);
+        ok(!ReadAcquire(&info.count), "a callback ran without its library\n");
+
+        library = LoadLibraryA("version.dll");
+        ok(library != NULL, "failed to load version.dll, error %lu\n", GetLastError());
+        if (library == stale)
+        {
+            result = WaitForSingleObject(info.started, 5000);
+            ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+        }
+        WriteRelease(&info.stop, TRUE);
+        WaitForSingleObject(thread, 5000);
+        CloseHandle(thread);
+
+        FreeLibrary(library);
+        if (library == stale)
+        {
+            ok(GetModuleHandleA("version.dll") == library, "version.dll is not loaded\n");
+            SetEvent(info.unblock);
+        }
+        else skip("version.dll was loaded at another address\n");
+        pTpReleaseCleanupGroupMembers(group, FALSE, NULL);
+        wait_library_unloaded();
+        winetest_pop_context();
+    }
+
+    pTpReleaseCleanupGroup(group);
+    CloseHandle(info.started);
+    CloseHandle(info.unblock);
+}
+
+/* The following tests hold the loader lock, as in a DllMain, while a thread of the pool needs it to unload
+ * the callback library of an object, or releases such an object. Other objects can be used meanwhile. */
 static void test_unload_worker(void)
 {
     TP_CALLBACK_ENVIRON environment;
@@ -3424,6 +3717,75 @@ static void test_unload_io(void)
         CloseHandle(server[i]);
         CloseHandle(client[i]);
     }
+}
+
+/* A DllMain can wait for a running callback. */
+static void test_library_running_callback(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct callback_info info;
+    ULONG_PTR cookie;
+    NTSTATUS status;
+    TP_WORK *work;
+    DWORD result;
+
+    init_callback_info(&info, &environment);
+    load_callback_library(&info, &environment);
+    status = pTpAllocWork(&work, blocked_work_cb, &info, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    pTpPostWork(work);
+    result = WaitForSingleObject(info.semaphore, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    FreeLibrary(info.library);
+
+    LdrLockLoaderLock(0, NULL, &cookie);
+    ReleaseSemaphore(info.unblock, 1, NULL);
+    pTpWaitForWork(work, FALSE);
+    pTpReleaseWork(work);
+    ok(GetModuleHandleA("version.dll") == info.library, "version.dll is not loaded\n");
+    LdrUnlockLoaderLock(0, cookie);
+    wait_library_unloaded();
+    close_callback_info(&info);
+}
+
+/* A DllMain can wait for the callback of a wait whose event is set. */
+static void test_library_signaled_wait(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct callback_info info;
+    ULONG_PTR cookie;
+    NTSTATUS status;
+    TP_WAIT *wait;
+    HANDLE event;
+    DWORD result;
+
+    init_callback_info(&info, &environment);
+    load_callback_library(&info, &environment);
+    event = CreateEventW(NULL, FALSE, TRUE, NULL);
+    ok(event != NULL, "failed to create event\n");
+    status = pTpAllocWait(&wait, signaled_wait_cb, info.semaphore, &environment);
+    ok(!status, "TpAllocWait failed with status %lx\n", status);
+    /* A new thread needs the loader lock, make sure that the pool has its threads. */
+    pTpSetWait(wait, event, NULL);
+    result = WaitForSingleObject(info.semaphore, 5000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    pTpWaitForWait(wait, FALSE);
+    pTpSetWait(wait, event, NULL);
+    Sleep(200);
+
+    LdrLockLoaderLock(0, NULL, &cookie);
+    SetEvent(event);
+    result = WaitForSingleObject(info.semaphore, 2000);
+    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+    if (result == WAIT_OBJECT_0) pTpWaitForWait(wait, FALSE);
+    LdrUnlockLoaderLock(0, cookie);
+
+    pTpWaitForWait(wait, FALSE);
+    pTpReleaseWait(wait);
+    FreeLibrary(info.library);
+    wait_library_unloaded();
+    close_callback_info(&info);
+    CloseHandle(event);
 }
 
 static void CALLBACK blocked_io_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, void *cvalue,
@@ -3969,6 +4331,12 @@ START_TEST(threadpool)
         else if (!strcmp(argv[2], "unload_library")) test_unload_library();
         else if (!strcmp(argv[2], "unload_worker")) test_unload_worker();
         else if (!strcmp(argv[2], "unload_wait")) test_unload_wait();
+        else if (!strcmp(argv[2], "unload_library_due")) test_unload_library_due();
+        else if (!strcmp(argv[2], "unload_library_ending")) test_unload_library_ending();
+        else if (!strcmp(argv[2], "unload_library_race")) test_unload_library_race();
+        else if (!strcmp(argv[2], "reload_library")) test_reload_library();
+        else if (!strcmp(argv[2], "library_running_callback")) test_library_running_callback();
+        else if (!strcmp(argv[2], "library_signaled_wait")) test_library_signaled_wait();
         else if (!strcmp(argv[2], "unload_io")) test_unload_io();
         else if (!strcmp(argv[2], "released_io_memory")) test_released_io_memory();
         else if (!strcmp(argv[2], "released_io")) test_released_io();
@@ -4014,6 +4382,12 @@ START_TEST(threadpool)
     run_in_child_process("unload_library");
     run_in_child_process("unload_worker");
     run_in_child_process("unload_wait");
+    run_in_child_process("unload_library_due");
+    run_in_child_process("unload_library_ending");
+    run_in_child_process("unload_library_race");
+    run_in_child_process("reload_library");
+    run_in_child_process("library_running_callback");
+    run_in_child_process("library_signaled_wait");
     run_in_child_process("unload_io");
     run_in_child_process("released_io_memory");
     run_in_child_process("released_io");

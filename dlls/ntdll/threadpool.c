@@ -383,7 +383,6 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
 static void tp_object_drop_callback( struct threadpool_object *object );
 static void tp_object_prepare_shutdown( struct threadpool_object *object );
 static void tp_object_release( struct threadpool_object *object );
-static void tp_object_release_locked( struct threadpool_object *object, CRITICAL_SECTION *cs );
 static struct threadpool *default_threadpool = NULL;
 
 static BOOL array_reserve(void **elements, unsigned int *capacity, unsigned int count, unsigned int size)
@@ -1423,7 +1422,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
             RtlEnterCriticalSection( &wait->pool->cs );
             tp_object_execute( wait, TRUE );
             RtlLeaveCriticalSection( &wait->pool->cs );
-            tp_object_release_locked( wait, &waitqueue.cs );
+            tp_object_release( wait );
         }
 
         /* The lock is held from here on, so the handles match the list. When the timeout of one has
@@ -1505,7 +1504,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
             {
                 wait = objects[--num_handles];
                 assert( wait->type == TP_OBJECT_TYPE_WAIT );
-                tp_object_release_locked( wait, &waitqueue.cs );
+                tp_object_release( wait );
             }
         }
 
@@ -1729,7 +1728,7 @@ static void CALLBACK ioqueue_thread_proc( void *param )
                 --ioqueue.objcount;
                 TRACE( "Releasing io %p.\n", io );
                 io->shutdown = TRUE;
-                tp_object_release_locked( io, &ioqueue.cs );
+                tp_object_release( io );
             }
         }
 
@@ -2088,9 +2087,6 @@ static void tp_object_initialize( struct threadpool_object *object, struct threa
             FIXME( "persistent threads not supported yet\n" );
     }
 
-    if (object->race_dll)
-        LdrAddRefDll( 0, object->race_dll );
-
     TRACE( "allocated object %p of type %u\n", object, object->type );
 
     /* For simple callbacks we have to run tp_object_submit before adding this object
@@ -2309,17 +2305,14 @@ static void tp_wait_close_duped_handle( struct threadpool_object *wait )
 }
 
 /***********************************************************************
- *           tp_object_unref    (internal)
+ *           tp_object_release    (internal)
  *
- * Releases a reference to a threadpool object. Returns the library that
- * the caller has to unload, without a lock held, or NULL.
+ * Releases a reference to a threadpool object.
  */
-static HMODULE tp_object_unref( struct threadpool_object *object )
+static void tp_object_release( struct threadpool_object *object )
 {
-    HMODULE library;
-
     if (InterlockedDecrement( &object->refcount ))
-        return NULL;
+        return;
 
     TRACE( "destroying object %p of type %u\n", object, object->type );
 
@@ -2354,38 +2347,7 @@ static HMODULE tp_object_unref( struct threadpool_object *object )
     if (object->completed_event && object->completed_event != INVALID_HANDLE_VALUE)
         NtSetEvent( object->completed_event, NULL );
 
-    library = object->race_dll;
     RtlFreeHeap( GetProcessHeap(), 0, object );
-    return library;
-}
-
-/***********************************************************************
- *           tp_object_release    (internal)
- *
- * Releases a reference to a threadpool object. The caller must not hold a
- * lock.
- */
-static void tp_object_release( struct threadpool_object *object )
-{
-    HMODULE library = tp_object_unref( object );
-
-    if (library) LdrUnloadDll( library );
-}
-
-/***********************************************************************
- *           tp_object_release_locked    (internal)
- *
- * Releases a reference to a threadpool object with cs held, and no other
- * lock. cs is left while a library is unloaded.
- */
-static void tp_object_release_locked( struct threadpool_object *object, CRITICAL_SECTION *cs )
-{
-    HMODULE library = tp_object_unref( object );
-
-    if (!library) return;
-    RtlLeaveCriticalSection( cs );
-    LdrUnloadDll( library );
-    RtlEnterCriticalSection( cs );
 }
 
 static struct list *threadpool_get_next_item( const struct threadpool *pool )
@@ -2579,6 +2541,8 @@ static void CALLBACK threadpool_worker_proc( void *param )
         while ((ptr = threadpool_get_next_item( pool )))
         {
             struct threadpool_object *object = LIST_ENTRY( ptr, struct threadpool_object, pool_entry );
+            HMODULE library = object->race_dll;
+
             assert( object->num_pending_callbacks > 0 );
 
             /* If further pending callbacks are queued, move the work item to
@@ -2587,12 +2551,29 @@ static void CALLBACK threadpool_worker_proc( void *param )
             if (object->num_pending_callbacks > 1)
                 tp_object_prio_queue( object );
 
-            tp_object_execute( object, FALSE );
+            /* This does not wait for the loader lock: a DllMain that holds it can wait for the callback. */
+            if (library && !loader_addref_module( library ))
+            {
+                WARN( "library %p is not loaded, dropping a callback of %p\n", library, object );
+                library = NULL;
+                object->num_pending_callbacks--;
+                if (object->type == TP_OBJECT_TYPE_WAIT && object->u.wait.signaled) object->u.wait.signaled--;
+                tp_object_drop_callback( object );
+            }
+            else tp_object_execute( object, FALSE );
+            tp_object_release( object );
+
+            /* The callback has ended for the threads that wait for it. One of them can hold the loader lock,
+             * which this thread needs to unload the library. */
+            if (library)
+            {
+                RtlLeaveCriticalSection( &pool->cs );
+                loader_release_module( library );
+                RtlEnterCriticalSection( &pool->cs );
+            }
 
             assert(pool->num_busy_workers);
             pool->num_busy_workers--;
-
-            tp_object_release_locked( object, &pool->cs );
         }
 
         /* Shutdown worker thread if requested. */

@@ -81,6 +81,8 @@ extern void set_native_thread_name( DWORD tid, const char *name );
 
 /* init routines */
 extern void loader_init( CONTEXT *context, void **entry );
+extern BOOL loader_addref_module( HMODULE module );
+extern void loader_release_module( HMODULE module );
 extern void version_init(void);
 extern void actctx_init(void);
 extern void locale_init(void);
