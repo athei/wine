@@ -213,6 +213,7 @@ C_ASSERT( sizeof( struct syscall_frame ) == 0x330 );
 
 
 #define ESR_ELx_EC(esr)                 (((DWORD64)(esr) >> 26) & 0x3f)
+#define ESR_ELx_EC_SVC64                0x15
 #define ESR_ELx_EC_IABT_LOW             0x20
 #define ESR_ELx_EC_IABT_CUR             0x21
 #define ESR_ELx_EC_PC_ALIGN             0x22
@@ -223,6 +224,7 @@ C_ASSERT( sizeof( struct syscall_frame ) == 0x330 );
 #define ESR_ELx_EC_BRK64                0x3c
 #define ESR_ELx_ISS_DABT_WNR(esr)       (((esr) >> 6) & 0x01)
 #define ESR_ELx_ISS_BRK_COMMENT(esr)    ((esr) & 0xffff)
+#define ESR_ELx_ISS_SVC_IMM(esr)        ((esr) & 0xffff)
 #define ESR_ELx_ISS_DFSC(esr)           ((esr) & 0x3f)
 #define ESR_ELx_ISS_DFSC_ALIGN_FAULT    0x21
 
@@ -1900,6 +1902,97 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 }
 
 
+#ifdef __APPLE__
+
+/**********************************************************************
+ *		linux_uname
+ *
+ * Linux's uname().
+ *
+ * The caller expects an ARM64 Linux. The values of the host would name Darwin,
+ * expose the name of the host, and change with every macOS update.
+ *
+ * Don't change these strings: a caller may use them to recognize the machine.
+ * That is an assumption. On Linux they differ between machines and change with
+ * kernel updates, so no caller is known to need these values or constant ones.
+ *
+ * The release is a long-term kernel without the suffix that distributions add,
+ * the version has the date of its tag.
+ */
+static int linux_uname( void *buffer )
+{
+    static const struct
+    {
+        char sysname[65];
+        char nodename[65];
+        char release[65];
+        char version[65];
+        char machine[65];
+        char domainname[65];
+    } name =
+    {
+        "Linux",
+        "localhost",
+        "6.12.0",
+        "#1 SMP PREEMPT_DYNAMIC Sun Nov 17 22:15:08 UTC 2024",
+        "aarch64",
+        "(none)"
+    };
+
+    if (virtual_uninterrupted_write_memory( buffer, &name, sizeof(name) )) return -14;  /* EFAULT */
+    return 0;
+}
+
+
+/**********************************************************************
+ *		sigsys_handler
+ *
+ * Handler for SIGSYS, signals that a non-existent system call was invoked.
+ *
+ * A program can call its own ARM64 code through the unix call dispatcher and
+ * use Linux system calls there, "svc #0" with the number in x8. macOS uses
+ * "svc #0x80" and takes the number from w16, for "svc #0" too. A negative
+ * number that is no Mach trap leaves the registers alone, and
+ * __wine_unix_call_dispatcher sets one. The low 16 bits of a positive number
+ * are a BSD system call: macOS runs it if it exists, without a signal, and
+ * otherwise has replaced x0 and x1 when the signal comes.
+ */
+static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+{
+    ucontext_t *sigcontext = _sigcontext;
+    struct thread_data *data = init_handler( sigcontext );
+    DWORD64 esr = get_fault_esr( sigcontext );
+    BOOL linux_call = ESR_ELx_EC(esr) == ESR_ELx_EC_SVC64 && !ESR_ELx_ISS_SVC_IMM(esr);
+    int nr = REGn_sig( 8, sigcontext ), macos_nr = REGn_sig( 16, sigcontext );
+    int ret = -38;  /* ENOSYS */
+
+    /* macOS delivers a pending SIGINT or SIGQUIT first, and this signal on the
+     * entry of its handler. Let that handler run, the call gets no answer. */
+    if (data && linux_call && is_inside_signal_stack( data, (void *)SP_sig(sigcontext) ))
+    {
+        leave_handler( data, sigcontext );
+        return;
+    }
+    if (!data || !linux_call || !is_inside_unix_call( data, sigcontext ))
+    {
+        struct sigaction sig_act = { .sa_handler = SIG_DFL };
+
+        /* end the process when the handler returns, see crash_without_teb() */
+        sigaction( signal, &sig_act, NULL );
+        pthread_kill( pthread_self(), signal );
+        return;
+    }
+
+    if (macos_nr >= 0) FIXME( "Linux system call %d has lost x0, w16 is %#x\n", nr, macos_nr );
+    else if (nr == 160) ret = linux_uname( (void *)REGn_sig( 0, sigcontext ));
+    else FIXME( "unsupported Linux system call %d\n", nr );
+    REGn_sig( 0, sigcontext ) = (LONG64)ret;
+    leave_handler( data, sigcontext );
+}
+
+#endif  /* __APPLE__ */
+
+
 /**********************************************************************
  *           get_thread_ldt_entry
  */
@@ -1971,6 +2064,10 @@ void signal_init_process( TEB *teb )
     if (sigaction( SIGSEGV, &sig_act, NULL ) == -1) goto error;
     sig_act.sa_sigaction = ill_handler;
     if (sigaction( SIGILL, &sig_act, NULL ) == -1) goto error;
+#ifdef __APPLE__
+    sig_act.sa_sigaction = sigsys_handler;
+    if (sigaction( SIGSYS, &sig_act, NULL ) == -1) goto error;
+#endif
     return;
 
  error:
@@ -2348,15 +2445,15 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "mov x21, x16\n\t"
                    "mov x0, xzr\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
-                   "mov x16, x21\n\t"
+                   "mov x16, #-0x10000\n\t"    /* no valid system call, see sigsys_handler() */
                    "mov x0,  x20\n\t"
-#endif
-                   "blr x16\n\t"
-#ifdef __APPLE__
+                   "blr x21\n\t"
                    "mov x20, x0\n\t"
                    "mov x0, #1\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
                    "mov x0,  x20\n\t"
+#else
+                   "blr x16\n\t"
 #endif
                    /* read after the x18 ABI is back on, so that the flags of a
                     * kill in that call are seen */

@@ -13210,6 +13210,132 @@ static void test_RtlAddVectoredExceptionHandler(void)
     pRtlRemoveVectoredExceptionHandler( vh2 );
 }
 
+/* Linux system calls from ARM64 code of the program that runs as a unix call */
+static void test_linux_syscalls(void)
+{
+    static const DWORD code[] =
+    {
+        0x52a24690, /* mov w16, #0x12340000 */
+        0xaa0003e9, /* mov x9, x0 */
+        0xf9400128, /* ldr x8, [x9] */
+        0xa9408520, /* ldp x0, x1, [x9, #8] */
+        0xd4000001, /* svc #0 */
+        0xa9018520, /* stp x0, x1, [x9, #24] */
+        0x52800000, /* mov w0, #0 */
+        0xd65f03c0, /* ret */
+    };
+    /* what Wine returns on macOS, it should stay the same */
+    static const char macos_names[6][65] =
+    {
+        "Linux", "localhost", "6.12.0", "#1 SMP PREEMPT_DYNAMIC Sun Nov 17 22:15:08 UTC 2024", "aarch64", "(none)"
+    };
+    struct
+    {
+        ULONG64 nr, args[2], ret, x1;
+    } params;
+    struct
+    {
+        char names[6][65];
+        char guard[10];
+    } buf;
+    NTSTATUS (WINAPI **p__wine_unix_call_dispatcher)( ULONG64, unsigned int, void * );
+    void (CDECL *pwine_get_host_version)( const char **, const char ** );
+    const char *sysname, *release;
+    unsigned int bit31, i;
+    ULONG64 funcs[2];
+    NTSTATUS status;
+    DWORD old_prot;
+    char *mem;
+
+    p__wine_unix_call_dispatcher = (void *)GetProcAddress( hntdll, "__wine_unix_call_dispatcher" );
+    pwine_get_host_version = (void *)GetProcAddress( hntdll, "wine_get_host_version" );
+    if (!p__wine_unix_call_dispatcher || !pwine_get_host_version || !is_arm64_native_machine)
+    {
+        skip( "Not running on Wine on ARM64.\n" );
+        return;
+    }
+    pwine_get_host_version( &sysname, &release );
+    if (strcmp( sysname, "Linux" ) && strcmp( sysname, "Darwin" ))
+    {
+        skip( "Linux system calls are not supported on %s.\n", sysname );
+        return;
+    }
+
+    /* macOS takes the number from w16, which can hold the address of the code. With bit 31 clear
+     * the low half is a BSD system call, 4 for this code is write(). */
+    for (bit31 = 0; bit31 < 2; bit31++)
+    {
+        winetest_push_context( "bit 31 %u", bit31 );
+        for (i = 0, mem = NULL; i < 64 && !mem; i++)
+        {
+            ULONG64 addr = ((ULONG64)i << 32) + (bit31 ? 0x90000000 : 0x10000000);
+            if (addr != (ULONG_PTR)addr) break;
+            mem = VirtualAlloc( (void *)(ULONG_PTR)addr, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE );
+        }
+        if (!mem)
+        {
+            skip( "No memory at such an address.\n" );
+            winetest_pop_context();
+            continue;
+        }
+        memcpy( mem, code, sizeof(code) );
+        FlushInstructionCache( GetCurrentProcess(), mem, sizeof(code) );
+        funcs[0] = (ULONG_PTR)(mem + sizeof(code[0]));
+        funcs[1] = (ULONG_PTR)mem;  /* with a positive number in w16 */
+
+        memset( &buf, 0xcc, sizeof(buf) );
+        memset( &params, 0xcc, sizeof(params) );
+        params.nr = 160;  /* uname */
+        params.args[0] = (ULONG_PTR)&buf;
+        params.args[1] = 0x1234567890abcdef;
+        status = (*p__wine_unix_call_dispatcher)( (ULONG_PTR)funcs, 0, &params );
+        ok( !status, "got %#lx\n", status );
+        ok( !params.ret, "got %I64d\n", params.ret );
+        ok( params.x1 == params.args[1], "got %#I64x\n", params.x1 );
+        for (i = 0; i < ARRAY_SIZE(buf.names); i++)
+        {
+            ok( memchr( buf.names[i], 0, sizeof(buf.names[i]) ) != NULL, "string %u is not terminated\n", i );
+            if (strcmp( sysname, "Darwin" )) continue;
+            ok( !memcmp( buf.names[i], macos_names[i], sizeof(macos_names[i]) ), "string %u is %s\n",
+                i, debugstr_an( buf.names[i], sizeof(buf.names[i]) ));
+        }
+        ok( !strcmp( buf.names[0], "Linux" ), "got sysname %s\n", debugstr_an( buf.names[0], 65 ));
+        ok( !strcmp( buf.names[4], "aarch64" ), "got machine %s\n", debugstr_an( buf.names[4], 65 ));
+        for (i = 0; i < ARRAY_SIZE(buf.guard); i++)
+            ok( buf.guard[i] == (char)0xcc, "byte %u after the buffer was changed\n", i );
+
+        params.args[0] = 0;
+        status = (*p__wine_unix_call_dispatcher)( (ULONG_PTR)funcs, 0, &params );
+        ok( !status, "got %#lx\n", status );
+        ok( params.ret == -14 /* EFAULT */, "got %I64d\n", params.ret );
+
+        VirtualProtect( mem, 0x10000, PAGE_EXECUTE_READ, &old_prot );
+        params.args[0] = (ULONG_PTR)mem + 0x8000;
+        status = (*p__wine_unix_call_dispatcher)( (ULONG_PTR)funcs, 0, &params );
+        ok( !status, "got %#lx\n", status );
+        ok( params.ret == -14 /* EFAULT */, "got %I64d\n", params.ret );
+
+        for (i = 0; i < 2; i++)
+        {
+            params.nr = 100000;
+            params.args[0] = 0x55555555;
+            status = (*p__wine_unix_call_dispatcher)( (ULONG_PTR)funcs, i, &params );
+            ok( !status, "%u: got %#lx\n", i, status );
+            ok( params.ret == -38 /* ENOSYS */, "%u: got %I64d\n", i, params.ret );
+        }
+
+        /* macOS has replaced the pointer to the buffer */
+        params.nr = 160;
+        params.args[0] = (ULONG_PTR)&buf;
+        status = (*p__wine_unix_call_dispatcher)( (ULONG_PTR)funcs, 1, &params );
+        ok( !status, "got %#lx\n", status );
+        ok( params.ret == (strcmp( sysname, "Darwin" ) ? 0 : -38 /* ENOSYS */), "got %I64d\n", params.ret );
+
+        VirtualFree( mem, 0, MEM_RELEASE );
+        winetest_pop_context();
+    }
+}
+
 START_TEST(exception)
 {
     HMODULE hkernel32 = GetModuleHandleA("kernel32.dll");
@@ -13538,5 +13664,6 @@ START_TEST(exception)
     test_backtrace();
     test_context_exception_request();
     test_RtlAddVectoredExceptionHandler();
+    test_linux_syscalls();
     VirtualFree(code_mem, 0, MEM_RELEASE);
 }
