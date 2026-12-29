@@ -21,6 +21,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "wincon.h"
 #include "winuser.h"
 #include "tlhelp32.h"
 
@@ -370,6 +371,47 @@ BOOL shutdown_all_desktops( BOOL force )
     return ret;
 }
 
+/* Whether a process runs Wine's own start.exe, and not a program of the same name. */
+static BOOL is_start_exe( DWORD pid )
+{
+    WCHAR path[MAX_PATH], start[MAX_PATH + 10];
+    DWORD size = ARRAY_SIZE(path);
+    HANDLE process;
+    BOOL ret;
+
+    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid ))) return FALSE;
+    ret = QueryFullProcessImageNameW( process, 0, path, &size );
+    CloseHandle( process );
+    if (!ret) return FALSE;
+
+    if (GetSystemDirectoryW( start, MAX_PATH ))
+    {
+        wcscat( start, L"\\start.exe" );
+        if (!wcsicmp( path, start )) return TRUE;
+    }
+    if (GetSystemWow64DirectoryW( start, MAX_PATH ))
+    {
+        wcscat( start, L"\\start.exe" );
+        if (!wcsicmp( path, start )) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Get the id of the start.exe that runs this process for a Unix command line, or 0. */
+static DWORD get_start_pid(void)
+{
+    PROCESSENTRY32W process = { .dwSize = sizeof(process) };
+    DWORD parent = 0;
+    HANDLE snapshot;
+    BOOL res;
+
+    if ((snapshot = CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0 )) == INVALID_HANDLE_VALUE) return 0;
+    for (res = Process32FirstW( snapshot, &process ); res; res = Process32NextW( snapshot, &process ))
+        if (process.th32ProcessID == GetCurrentProcessId()) parent = process.th32ParentProcessID;
+    CloseHandle( snapshot );
+    return parent && is_start_exe( parent ) ? parent : 0;
+}
+
 /* forcibly kill all processes without any cleanup */
 void kill_processes( BOOL kill_desktop )
 {
@@ -377,6 +419,10 @@ void kill_processes( BOOL kill_desktop )
     UINT killed;
     HANDLE handle, snapshot;
     PROCESSENTRY32W process;
+    DWORD start_pid = get_start_pid();
+
+    /* the end of a console's host ends the processes on that console */
+    FreeConsole();
 
     GetWindowThreadProcessId( GetDesktopWindow(), &desktop_pid );
 
@@ -390,6 +436,10 @@ void kill_processes( BOOL kill_desktop )
         {
             if (process.th32ProcessID == GetCurrentProcessId()) continue;
             if (process.th32ProcessID == desktop_pid) continue;
+            /* start.exe holds the job of this process, which ends with it; so does start.exe with its console */
+            if (start_pid && (process.th32ProcessID == start_pid ||
+                              (process.th32ParentProcessID == start_pid && !wcsicmp( process.szExeFile, L"conhost.exe" ))))
+                continue;
             WINE_TRACE("killing process %04lx %s\n",
                        process.th32ProcessID, wine_dbgstr_w(process.szExeFile) );
             if (!(handle = OpenProcess( PROCESS_TERMINATE, FALSE, process.th32ProcessID )))
