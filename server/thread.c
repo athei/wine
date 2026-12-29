@@ -1668,6 +1668,13 @@ restart:
     }
 }
 
+/* A signal has no exit code: leave that of a thread which is killed by one in its
+ * wait pipe. Its client reads it if the thread is the last one of the process. */
+static void send_thread_exit_code( struct thread *thread )
+{
+    if (thread->wait_fd && thread->exit_code) send_thread_wakeup( thread, 0, thread->exit_code );
+}
+
 /* kill a thread on the spot */
 void kill_thread( struct thread *thread, int violent_death )
 {
@@ -1702,7 +1709,11 @@ void kill_thread( struct thread *thread, int violent_death )
             violent_death = 0;
         }
         kill_console_processes( thread, 0 );
-        if (violent_death) held = hold_thread( thread );
+        if (violent_death)
+        {
+            send_thread_exit_code( thread );
+            held = hold_thread( thread );
+        }
         abandon_mutexes( thread );
     }
     signal_sync( thread->sync );
@@ -1751,7 +1762,11 @@ void end_thread( struct thread *thread )
         while (thread->wait) end_wait( thread, STATUS_THREAD_IS_TERMINATING );
         send_thread_wakeup( thread, 0, thread->exit_code );
     }
-    else if (!send_thread_signal( thread, SIGQUIT )) kill_thread( thread, 0 );
+    else
+    {
+        send_thread_exit_code( thread );
+        if (!send_thread_signal( thread, SIGQUIT )) kill_thread( thread, 0 );
+    }
     release_held_thread( held );
     release_object( thread );
 }

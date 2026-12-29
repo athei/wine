@@ -144,6 +144,7 @@ struct thread_data
     void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
     BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
     BOOL         crashed;           /* the unix side crashed in the thread, see crash_thread() */
+    BOOL         has_server_pipes;  /* the server has the pipes of the thread */
     enum killed_in killed_in;
     BOOL         async_io;          /* the thread has started asynchronous I/O */
     void        *stack;             /* stacks from NtCreateThreadEx(), the TEB can name others later */
@@ -311,6 +312,7 @@ extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *u
 extern int wine_server_receive_fd( obj_handle_t *handle );
 extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
 extern void server_linger_at_exit(void);
+extern int server_get_exit_code( struct thread_data *data );
 extern void server_init_process( struct thread_data *data );
 extern void server_init_process_done(void);
 extern void server_init_thread( struct thread_data *data );

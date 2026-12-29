@@ -1644,15 +1644,26 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
  */
 void abort_thread( int status )
 {
+    static int last_killed_code;
     struct thread_data *data = get_thread_data();
+    int exit_code;
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     /* counted when it was killed inside a unix call */
     if (data->aborted) end_killed_thread( data, status );
     /* also for the last thread: other processes may share the objects */
     msync_abort_thread( data );
+    /* a signal and a closed pipe have no exit code */
+    exit_code = status ? status : server_get_exit_code( data );
+    if (data->has_server_pipes) last_killed_code = exit_code;
     if (!is_macos_main_thread() && InterlockedDecrement( &nb_threads ) <= 0)
-        abort_process( status ? status : process_exit_code );  /* a signal has no exit code */
+    {
+        if (!status) status = process_exit_code;
+        if (!status) status = exit_code;
+        /* the server can't leave the code for a thread that was still starting */
+        if (!status && !data->has_server_pipes) status = last_killed_code;
+        abort_process( status );
+    }
     /* An uninterrupted section blocks the signal that kills the thread, but
      * the server also closes the pipes of a thread it kills, without waiting
      * for a request in flight, and the server call of the section then ends

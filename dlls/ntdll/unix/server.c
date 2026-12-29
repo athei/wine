@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #ifdef HAVE_LWP_H
 #include <lwp.h>
 #endif
@@ -439,6 +440,23 @@ void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigse
     if (mutex == &fd_cache_mutex) get_thread_data()->fd_cache_locked = FALSE;
     mutex_unlock( mutex );
     pthread_sigmask( SIG_SETMASK, sigset, NULL );
+}
+
+
+/***********************************************************************
+ *           server_get_exit_code
+ *
+ * Get the exit code that the server left for the current thread when it killed
+ * it, or 0. Nothing else reads the wait pipe of the thread any more.
+ */
+int server_get_exit_code( struct thread_data *data )
+{
+    struct pollfd pfd = { .fd = data->wait_fd[0], .events = POLLIN };
+    struct wake_up_reply reply;
+
+    while (poll( &pfd, 1, 0 ) == 1 && read( pfd.fd, &reply, sizeof(reply) ) == sizeof(reply))
+        if (!reply.cookie) return reply.signaled;
+    return 0;
 }
 
 
@@ -2070,6 +2088,7 @@ void server_init_process( struct thread_data *data )
     SERVER_END_REQ;
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
+    data->has_server_pipes = TRUE;
 
 #ifdef __APPLE__
     /* Before msync_init(): it waits for a mach message from the server, and
@@ -2166,7 +2185,7 @@ void server_init_thread( struct thread_data *data )
         req->reply_fd  = reply_pipe;
         req->wait_fd   = data->wait_fd[1];
         if (data->teb) req->entry = wine_server_client_ptr( data->start );
-        wine_server_call( req );
+        data->has_server_pipes = !wine_server_call( req );
         data->suspend = reply->suspend;
     }
     SERVER_END_REQ;

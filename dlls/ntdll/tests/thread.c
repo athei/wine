@@ -814,6 +814,12 @@ static void test_terminate_in_unix_call(void)
     HeapFree( GetProcessHeap(), 0, unix_started );
 }
 
+static DWORD WINAPI spin_proc( void *arg )
+{
+    for (;;) YieldProcessor();
+    return 0;
+}
+
 static LONG terminate_twice_ready;
 
 /* arg is the thread to end before the process, if any */
@@ -824,6 +830,38 @@ static DWORD WINAPI terminate_twice_proc( void *arg )
     if (arg) NtTerminateThread( arg, 0x41 );
     NtTerminateProcess( GetCurrentProcess(), 0x42 );
     return 0;
+}
+
+/* another process, or the job of the process, ends it */
+static void terminate_outside_subprocess( const char *mode, const char *exe )
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmdline[MAX_PATH + 50];
+    HANDLE thread, job;
+    BOOL ret;
+
+    /* a thread that is in no wait, the other thread is in one or in a server call */
+    thread = CreateThread( NULL, 0, spin_proc, NULL, 0, NULL );
+    if (!strcmp( mode, "job" ))
+    {
+        job = CreateJobObjectW( NULL, NULL );
+        ret = AssignProcessToJobObject( job, GetCurrentProcess() ) && TerminateJobObject( job, 0x42 );
+    }
+    else
+    {
+        sprintf( cmdline, "\"%s\" thread terminate_other %lu", exe, GetCurrentProcessId() );
+        ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    }
+    if (thread && ret) Sleep( 10000 );
+    NtTerminateProcess( GetCurrentProcess(), 1 );
+}
+
+static void terminate_other_subprocess( DWORD pid )
+{
+    HANDLE process = OpenProcess( PROCESS_TERMINATE, FALSE, pid );
+
+    TerminateProcess( process, 0x42 );
 }
 
 static void terminate_twice_subprocess( const char *mode )
@@ -839,7 +877,7 @@ static void terminate_twice_subprocess( const char *mode )
 
 /* The unix process has the exit code too when two threads end it, or each other, at the same moment, or
  * when one ends the thread that is ending the process. That is the exit code of the ended thread then, if
- * it still ends the process. */
+ * it still ends the process. The same goes for a process that is ended from outside. */
 static void test_terminate_twice( const char *mode )
 {
     char * (CDECL *pwine_get_unix_file_name)( const WCHAR * );
@@ -915,7 +953,15 @@ START_TEST(thread)
 #ifdef __aarch64__
     if (argc > 3 && !strcmp( argv[2], "terminate_twice" ))
     {
-        terminate_twice_subprocess( argv[3] );
+        if (!strcmp( argv[3], "other" ) || !strcmp( argv[3], "job" ))
+            terminate_outside_subprocess( argv[3], argv[0] );
+        else
+            terminate_twice_subprocess( argv[3] );
+        return;
+    }
+    if (argc > 3 && !strcmp( argv[2], "terminate_other" ))
+    {
+        terminate_other_subprocess( atoi( argv[3] ));
         return;
     }
 #endif
@@ -934,5 +980,7 @@ START_TEST(thread)
     test_terminate_twice( "process" );
     test_terminate_twice( "thread" );
     test_terminate_twice( "ender" );
+    test_terminate_twice( "other" );
+    test_terminate_twice( "job" );
 #endif
 }
