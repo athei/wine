@@ -4456,6 +4456,76 @@ static void test_thread_context(void)
 #undef COMPARE
 }
 
+#ifndef __arm64ec__
+static BYTE *guard_page;
+static volatile unsigned int guard_count, nested_count;
+
+static LONG CALLBACK guard_resume_handler( EXCEPTION_POINTERS *ptrs )
+{
+    EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
+    CONTEXT *ctx = ptrs->ContextRecord;
+
+    if (rec->ExceptionCode == 0xe0000437)
+    {
+        nested_count++;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (rec->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || rec->NumberParameters < 2 ||
+        rec->ExceptionInformation[1] != (ULONG_PTR)guard_page)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    guard_count++;
+    ok( ctx->R10 == 0x12345678, "Unexpected r10 %#I64x.\n", ctx->R10 );
+    ok( ctx->Xmm4.Low == 0x12345678, "Unexpected xmm4 %#I64x.\n", ctx->Xmm4.Low );
+    ok( ctx->EFlags & 1, "Carry lost on entry.\n" );
+    RaiseException( 0xe0000437, 0, 0, NULL );
+    ctx->R10 = 0x76543210;
+    ctx->Xmm4.Low = 0x43215678;
+    ctx->EFlags &= ~1;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void test_guard_resume(void)
+{
+    unsigned int reg, xmm, value;
+    unsigned char carry;
+    DWORD old;
+    void *handler;
+    BOOL ret;
+
+    guard_page = VirtualAlloc( NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+    ok( !!guard_page, "VirtualAlloc failed: %lu.\n", GetLastError() );
+    if (!guard_page) return;
+    *guard_page = 42;
+    handler = AddVectoredExceptionHandler( 1, guard_resume_handler );
+    ok( !!handler, "Failed to register handler.\n" );
+    if (!handler) goto done;
+    ret = VirtualProtect( guard_page, 4096, PAGE_READWRITE | PAGE_GUARD, &old );
+    ok( ret, "VirtualProtect failed: %lu.\n", GetLastError() );
+    if (ret)
+    {
+        guard_count = nested_count = 0;
+        /* The retried load must preserve the carry and register edits made by the handler. */
+        __asm__ volatile( "movl $0x12345678, %%r10d\n\t"
+                          "movd %%r10d, %%xmm4\n\t"
+                          "stc\n\t"
+                          "movzbl (%4), %2\n\t"
+                          "setc %3\n\t"
+                          "movl %%r10d, %0\n\t"
+                          "movd %%xmm4, %1"
+                          : "=r"(reg), "=r"(xmm), "=r"(value), "=q"(carry)
+                          : "r"(guard_page) : "r10", "xmm4", "cc", "memory" );
+        ok( guard_count == 1 && nested_count == 1, "Got %u guard and %u nested exceptions.\n",
+            guard_count, nested_count );
+        ok( reg == 0x76543210 && xmm == 0x43215678, "Got r10d %#x, xmm4 %#x.\n", reg, xmm );
+        ok( !carry && value == 42, "Got carry %u, value %u.\n", carry, value );
+    }
+    RemoveVectoredExceptionHandler( handler );
+done:
+    VirtualFree( guard_page, 0, MEM_RELEASE );
+}
+#endif
+
 static void test_continue(void)
 {
     struct context_pair {
@@ -13586,6 +13656,9 @@ START_TEST(exception)
     test_debug_service(1);
     test_simd_exceptions();
     test_continue();
+#ifndef __arm64ec__
+    test_guard_resume();
+#endif
     test___C_specific_handler();
     test_restore_context();
     test_prot_fault();
