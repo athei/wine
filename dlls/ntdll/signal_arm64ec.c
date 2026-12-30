@@ -57,6 +57,7 @@ static void     (WINAPI *pFlushInstructionCacheHeavy)(const void*,SIZE_T);
 static NTSTATUS (WINAPI *pNotifyMapViewOfSection)(void*,void*,void*,SIZE_T,ULONG,ULONG);
 static void     (WINAPI *pNotifyMemoryAlloc)(void*,SIZE_T,ULONG,ULONG,BOOL,NTSTATUS);
 static void     (WINAPI *pNotifyMemoryFree)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
+static BOOL     (WINAPI *p__wine_begin_data_protect)(void*,SIZE_T);
 static void     (WINAPI *pNotifyMemoryProtect)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
 static void     (WINAPI *pNotifyUnmapViewOfSection)(void*,BOOL,NTSTATUS);
 static NTSTATUS (WINAPI *pProcessInit)(void);
@@ -229,6 +230,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
     GET_PTR( NotifyMemoryAlloc );
     GET_PTR( NotifyMemoryFree );
     GET_PTR( NotifyMemoryProtect );
+    GET_PTR( __wine_begin_data_protect );
     GET_PTR( NotifyUnmapViewOfSection );
     GET_PTR( ProcessInit );
     GET_PTR( ProcessTerm );
@@ -598,7 +600,7 @@ DEFINE_SYSCALL(NtSetInformationObject, (HANDLE handle, OBJECT_INFORMATION_CLASS 
 DEFINE_SYSCALL(NtSetInformationProcess, (HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size))
 DEFINE_SYSCALL(NtSetInformationThread, (HANDLE handle, THREADINFOCLASS class, const void *data, ULONG length))
 DEFINE_SYSCALL(NtSetInformationToken, (HANDLE token, TOKEN_INFORMATION_CLASS class, void *info, ULONG length))
-DEFINE_SYSCALL(NtSetInformationVirtualMemory, (HANDLE process, VIRTUAL_MEMORY_INFORMATION_CLASS info_class, ULONG_PTR count, PMEMORY_RANGE_ENTRY addresses, PVOID ptr, ULONG size))
+DEFINE_WRAPPED_SYSCALL(NtSetInformationVirtualMemory, (HANDLE process, VIRTUAL_MEMORY_INFORMATION_CLASS info_class, ULONG_PTR count, PMEMORY_RANGE_ENTRY addresses, PVOID ptr, ULONG size))
 DEFINE_SYSCALL(NtSetIntervalProfile, (ULONG interval, KPROFILE_SOURCE source))
 DEFINE_SYSCALL(NtSetIoCompletion, (HANDLE handle, ULONG_PTR key, ULONG_PTR value, NTSTATUS status, SIZE_T count))
 DEFINE_SYSCALL(NtSetIoCompletionEx, (HANDLE completion_handle, HANDLE completion_reserve_handle, ULONG_PTR key, ULONG_PTR value, NTSTATUS status, SIZE_T count))
@@ -855,6 +857,13 @@ NTSTATUS SYSCALL_API NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID 
     return status;
 }
 
+NTSTATUS SYSCALL_API NtSetInformationVirtualMemory( HANDLE process, VIRTUAL_MEMORY_INFORMATION_CLASS cls,
+                                                   ULONG_PTR count, PMEMORY_RANGE_ENTRY ranges, void *ptr, ULONG size )
+{
+    if (cls == VmWineProtectData) return STATUS_INVALID_PARAMETER_2;
+    return syscall_NtSetInformationVirtualMemory( process, cls, count, ranges, ptr, size );
+}
+
 NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
                                              ULONG new_prot, ULONG *old_prot )
 {
@@ -871,6 +880,26 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
     size = *size_ptr;
     new_prot &= ~PAGE_WINE_TRAP_WRITES;  /* only for the emulator, which calls from the callback state */
 
+    /* A successful begin holds the emulator's thread creation lock until the
+     * post notification. Pair it even on errors and before retrying. */
+    if (process == NtCurrentProcess() && old_prot && pNotifyMemoryProtect && p__wine_begin_data_protect &&
+        (new_prot == PAGE_READONLY || new_prot == PAGE_READWRITE) && size && size <= 1024 * 1024 &&
+        !(((ULONG_PTR)addr | size) & 4095) && (ULONG_PTR)addr + size > (ULONG_PTR)addr &&
+        p__wine_begin_data_protect( addr, size ))
+    {
+        MEMORY_RANGE_ENTRY range = { addr, size };
+        ULONG prot = new_prot;
+
+        status = syscall_NtSetInformationVirtualMemory( process, VmWineProtectData, 1, &range, &prot, sizeof(prot) );
+        pNotifyMemoryProtect( addr, size, new_prot, TRUE, status );
+        if (status != STATUS_RETRY && status != STATUS_INVALID_PARAMETER_2 && status != STATUS_INVALID_INFO_CLASS)
+        {
+            if (!status) old = prot;
+            goto done;
+        }
+        /* An unsupported Unix half or an executable range needs the ordinary notifications. */
+    }
+
     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
                                                       addr, size, 2, new_prot, 0 );
     else if (pNotifyMemoryProtect) pNotifyMemoryProtect( addr, size, new_prot, FALSE, 0 );
@@ -881,6 +910,7 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
                                                       addr, size, 2, new_prot, status );
     else if (pNotifyMemoryProtect) pNotifyMemoryProtect( addr, size, new_prot, TRUE, status );
 
+done:
     leave_syscall_callback();
     /* the old protection is set on failure too */
     put = put_out_params( status ? NULL : addr_ptr, addr, status ? NULL : size_ptr, size, old_prot, old );
