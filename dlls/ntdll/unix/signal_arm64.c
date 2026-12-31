@@ -2136,6 +2136,13 @@ void syscall_dispatcher_return_slowpath(void)
  *
  * Build the same context as usr2_handler. Leave thread termination and
  * unusual stacks to the signal path, before touching the guest stack.
+ *
+ * The signals that suspend and kill the thread are put off, as that handler
+ * blocks them: a suspended thread shows its server either the frame of the
+ * system call, whose context can still change, or KiUserEmulationDispatcher
+ * with InSimulation set, where the emulator suspends it. The dispatcher reads
+ * the restore flags again after this function, so a kill that waits for them
+ * is seen.
  */
 void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
 {
@@ -2146,11 +2153,13 @@ void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
     os_set_custom_x18_abi_enabled( false );
     data = get_thread_data();
     teb = data->teb;
+    defer_signals( data );
     user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
     if (data->aborted || !is_emulated_code( frame->pc ) ||
         frame->sp < sizeof(CONTEXT) + 16 || (void *)user_context < teb->Tib.StackLimit ||
         (void *)frame->sp > teb->Tib.StackBase)
     {
+        allow_signals( data );
         return_with_signal( data );
     }
     teb->ChpeV2CpuAreaInfo->InSimulation = 1;
@@ -2160,6 +2169,7 @@ void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
     frame->pc = (ULONG_PTR)pKiUserEmulationDispatcher;
     frame->restore_flags = (frame->restore_flags & ~RESTORE_FLAGS_EMULATION) | CONTEXT_CONTROL | CONTEXT_INTEGER;
     syscall_frame_fixup_for_fastpath( frame );
+    allow_signals( data );
 }
 #endif
 
