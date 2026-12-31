@@ -1253,7 +1253,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
         TRACE( "returning to handler\n" );
         REGn_sig(0, context) = (ULONG_PTR)data->jmp_buf;
         REGn_sig(1, context) = 1;
-        PC_sig(context)      = (ULONG_PTR)longjmp;
+        PC_sig(context)      = (ULONG_PTR)_longjmp;
         data->jmp_buf = NULL;
         return TRUE;
     }
@@ -1694,7 +1694,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         int saved_errno = errno;
         jmp_buf jmp;
 
-        if (!setjmp( jmp ))
+        if (!_setjmp( jmp ))
         {
             data->abort_jmp = jmp;
             abort_thread( 0 );
@@ -1812,7 +1812,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         if (unix_call)
         {
             /* a thread killed while it is suspended here */
-            if (setjmp( jmp ))
+            if (_setjmp( jmp ))
             {
                 end_at_unix_call_return( data, saved_errno );
                 leave_handler( data, sigcontext );

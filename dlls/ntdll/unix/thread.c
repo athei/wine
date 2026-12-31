@@ -1679,7 +1679,7 @@ void abort_thread( int status )
     if (data->abort_jmp)
     {
         data->aborted = TRUE;
-        longjmp( data->abort_jmp, 1 );
+        _longjmp( data->abort_jmp, 1 );
     }
     end_killed_thread( data, status );
 }

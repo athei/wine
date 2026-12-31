@@ -350,6 +350,38 @@ static DWORD WINAPI exit_in_call_proc( void *arg )
     return 0;
 }
 
+static DWORD WINAPI compute_proc( void *arg )
+{
+    for (;;) InterlockedIncrement( (LONG *)arg );
+    return 0;
+}
+
+/* terminate threads inside a call, another thread can still be suspended */
+static void terminate_in_call(void)
+{
+    LONG started, computed = 0;
+    HANDLE other, thread;
+    CONTEXT context;
+    unsigned int i;
+
+    if (!(other = CreateThread( NULL, 0, compute_proc, &computed, 0, NULL ))) ExitProcess( 4 );
+    for (i = 0; i < 100; i++)
+    {
+        started = 0;
+        if (!(thread = CreateThread( NULL, 0, exit_in_call_proc, &started, 0, NULL ))) ExitProcess( 5 );
+        while (!InterlockedCompareExchange( &started, 0, 0 )) Sleep( 0 );
+        if (i % 2) Sleep( 1 );
+        TerminateThread( thread, 0 );
+        if (WaitForSingleObject( thread, 5000 )) ExitProcess( 6 );
+        CloseHandle( thread );
+
+        if (SuspendThread( other ) == ~0u) ExitProcess( 7 );
+        context.ContextFlags = CONTEXT_CONTROL;
+        if (!GetThreadContext( other, &context )) ExitProcess( 8 );
+        ResumeThread( other );
+    }
+}
+
 static void exit_in_call_subprocess( const char *mode, const char *name )
 {
     LONG started = 0;
@@ -359,6 +391,11 @@ static void exit_in_call_subprocess( const char *mode, const char *name )
     if (!(mapping = OpenFileMappingA( FILE_MAP_WRITE, FALSE, name ))) ExitProcess( 1 );
     if (!(exit_exceptions = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 ))) ExitProcess( 2 );
     AddVectoredExceptionHandler( TRUE, exit_exception_handler );
+    if (!strcmp( mode, "terminate_thread" ))
+    {
+        terminate_in_call();
+        TerminateProcess( GetCurrentProcess(), 0x55 );
+    }
     for (i = 0; i < 8; i++)
     {
         HANDLE thread = CreateThread( NULL, 0, exit_in_call_proc, &started, 0, NULL );
@@ -384,6 +421,7 @@ static void test_exit_in_call(void)
     {
         { "exit", 200 },
         { "terminate", 100 },
+        { "terminate_thread", 1 },
     };
     char cmdline[MAX_PATH + 64], name[64], **argv;
     unsigned int i, j, failed, excepted;
