@@ -3892,21 +3892,37 @@ static void CALLBACK count_io_cb(TP_CALLBACK_INSTANCE *instance, void *userdata,
     InterlockedIncrement(userdata);
 }
 
+static void CALLBACK semaphore_io_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, void *cvalue,
+                                     IO_STATUS_BLOCK *iosb, TP_IO *io)
+{
+    ReleaseSemaphore(userdata, 1, NULL);
+}
+
 /* I/O objects are freed, however the release and the completion of their operation follow each other. */
 static void test_released_io_memory(void)
 {
     enum { WAIT_AND_RELEASE, RELEASE_PENDING, RELEASE_COMPLETED, RELEASE_CANCELLED, MODE_COUNT };
     static const unsigned int warmup = 50, rounds = 400;
+    HANDLE server, client, sync_server, sync_client, semaphore;
+    OVERLAPPED ovl = {}, sync_ovl = {};
     unsigned int i, mode;
-    HANDLE server, client;
     SIZE_T before, after;
-    OVERLAPPED ovl = {};
     LONG calls, expected;
     char in[1], name[50];
+    TP_IO *io, *sync_io;
+    DWORD size, result;
     NTSTATUS status;
-    DWORD size;
-    TP_IO *io;
     BOOL ret;
+
+    sprintf(name, "\\\\.\\pipe\\wine_tp_memory_sync_%lu", GetCurrentProcessId());
+    sync_server = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 1024, 1024, 0, NULL);
+    ok(sync_server != INVALID_HANDLE_VALUE, "failed to create server pipe, error %lu\n", GetLastError());
+    sync_client = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+    ok(sync_client != INVALID_HANDLE_VALUE, "failed to create client pipe, error %lu\n", GetLastError());
+    semaphore = CreateSemaphoreW(NULL, 0, 1, NULL);
+    ok(semaphore != NULL, "failed to create semaphore\n");
+    status = pTpAllocIoCompletion(&sync_io, sync_server, semaphore_io_cb, semaphore, NULL);
+    ok(!status, "TpAllocIoCompletion failed with status %lx\n", status);
 
     sprintf(name, "\\\\.\\pipe\\wine_tp_memory_test_%lu", GetCurrentProcessId());
     ovl.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -3944,6 +3960,16 @@ static void test_released_io_memory(void)
             if (mode != RELEASE_PENDING) pTpReleaseIoCompletion(io);
             CloseHandle(server);
             CloseHandle(client);
+
+            /* The heap keeps some of the memory of objects that existed at the same time after they are
+             * freed. Wait until the pool has handled the completion, so that a slow pool gets no backlog. */
+            pTpStartAsyncIoOperation(sync_io);
+            ret = ReadFile(sync_server, in, sizeof(in), NULL, &sync_ovl);
+            ok(!ret && GetLastError() == ERROR_IO_PENDING, "got ret %d, error %lu\n", ret, GetLastError());
+            ret = WriteFile(sync_client, "", 1, &size, NULL);
+            ok(ret, "WriteFile failed, error %lu\n", GetLastError());
+            result = WaitForSingleObject(semaphore, 5000);
+            ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
         }
         Sleep(500);
         after = used_heap_size();
@@ -3954,6 +3980,11 @@ static void test_released_io_memory(void)
         trace("%Id bytes for %u objects\n", (SSIZE_T)(after - before), rounds);
         winetest_pop_context();
     }
+    pTpWaitForIoCompletion(sync_io, FALSE);
+    pTpReleaseIoCompletion(sync_io);
+    CloseHandle(sync_server);
+    CloseHandle(sync_client);
+    CloseHandle(semaphore);
     CloseHandle(ovl.hEvent);
 }
 
