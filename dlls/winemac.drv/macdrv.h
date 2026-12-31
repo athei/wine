@@ -282,6 +282,7 @@ struct macdrv_client_surface
     unsigned int            present_count;      /* number of presents, see macdrv_client_surface_present */
     bool                    presented;          /* has presented a frame */
     bool                    vulkan;             /* created for a VkSurfaceKHR, guarded by the window data lock */
+    bool                    opengl;             /* its last frame came with a client.context, guarded by the window data lock */
     bool                    remote;             /* metal_swapchain is of create_remote_swapchain */
     bool                    foreign;            /* hwnd is a window of another process */
     bool                    foreign_shown;      /* see show_foreign_client_view, guarded by the window data lock */
@@ -299,7 +300,7 @@ extern void release_win_data(struct macdrv_win_data *data);
 extern bool get_fullscreen_content_rect(const struct window_rects *rects, RECT *rect);
 extern void set_shape_pending(struct macdrv_win_data *data, bool pending);
 extern bool is_client_view_presenting(struct macdrv_win_data *data);
-extern bool has_vulkan_client_surface;
+extern bool has_win32u_client_surface;
 extern void flush_client_overlay(struct macdrv_win_data *data, const RECT *dirty);
 extern void init_win_context(void);
 extern WineWindow *macdrv_get_cocoa_window(HWND hwnd, bool require_on_screen);

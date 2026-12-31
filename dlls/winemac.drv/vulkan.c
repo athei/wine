@@ -46,7 +46,7 @@ static VkResult macdrv_vulkan_surface_create(struct client_surface *client, cons
     if ((data = get_win_data(client->hwnd)))
     {
         surface->presented = false;
-        surface->vulkan = has_vulkan_client_surface = true;
+        surface->vulkan = has_win32u_client_surface = true;
         release_win_data(data);
     }
 

@@ -228,8 +228,10 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
 
         /* The window may have been previously drawn with client_surface, for example, when the window
          * had been a target for a D3D swapchain. Hide the client_view so that it doesn't occlude the
-         * content in the window_surface. Keep it shown while DXMT, mtld3d or a Vulkan swapchain still
-         * present through it: only their next present shows it again, so the window would flash. */
+         * content in the window_surface. Keep it shown while DXMT, mtld3d, a Vulkan swapchain or a
+         * program's own OpenGL context still present through it: only their next present shows it again,
+         * so the window would flash. If the context goes away, win32u flushes again what stayed covered. */
+        if (data->client_view) InterlockedExchange(&data->client_surface->client.covered, TRUE);
         if (is_client_view_presenting(data))
             TRACE("keeping client view %p of %p shown\n", data->client_view, window_surface->hwnd);
         else if (data->client_view)

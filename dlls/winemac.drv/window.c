@@ -1375,8 +1375,9 @@ static void update_client_view_hidden(HWND hwnd, struct macdrv_client_surface *s
 /* client surfaces created through macdrv_functions, guarded by the window data lock */
 static unsigned int d3dmetal_surface_count;
 
-/* whether the process ever created a Vulkan surface, guarded by the window data lock */
-bool has_vulkan_client_surface;
+/* whether the process ever created a Vulkan surface or presented with an
+ * OpenGL context of its own, guarded by the window data lock */
+bool has_win32u_client_surface;
 
 struct d3dmetal_surface_list
 {
@@ -1562,7 +1563,7 @@ struct overlay_window
     RECT         view_rect;         /* frame of the client view, if the window has one */
     HRGN         region;            /* window region there, if the window has one */
     bool         client_view;
-    bool         presenting;        /* the client view shows frames of DXMT, mtld3d or Vulkan */
+    bool         presenting;        /* the client view shows frames of DXMT, mtld3d, Vulkan or the program's OpenGL */
 };
 
 struct overlay_window_list
@@ -1579,9 +1580,10 @@ static void collect_overlay_window(const void *key, const void *value, void *con
 
     window->chain[0] = data->hwnd;
     window->client_view = !!data->client_view;
-    /* the last frame of a Vulkan surface shows until a flush hides the view, also without a swapchain */
+    /* the last frame of Vulkan or OpenGL shows until a flush hides the view, also without a swapchain or context */
     window->presenting = is_d3dmetal_client_view_presenting(data) ||
-                         (data->client_view && data->client_surface->vulkan && data->client_surface->presented);
+                         (data->client_view && (data->client_surface->vulkan || data->client_surface->opengl) &&
+                          data->client_surface->presented);
     if (window->presenting) window->view_rect = data->client_surface->view_rect;
 }
 
@@ -1718,8 +1720,8 @@ static const struct window_order *use_window_order(struct window_order *order, H
  * children, and those of a window with WS_CLIPSIBLINGS leave out its
  * siblings above it, and so do those of its descendants, as the server
  * clips visible regions: not for windows with WS_EX_TRANSPARENT, and only
- * within window regions. Find those parts of the client views of DXMT,
- * mtld3d and Vulkan, less any client view above them, for the window surface
+ * within window regions. Find those parts of the client views of DXMT, mtld3d,
+ * Vulkan and OpenGL, less any client view above them, for the window surface
  * to show there above the client views. Do it for the toplevel of hwnd, which may
  * not have painted its new place yet if unpainted is set. The window data
  * lock must not be held.
@@ -1739,7 +1741,7 @@ static void update_client_overlay(HWND hwnd, bool unpainted)
     unsigned int chain_count = 0;
 
     pthread_mutex_lock(&win_data_mutex);
-    surfaces = d3dmetal_surface_count || has_vulkan_client_surface;
+    surfaces = d3dmetal_surface_count || has_win32u_client_surface;
     pthread_mutex_unlock(&win_data_mutex);
     if (!surfaces || !(toplevel = NtUserGetAncestor(hwnd, GA_ROOT))) return;
 
@@ -1962,7 +1964,7 @@ static void update_client_overlays(void)
     unsigned int i;
 
     pthread_mutex_lock(&win_data_mutex);
-    if ((d3dmetal_surface_count || has_vulkan_client_surface) && win_datas)
+    if ((d3dmetal_surface_count || has_win32u_client_surface) && win_datas)
         CFDictionaryApplyFunction(win_datas, collect_overlay_toplevel, &toplevels);
     pthread_mutex_unlock(&win_data_mutex);
 
@@ -2134,10 +2136,12 @@ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc
      * to size it. So every present but the first comes with a frame, and the
      * first one counts only if it had to show the view. DXMT marks its frames
      * through CLIENT_SURFACE_PRESENTED instead. A Vulkan surface counts from
-     * its first vkQueuePresentKHR on, also if that one failed. The window data
-     * lock guards present_count and presented. */
+     * its first vkQueuePresentKHR on, also if that one failed, and one of a
+     * program's own OpenGL context from its first swap on. The window data lock
+     * guards present_count and presented. */
+    if ((surface->opengl = !!client->context)) has_win32u_client_surface = true;
     shown = show_client_view(surface, data);
-    if (surface->present_count++ || shown || surface->vulkan) surface->presented = true;
+    if (surface->present_count++ || shown || surface->vulkan || surface->opengl) surface->presented = true;
     /* a view that starts to show frames goes into the client overlay */
     update = surface->presented && (shown || !presented);
     release_win_data(data);
@@ -4105,17 +4109,21 @@ static bool is_d3dmetal_client_view_presenting(struct macdrv_win_data *data)
  *              is_client_view_presenting
  *
  * Whether the window's client view shows frames that a window surface flush
- * must not hide: those of DXMT or mtld3d, or of a Vulkan surface that has
- * presented and still has a swapchain. There is no time limit, since a
- * program may present only when its picture changes. A window drawn through
- * UpdateLayeredWindow shows its bitmap instead of Vulkan's frames. The caller
- * holds the window data.
+ * must not hide: those of DXMT or mtld3d, of a Vulkan surface that has
+ * presented and still has a swapchain, or of an OpenGL context that still
+ * exists, also when it is current on no thread, since programs make it
+ * current only while they draw. win32u leaves out the contexts of wined3d and
+ * formats without a back buffer. There is no time limit, since a program may
+ * present only when its picture changes. A window drawn through
+ * UpdateLayeredWindow shows its bitmap instead of the frames of Vulkan and
+ * OpenGL. The caller holds the window data.
  */
 bool is_client_view_presenting(struct macdrv_win_data *data)
 {
     struct macdrv_client_surface *surface = data->client_surface;
 
-    if (data->client_view && surface->presented && surface->client.swapchains && !data->ulw_layered) return true;
+    if (data->client_view && surface->presented && !data->ulw_layered &&
+        (surface->client.swapchains || surface->client.context)) return true;
     return is_d3dmetal_client_view_presenting(data);
 }
 
