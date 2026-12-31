@@ -1406,12 +1406,17 @@ static inline BOOL stage_manager_enabled(void)
         if (self.floating && (active || topmost_float_inactive == TOPMOST_FLOAT_INACTIVE_ALL ||
                               (topmost_float_inactive == TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN && !fullscreen)))
             level = NSFloatingWindowLevel;
+        /* When the pointer, also a hidden one, rests at the side of the
+           screen, Stage Manager opens its strip of recent windows over an
+           active window at the normal level, but behind one above it. */
+        else if (active && fullscreen && stage_manager_enabled())
+            level = NSNormalWindowLevel + 1;
         else
             level = NSNormalWindowLevel;
 
-        /* A window covering a screen keeps its level: raised above the menu
-           bar, it breaks Mission Control on macOS 27.  The controller hides
-           the Dock and menu bar instead, as native games do. */
+        /* A window covering a screen is not raised above the menu bar, which
+           breaks Mission Control on macOS 27.  The controller hides the Dock
+           and menu bar instead, as native games do. */
         if (active && (fullscreen || [self screen]) &&
             [[WineApplicationController sharedController] areDisplaysCaptured])
         {
