@@ -3773,9 +3773,20 @@ static void test_map_into_busy_process(void)
     HANDLE mapping, process, thread;
     unsigned int i, done;
     NTSTATUS status;
+    DWORD ret;
 
     mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
     ok(mapping != 0, "CreateFileMapping failed\n");
+
+    /* the process maps views itself, for much longer */
+    process = create_target_process("map");
+    status = map_into_process(mapping, process, 3000, &done);
+    ok(!status, "got %#lx after %u calls\n", status, done);
+    ret = WaitForSingleObject(process, 0);
+    ok(ret == WAIT_TIMEOUT, "process has ended\n");
+    TerminateProcess(process, 0);
+    WaitForSingleObject(process, 5000);
+    CloseHandle(process);
 
     /* the process ends while it maps the view */
     for (i = 0; i < 10; i++)
@@ -3805,6 +3816,14 @@ START_TEST(virtual)
         if (!strcmp(argv[2], "sleep"))
         {
             Sleep(5000); /* spawned process runs for at most 5 seconds */
+            return;
+        }
+        if (!strcmp(argv[2], "map"))
+        {
+            HANDLE mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+            unsigned int done;
+
+            map_into_process(mapping, GetCurrentProcess(), 60000, &done);
             return;
         }
         return;

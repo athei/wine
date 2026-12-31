@@ -3752,19 +3752,25 @@ static void free_pe_mapping_info( struct pe_mapping_info *info )
 
 /***********************************************************************
  *             get_mapping_info
+ *
+ * Only a mapping of an image has a pe_mapping_info. The others must not use malloc():
+ * a system APC maps them in a signal handler, which may have interrupted malloc().
  */
 static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigned int *sec_flags,
                                       mem_size_t *full_size, struct pe_mapping_info **info_ret )
 {
-    struct pe_mapping_info *info;
-    SIZE_T total, size = 2048;
+    union
+    {
+        struct pe_mapping_info info;
+        char data[offsetof(struct pe_mapping_info, image) + 2048];
+    } buffer;
+    struct pe_mapping_info *info = &buffer.info;
+    SIZE_T total, size = sizeof(buffer) - offsetof(struct pe_mapping_info, image);
     unsigned int status;
 
     *info_ret = NULL;
     for (;;)
     {
-        if (!(info = malloc( offsetof(struct pe_mapping_info, image) + size ))) return STATUS_NO_MEMORY;
-
         SERVER_START_REQ( get_mapping_info )
         {
             req->handle = wine_server_obj_handle( handle );
@@ -3780,22 +3786,31 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
         }
         SERVER_END_REQ;
         if (!status && total <= size) break;
-        free_pe_mapping_info( info );
+        if (info->shared_file) NtClose( info->shared_file );
+        if (info != &buffer.info) free( info );
         if (status) return status;
         size = total;
+        if (!(info = malloc( offsetof(struct pe_mapping_info, image) + size ))) return STATUS_NO_MEMORY;
     }
 
-    if (total)
+    if (!total) return STATUS_SUCCESS;
+
+    if (info == &buffer.info)
     {
-        info->version_res     = info->data;
-        info->nt_name.Buffer  = (WCHAR *)(info->data + info->version_len);
-        info->exp_name.Buffer = info->data + info->version_len + info->nt_name.Length;
-        info->exp_name.Length = total - sizeof(info->image) - info->version_len - info->nt_name.Length;
-        info->exp_name.MaximumLength = info->exp_name.Length;
-        *info_ret = info;
+        size = offsetof(struct pe_mapping_info, image) + total;
+        if (!(info = malloc( max( size, sizeof(*info) ))))
+        {
+            if (buffer.info.shared_file) NtClose( buffer.info.shared_file );
+            return STATUS_NO_MEMORY;
+        }
+        memcpy( info, &buffer, size );
     }
-    else free_pe_mapping_info( info );
-
+    info->version_res     = info->data;
+    info->nt_name.Buffer  = (WCHAR *)(info->data + info->version_len);
+    info->exp_name.Buffer = info->data + info->version_len + info->nt_name.Length;
+    info->exp_name.Length = total - sizeof(info->image) - info->version_len - info->nt_name.Length;
+    info->exp_name.MaximumLength = info->exp_name.Length;
+    *info_ret = info;
     return STATUS_SUCCESS;
 }
 
