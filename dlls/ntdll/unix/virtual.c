@@ -5030,7 +5030,9 @@ static BOOL sleep_before( const LARGE_INTEGER *end )
  * starts no other change. A thread that is stuck keeps the process for a second.
  *
  * The counter also covers a thread that changes its own context, which takes no
- * time and no lock.
+ * time and no lock, and one that returns to emulated code. That one can fault on
+ * the stack of the program and then waits for virtual_mutex, which is held here.
+ * It changes no msync object, so don't wait for it.
  */
 void virtual_finish_msync_changes(void)
 {
@@ -5043,7 +5045,8 @@ void virtual_finish_msync_changes(void)
     LIST_FOR_EACH_ENTRY( data, &teb_list, struct thread_data, entry )
     {
         if (data == self) continue;
-        while (__atomic_load_n( &data->defer_signals, __ATOMIC_ACQUIRE ) && sleep_before( &end )) {}
+        while (__atomic_load_n( &data->defer_signals, __ATOMIC_ACQUIRE ) &&
+               !__atomic_load_n( &data->emulation_return, __ATOMIC_ACQUIRE ) && sleep_before( &end )) {}
     }
     pthread_mutex_unlock( &virtual_mutex );
 }

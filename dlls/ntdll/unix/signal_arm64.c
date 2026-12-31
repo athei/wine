@@ -2143,6 +2143,10 @@ void syscall_dispatcher_return_slowpath(void)
  * with InSimulation set, where the emulator suspends it. The dispatcher reads
  * the restore flags again after this function, so a kill that waits for them
  * is seen.
+ *
+ * Pages between the stack limits can still be inaccessible. A fault on them
+ * leaves this function through handle_syscall_fault(), and the dispatcher
+ * calls it again. Windows on ARM64 ends the process then.
  */
 void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
 {
@@ -2153,6 +2157,12 @@ void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
     os_set_custom_x18_abi_enabled( false );
     data = get_thread_data();
     teb = data->teb;
+    if (data->emulation_return)
+    {
+        ERR( "can't write the context for emulated code below %p\n", (void *)frame->sp );
+        allow_signals( data );
+        NtTerminateProcess( GetCurrentProcess(), STATUS_ACCESS_VIOLATION );
+    }
     defer_signals( data );
     user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
     if (data->aborted || !is_emulated_code( frame->pc ) ||
@@ -2162,9 +2172,13 @@ void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
         allow_signals( data );
         return_with_signal( data );
     }
-    teb->ChpeV2CpuAreaInfo->InSimulation = 1;
+    data->emulation_return = TRUE;
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
     user_context->ContextFlags = CONTEXT_FULL;
     NtGetContextThread( GetCurrentThread(), user_context );
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    data->emulation_return = FALSE;
+    teb->ChpeV2CpuAreaInfo->InSimulation = 1;
     frame->sp = (ULONG_PTR)user_context;
     frame->pc = (ULONG_PTR)pKiUserEmulationDispatcher;
     frame->restore_flags = (frame->restore_flags & ~RESTORE_FLAGS_EMULATION) | CONTEXT_CONTROL | CONTEXT_INTEGER;

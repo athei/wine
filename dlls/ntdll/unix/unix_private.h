@@ -147,6 +147,7 @@ struct thread_data
     BOOL         has_server_pipes;  /* the server has the pipes of the thread */
     enum killed_in killed_in;
     BOOL         async_io;          /* the thread has started asynchronous I/O */
+    BOOL         emulation_return;  /* the thread writes the context for KiUserEmulationDispatcher() */
     void        *stack;             /* stacks from NtCreateThreadEx(), the TEB can name others later */
     void        *wow_stack;
     struct list  killed_entry;      /* entry in killed_threads */
