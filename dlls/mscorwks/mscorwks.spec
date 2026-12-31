@@ -1,4 +1,4 @@
-@ stdcall LoadStringRC(long ptr long long) mscoree.LoadStringRC
+@ stdcall LoadStringRC(long ptr long long)
 @ stub ReOpenMetaDataWithMemory
 @ stub CorDllMainForThunk
 @ stub CreateActContextInternal
@@ -17,9 +17,9 @@
 @ stub CertTimestampAuthenticodeLicense
 @ stub CertVerifyAuthenticodeLicense
 @ stub ClearDownloadCache
-@ stdcall ClrCreateManagedInstance(wstr ptr ptr) mscoree.ClrCreateManagedInstance
-@ stdcall CoEEShutDownCOM() mscoree.CoEEShutDownCOM
-@ stdcall CoInitializeCor(long) mscoree.CoInitializeCor
+@ stdcall ClrCreateManagedInstance(wstr ptr ptr)
+@ stdcall CoEEShutDownCOM()
+@ stdcall CoInitializeCor(long)
 @ stub CoInitializeEE
 @ stub CoUninitializeCor
 @ stub CoUninitializeEE
@@ -37,15 +37,15 @@
 @ stub CreateHistoryReader
 @ stub CreateInstallReferenceEnum
 @ stub DeleteShadowCache
-@ stub DllCanUnloadNowInternal
-@ stub DllGetClassObjectInternal
+@ stdcall DllCanUnloadNowInternal()
+@ stdcall DllGetClassObjectInternal(ptr ptr ptr)
 @ stdcall DllRegisterServerInternal(ptr wstr)
 @ stdcall DllUnregisterServerInternal(ptr wstr)
 @ stub EEDllRegisterServer
 @ stub EEDllUnregisterServer
 @ stub GetAppIdAuthority
 @ stub GetAssemblyIdentityFromFile
-@ stdcall GetAssemblyMDImport(wstr ptr ptr) mscoree.GetAssemblyMDImport
+@ stdcall GetAssemblyMDImport(wstr ptr ptr)
 @ stub GetCLRIdentityManager
 @ stub GetCachePath
 @ stub GetHashFromAssemblyFile
@@ -71,7 +71,7 @@
 @ stub LegacyNGenCreateZapper
 @ stub LegacyNGenFreeZapper
 @ stub LegacyNGenTryEnumerateFusionCache
-@ stdcall LoadStringRCEx(long long ptr long long ptr) mscoree.LoadStringRCEx
+@ stdcall LoadStringRCEx(long long ptr long long ptr)
 @ stub LogHelp_LogAssert
 @ stub LogHelp_NoGuiOnAssert
 @ stub LogHelp_TerminateOnAssert
@@ -85,8 +85,8 @@
 @ stub PreBindAssemblyEx
 @ stub ReOpenMetaDataWithMemoryEx
 @ stub StrongNameCompareAssemblies
-@ stub StrongNameErrorInfo
-@ stub StrongNameFreeBuffer
+@ stdcall StrongNameErrorInfo()
+@ stdcall StrongNameFreeBuffer(ptr)
 @ stub StrongNameGetBlob
 @ stub StrongNameGetBlobFromImage
 @ stub StrongNameGetPublicKey
@@ -98,13 +98,13 @@
 @ stub StrongNameSignatureGeneration
 @ stub StrongNameSignatureGenerationEx
 @ stub StrongNameSignatureSize
-@ stdcall StrongNameSignatureVerification(wstr long ptr) mscoree.StrongNameSignatureVerification
-@ stdcall StrongNameSignatureVerificationEx(wstr long ptr) mscoree.StrongNameSignatureVerificationEx
+@ stdcall StrongNameSignatureVerification(wstr long ptr)
+@ stdcall StrongNameSignatureVerificationEx(wstr long ptr)
 @ stub StrongNameSignatureVerificationFromImage
-@ stdcall StrongNameTokenFromAssembly(wstr ptr ptr) mscoree.StrongNameTokenFromAssembly
+@ stdcall StrongNameTokenFromAssembly(wstr ptr ptr)
 @ stub StrongNameTokenFromAssemblyEx
 @ stub StrongNameTokenFromPublicKey
 @ stub TranslateSecurityAttributes
-@ stdcall _CorDllMain(long long ptr) mscoree._CorDllMain
-@ stdcall _CorExeMain2(ptr long ptr ptr ptr) mscoree._CorExeMain2
-@ stdcall _CorExeMain() mscoree._CorExeMain
+@ stdcall _CorDllMain(long long ptr)
+@ stdcall _CorExeMain2(ptr long ptr ptr ptr)
+@ stdcall _CorExeMain()
