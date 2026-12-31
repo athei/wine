@@ -199,7 +199,7 @@ static void *arm64ec_redirect_ptr( HMODULE module, void *ptr, const IMAGE_ARM64E
 }
 
 static void arm64x_check_call(void);
-static void init_fast_qpc(void);
+static void init_performance_counter(void);
 
 /*******************************************************************
  *         arm64ec_process_init
@@ -258,7 +258,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
         status = create_cross_process_work_list( info );
     }
     if (!status && pThreadInit) status = pThreadInit();
-    if (!status) init_fast_qpc();
+    if (!status) init_performance_counter();
     leave_syscall_callback();
     __os_arm64x_check_call = arm64x_check_call;
     __os_arm64x_check_icall = arm64x_check_call;
@@ -889,60 +889,82 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
     return status ? status : put;
 }
 
-/* Experimental Apple silicon path. Only use a counter already in Wine's
- * clock domain. Do not estimate an offset from the latency of a syscall. */
-static BOOL fast_qpc;
+/* The syscall returns macOS's continuous time. Where macOS takes it from a counter that
+ * goes on during sleep, it counts at 24 MHz, also where CNTVCT_EL0 runs faster. This
+ * rounds down to those ticks first, to agree with the syscall to within one unit of
+ * 100 ns: macOS may read another register for the same time. The whole seconds are
+ * converted apart, or the product would overflow. */
+#define TICKSPERSEC 10000000
+#define CLOCK_RATE  24000000
+#define COUNTER_TO_QPC(counter,rate) \
+    ((counter) / (rate) * TICKSPERSEC + \
+     (counter) % (rate) * CLOCK_RATE / (rate) * 5 / 12)
 
-static inline ULONGLONG read_qpc(void)
+C_ASSERT( COUNTER_TO_QPC( 5664220654249ull, 24000000 ) == 5664220654249ull * 5 / 12 );
+C_ASSERT( COUNTER_TO_QPC( 236009193927066ull, 1000000000 ) == 236009193927066ull * 3 / 125 * 5 / 12 );
+C_ASSERT( COUNTER_TO_QPC( 1000000041ull, 1000000000 ) == 10000000 );  /* before the clock's next tick */
+C_ASSERT( COUNTER_TO_QPC( ~0ull, 1000000000 ) == 184467440737095515ull );
+C_ASSERT( COUNTER_TO_QPC( ~0ull, 0xffffffffull ) == 42949672970000000ull );
+
+/* Two fields of the page that macOS maps into every process. The first is set at boot,
+ * and 0 where the continuous time isn't the counter plus the second, as in a virtual
+ * machine. The second is 0 until the Mac hibernates, when the counter stops and the
+ * continuous time doesn't. */
+static const volatile BYTE * const counter_is_continuous = (const BYTE *)0xfffffc091;
+static const volatile ULONGLONG * const counter_offset = (const ULONGLONG *)0xfffffc0a8;
+static ULONGLONG counter_rate;  /* 0 if only the syscall gives the performance counter */
+
+static inline ULONGLONG read_performance_counter( ULONGLONG rate )
 {
-    ULONGLONG ticks;
+    ULONGLONG counter;
 
-    __asm__ volatile( "isb\n\tmrs %0, cntvct_el0" : "=r"(ticks) :: "memory" );
-    return ticks / 100;
+    __asm__ volatile( "isb\n\tmrs %0, cntvct_el0" : "=r" (counter) :: "memory" );
+    return COUNTER_TO_QPC( counter, rate );
 }
 
-static void init_fast_qpc(void)
+static void init_performance_counter(void)
 {
-    UNICODE_STRING name = RTL_CONSTANT_STRING( L"MACH9_FAST_QPC" );
-    WCHAR buf[2];
-    UNICODE_STRING value = { 0, sizeof(buf), buf };
-    LARGE_INTEGER counter, frequency;
+    LARGE_INTEGER counter;
     ULONGLONG rate, before, after;
     unsigned int i;
 
-    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) ||
-        value.Length != sizeof(WCHAR) || buf[0] != '1') return;
-
-    __asm__ volatile( "mrs %0, cntfrq_el0" : "=r"(rate) );
-    if (rate != 1000000000) return;
-
-    for (i = 0; i < 16; ++i)
+    __asm__( "mrs %0, cntfrq_el0" : "=r" (rate) );
+    if (!rate || !*counter_is_continuous)
     {
-        before = read_qpc();
-        if (syscall_NtQueryPerformanceCounter( &counter, &frequency )) return;
-        after = read_qpc();
-        /* Wine first rounds to mach timebase units. Allow a single QPC tick
-         * at either boundary when comparing the two clock domains. */
-        if (frequency.QuadPart != 10000000 || counter.QuadPart + 1 < before || counter.QuadPart > after + 1)
-        {
-            TRACE( "Incompatible QPC clock %llu %lld %llu.\n", before, counter.QuadPart, after );
-            return;
-        }
+        TRACE( "using the syscall, the counter isn't the clock\n" );
+        return;
     }
-    fast_qpc = TRUE;
-    TRACE( "Using ARM64EC hardware performance counter.\n" );
+
+    /* a value between two reads that are far apart, on a busy CPU, proves little: try again */
+    for (i = 0; i < 16; i++)
+    {
+        before = read_performance_counter( rate );
+        if (syscall_NtQueryPerformanceCounter( &counter, NULL )) return;
+        after = read_performance_counter( rate );
+        if (counter.QuadPart < before || counter.QuadPart > after) break;
+        if (after - before > 100) continue;
+        TRACE( "reading the counter, rate %I64u\n", rate );
+        counter_rate = rate;
+        return;
+    }
+    TRACE( "using the syscall, counter %I64u-%I64u, clock %I64u\n", before, after, counter.QuadPart );
 }
 
 NTSTATUS SYSCALL_API NtQueryPerformanceCounter( LARGE_INTEGER *counter, LARGE_INTEGER *frequency )
 {
-    if (!fast_qpc || !counter) return syscall_NtQueryPerformanceCounter( counter, frequency );
+    ULONGLONG value, rate = counter_rate;
+
+    if (!rate || !counter) return syscall_NtQueryPerformanceCounter( counter, frequency );
+    value = read_performance_counter( rate );
+    /* read it after the counter, to not miss a hibernation before that */
+    if (*counter_offset) return syscall_NtQueryPerformanceCounter( counter, frequency );
 
     __TRY
     {
-        counter->QuadPart = read_qpc();
-        if (frequency) frequency->QuadPart = 10000000;
+        counter->QuadPart = value;
+        if (frequency) frequency->QuadPart = TICKSPERSEC;
     }
-    __EXCEPT_PAGE_FAULT
+    __EXCEPT_ALL
     {
         return GetExceptionCode();
     }
