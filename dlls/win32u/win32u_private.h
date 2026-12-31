@@ -362,6 +362,8 @@ extern HWND get_shell_window(void);
 extern HWND get_progman_window(void);
 extern HWND get_taskman_window(void);
 extern HWND get_client_surface_window( struct client_surface *surface );
+extern void set_client_surface_context( struct client_surface *surface, struct opengl_context *context );
+extern void release_client_surface_context( struct opengl_context *context );
 extern void invalidate_window_surface( HWND hwnd );
 extern BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space );
 extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );

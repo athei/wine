@@ -536,6 +536,8 @@ struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL ra
         client_surface_update_locked( surface ); /* refresh it before creating GL/VK drawable */
         list_remove( &surface->entry ); /* take over its reference */
         list_init( &surface->entry );
+        surface->context = NULL;
+        surface->covered = FALSE;
         break;
     }
     if (&surface->entry == &unused_surfaces) surface = NULL;
@@ -556,6 +558,46 @@ HWND get_client_surface_window( struct client_surface *surface )
     pthread_mutex_unlock( &surfaces_lock );
 
     return ret;
+}
+
+/* Note the OpenGL context that is about to present the surface, or NULL if
+ * the next flush of what GDI draws has to hide it. */
+void set_client_surface_context( struct client_surface *surface, struct opengl_context *context )
+{
+    if (!surface) return;
+    pthread_mutex_lock( &surfaces_lock );
+    InterlockedExchangePointer( (void **)&surface->context, context );
+    InterlockedExchange( &surface->covered, FALSE );
+    pthread_mutex_unlock( &surfaces_lock );
+}
+
+static BOOL forget_context( struct client_surface *surface, struct opengl_context *context )
+{
+    if (surface->context != context) return FALSE;
+    /* a flush sets covered before it looks at the context, so one of the two notices the other */
+    InterlockedExchangePointer( (void **)&surface->context, NULL );
+    return InterlockedExchange( &surface->covered, FALSE );
+}
+
+/* Take an OpenGL context that goes away out of the surfaces that it presented
+ * last. What GDI drew while their last frame covered it has to show now. */
+void release_client_surface_context( struct opengl_context *context )
+{
+    struct client_surface *surface;
+    HWND hwnd;
+
+    do
+    {
+        hwnd = 0;
+        pthread_mutex_lock( &surfaces_lock );
+        LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
+            if (forget_context( surface, context )) { hwnd = surface->hwnd; break; }
+        if (!hwnd) LIST_FOR_EACH_ENTRY( surface, &unused_surfaces, struct client_surface, entry )
+            if (forget_context( surface, context )) { hwnd = surface->hwnd; break; }
+        pthread_mutex_unlock( &surfaces_lock );
+
+        if (hwnd) invalidate_window_surface( hwnd );
+    } while (hwnd);
 }
 
 /*******************************************************************

@@ -2830,6 +2830,15 @@ void release_opengl_drawables( struct list *drawables )
     }
 }
 
+/* wined3d sets the format of its window DCs with wglSetPixelFormatWINE, until they are released. The
+ * format that a program sets with SetPixelFormat for a window of its process is kept in the window
+ * instead. GdiSetPixelFormat of gdi32 also stores one in the DC. A program that calls it, which is for
+ * OpenGL drivers, is treated as wined3d. */
+static BOOL is_wined3d_dc( HDC hdc )
+{
+    return get_dc_pixel_format( hdc ) > 0;
+}
+
 static BOOL win32u_wglSetPixelFormatWINE( HDC hdc, int format )
 {
     struct list *ptr, drawables = LIST_INIT( drawables );
@@ -3413,9 +3422,22 @@ static struct opengl_context *win32u_context_create( HDC hdc, struct opengl_cont
     return context;
 }
 
+/* Tell the driver whose frame it is about to present. It may keep the last frame of a context above
+ * what GDI draws until the context goes, but not in two cases:
+ *
+ * - Formats without a back buffer promise that GDI can draw over OpenGL.
+ * - wined3d keeps its context when a swapchain ends, and presents some frames with GDI.
+ */
+static void set_presenting_context( struct opengl_drawable *draw, HDC hdc, struct opengl_context *context )
+{
+    if (!draw->doublebuffer || is_wined3d_dc( hdc )) context = NULL;
+    set_client_surface_context( draw->client, context );
+}
+
 static BOOL win32u_context_destroy( struct opengl_context *context )
 {
     TRACE( "context %p\n", context );
+    release_client_surface_context( context );
     return driver_funcs->p_context_destroy( context );
 }
 
@@ -3447,6 +3469,8 @@ static BOOL win32u_context_flush( struct opengl_context *context, void (*flush)(
 
     if (flush) flush();
     if (flush == funcs->p_glFinish) flags |= GL_FLUSH_FINISHED;
+    if (flags & (GL_FLUSH_PRESENT | GL_FLUSH_FORCE_SWAP))
+        set_presenting_context( draw, NtCurrentTeb()->glReserved1[0], context );
     opengl_drawable_set_interval( draw, interval );
     opengl_drawable_resize( draw );
     opengl_drawable_flush( draw, flags );
@@ -3474,6 +3498,7 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
     if (context) opengl_drawable_add_ref( (draw = context->draw) );
     else if (!(draw = get_window_current_drawable( hwnd ))) return FALSE;
 
+    if (context) set_presenting_context( draw, hdc, context );
     opengl_drawable_set_interval( draw, interval );
     opengl_drawable_resize( draw );
     opengl_drawable_flush( draw, 0 );
@@ -3990,6 +4015,9 @@ void cleanup_opengl_thread(void)
         opengl_drawable_release( draw );
         set_window_opengl_drawable( read->hwnd, read, FALSE );
         opengl_drawable_release( read );
+
+        /* a program that ends its render thread rarely deletes the context, and is done with the window */
+        release_client_surface_context( context );
     }
 
     if (!(data = info->opengl_data)) return;

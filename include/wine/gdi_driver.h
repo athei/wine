@@ -255,6 +255,7 @@ W32KAPI D3DKMT_HANDLE d3dkmt_create_resource( int fd, struct fd_desc fd_desc, D3
 
 /* support for client surfaces */
 
+struct opengl_context;
 struct client_surface;
 struct client_surface_funcs
 {
@@ -285,6 +286,8 @@ struct client_surface
     RECT                               monitor_rect;   /* raw physical size and position in the toplevel ancestor, relative to its visible rect */
     BOOL                               raw;            /* use the raw physical position and size for the host client surface */
     LONG                               swapchains;     /* number of Vulkan swapchains of the surface */
+    struct opengl_context             *context;        /* OpenGL context whose last frame the driver may keep above what GDI draws, only to compare */
+    LONG                               covered;        /* the driver kept the surface above a window surface flush since then */
 };
 
 W32KAPI void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd, int format, BOOL raw );
