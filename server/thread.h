@@ -73,6 +73,7 @@ struct thread
     struct thread_wait    *wait;          /* current wait condition if sleeping */
     struct list            system_apc;    /* queue of system async procedure calls */
     struct list            user_apc;      /* queue of user async procedure calls */
+    struct list            running_apc;   /* system async procedure calls that the client is running */
     struct inflight_fd     inflight[MAX_INFLIGHT_FDS];  /* fds currently in flight */
     struct inflight_port   inflight_ports[MAX_INFLIGHT_PORTS];  /* mach ports currently in flight */
     unsigned int           error;         /* current error code */

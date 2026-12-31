@@ -89,6 +89,7 @@ struct thread_apc
     struct object      *owner;    /* object that queued this apc */
     struct reserve     *reserve;  /* reserve object associated with apc object */
     int                 executed; /* has it been executed by the client? */
+    unsigned int        status;   /* error if the thread ended while it executed it */
     union apc_call      call;     /* call arguments */
     union apc_result    result;   /* call results once executed */
 };
@@ -97,6 +98,7 @@ static void thread_apc_dump( struct object *obj, int verbose );
 static struct object *thread_apc_get_sync( struct object *obj );
 static void thread_apc_destroy( struct object *obj );
 static void clear_apc_queue( struct list *queue );
+static void fail_running_apcs( struct thread *thread );
 
 static const struct object_ops thread_apc_ops =
 {
@@ -419,6 +421,7 @@ static inline void init_thread_structure( struct thread *thread )
     list_init( &thread->mutex_list );
     list_init( &thread->system_apc );
     list_init( &thread->user_apc );
+    list_init( &thread->running_apc );
     list_init( &thread->kernel_object );
 
     for (i = 0; i < MAX_INFLIGHT_FDS; i++)
@@ -609,6 +612,7 @@ static void cleanup_thread( struct thread *thread )
     cleanup_thread_context( thread );
     clear_apc_queue( &thread->system_apc );
     clear_apc_queue( &thread->user_apc );
+    fail_running_apcs( thread );
     free( thread->req_data );
     free( thread->reply_data );
     if (thread->request_fd) release_object( thread->request_fd );
@@ -724,6 +728,7 @@ static struct thread_apc *create_apc( struct object *owner, const union apc_call
         apc->owner       = owner;
         apc->reserve     = NULL;
         apc->executed    = 0;
+        apc->status      = STATUS_SUCCESS;
         apc->result.type = APC_NONE;
         if (owner) grab_object( owner );
 
@@ -1565,6 +1570,31 @@ static struct thread_apc *thread_dequeue_apc( struct thread *thread, int system 
     return apc;
 }
 
+/* the client has run an APC */
+static void finish_running_apc( struct thread *thread, struct thread_apc *apc )
+{
+    struct thread_apc *running;
+
+    LIST_FOR_EACH_ENTRY( running, &thread->running_apc, struct thread_apc, entry )
+    {
+        if (running != apc) continue;
+        list_remove( &apc->entry );
+        release_object( apc );
+        return;
+    }
+}
+
+/* The thread has ended without a result for these APCs. It may have done all or a part of what they ask
+ * for, so the caller gets an error, and doesn't queue them again as it does with a cancelled APC. */
+static void fail_running_apcs( struct thread *thread )
+{
+    struct thread_apc *apc;
+
+    LIST_FOR_EACH_ENTRY( apc, &thread->running_apc, struct thread_apc, entry )
+        apc->status = thread->process->is_terminating ? STATUS_PROCESS_IS_TERMINATING : STATUS_THREAD_IS_TERMINATING;
+    clear_apc_queue( &thread->running_apc );
+}
+
 /* clear an APC queue, cancelling all the APCs on it */
 static void clear_apc_queue( struct list *queue )
 {
@@ -2178,6 +2208,7 @@ DECL_HANDLER(select)
             clear_error();  /* ignore errors from the above calls */
         }
         signal_sync( apc->sync );
+        finish_running_apc( current, apc );
         close_handle( current->process, req->prev_apc );
         release_object( apc );
     }
@@ -2204,13 +2235,15 @@ DECL_HANDLER(select)
         if ((reply->apc_handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 )))
         {
             set_reply_data( &apc->call, sizeof(apc->call) );
+            /* keep it until the result comes, the thread can end before */
+            list_add_tail( &current->running_apc, &apc->entry );
         }
         else
         {
             apc->executed = 1;
             signal_sync( apc->sync );
+            release_object( apc );
         }
-        release_object( apc );
     }
     else if (reply->signaled && get_reply_max_size() >= sizeof(union apc_call) + sizeof(struct context_data) &&
              current->context && current->suspend_cookie == req->cookie)
@@ -2371,8 +2404,9 @@ DECL_HANDLER(get_apc_result)
     if (!(apc = (struct thread_apc *)get_handle_obj( current->process, req->handle,
                                                      0, &thread_apc_ops ))) return;
 
-    if (apc->executed) reply->result = apc->result;
-    else set_error( STATUS_PENDING );
+    if (!apc->executed) set_error( STATUS_PENDING );
+    else if (apc->status) set_error( apc->status );
+    else reply->result = apc->result;
 
     /* close the handle directly to avoid an extra round-trip */
     close_handle( current->process, req->handle );

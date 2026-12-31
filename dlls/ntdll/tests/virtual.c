@@ -3740,6 +3740,58 @@ static void test_exec_memory_writes(void)
     RtlRemoveVectoredExceptionHandler( handler );
 }
 
+static DWORD WINAPI terminate_process_thread(void *arg)
+{
+    HANDLE process = arg;
+
+    Sleep(20);
+    TerminateProcess(process, 0);
+    return 0;
+}
+
+/* Map into a process while it does something else, until it ends or for a time in ms. A call that gets
+ * no answer blocks for good, the time limit of the test runner has to end the test then. */
+static NTSTATUS map_into_process(HANDLE mapping, HANDLE process, DWORD time, unsigned int *done)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    DWORD start = GetTickCount();
+
+    for (*done = 0; !status && GetTickCount() - start < time; ++*done)
+    {
+        LARGE_INTEGER offset = {{0}};
+        SIZE_T size = 0;
+        void *ptr = NULL;
+
+        status = NtMapViewOfSection(mapping, process, &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READWRITE);
+        if (!status) status = NtUnmapViewOfSection(process, ptr);
+    }
+    return status;
+}
+
+static void test_map_into_busy_process(void)
+{
+    HANDLE mapping, process, thread;
+    unsigned int i, done;
+    NTSTATUS status;
+
+    mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+    ok(mapping != 0, "CreateFileMapping failed\n");
+
+    /* the process ends while it maps the view */
+    for (i = 0; i < 10; i++)
+    {
+        process = create_target_process("sleep");
+        thread = CreateThread(NULL, 0, terminate_process_thread, process, 0, NULL);
+        status = map_into_process(mapping, process, 10000, &done);
+        ok(status == STATUS_PROCESS_IS_TERMINATING, "%u: got %#lx after %u calls\n", i, status, done);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        CloseHandle(process);
+    }
+
+    CloseHandle(mapping);
+}
+
 START_TEST(virtual)
 {
     HMODULE mod;
@@ -3800,6 +3852,7 @@ START_TEST(virtual)
     test_RtlCreateUserStack();
     test_NtMapViewOfSection();
     test_NtMapViewOfSectionEx();
+    test_map_into_busy_process();
     test_prefetch();
     test_user_shared_data();
     test_syscalls();
