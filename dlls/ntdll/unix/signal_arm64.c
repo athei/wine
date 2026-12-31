@@ -2100,16 +2100,12 @@ void signal_init_process( TEB *teb )
 
 
 /***********************************************************************
- *           syscall_dispatcher_return_slowpath
+ *           return_with_signal
+ *
+ * Leave the return of a system call to usr2_handler(). The x18 ABI is off.
  */
-void syscall_dispatcher_return_slowpath(void)
+static void DECLSPEC_NORETURN return_with_signal( struct thread_data *data )
 {
-    struct thread_data *data;
-
-#ifdef __APPLE__
-    os_set_custom_x18_abi_enabled( false );
-#endif
-    data = get_thread_data();
     /* the return of the unix call the thread was killed in */
     if (data->aborted)
     {
@@ -2123,6 +2119,17 @@ void syscall_dispatcher_return_slowpath(void)
     abort_thread( 0 );
 }
 
+/***********************************************************************
+ *           syscall_dispatcher_return_slowpath
+ */
+void syscall_dispatcher_return_slowpath(void)
+{
+#ifdef __APPLE__
+    os_set_custom_x18_abi_enabled( false );
+#endif
+    return_with_signal( get_thread_data() );
+}
+
 #ifdef __APPLE__
 /***********************************************************************
  *           syscall_dispatcher_return_emulation
@@ -2132,16 +2139,19 @@ void syscall_dispatcher_return_slowpath(void)
  */
 void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
 {
-    struct thread_data *data = get_thread_data();
-    TEB *teb = data->teb;
-    CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
+    CONTEXT *user_context;
+    struct thread_data *data;
+    TEB *teb;
 
+    os_set_custom_x18_abi_enabled( false );
+    data = get_thread_data();
+    teb = data->teb;
+    user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
     if (data->aborted || !is_emulated_code( frame->pc ) ||
         frame->sp < sizeof(CONTEXT) + 16 || (void *)user_context < teb->Tib.StackLimit ||
         (void *)frame->sp > teb->Tib.StackBase)
     {
-        syscall_dispatcher_return_slowpath();
-        return;
+        return_with_signal( data );
     }
     teb->ChpeV2CpuAreaInfo->InSimulation = 1;
     user_context->ContextFlags = CONTEXT_FULL;
@@ -2366,9 +2376,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
 #ifdef __APPLE__
-                   "mov x0, sp\n\t"
-                   "bl " __ASM_NAME("syscall_dispatcher_return_emulation") "\n\t"
-                   "ldr w16, [sp, #0x10c]\n"   /* frame->restore_flags */
+                   "b " __ASM_LOCAL_LABEL("return_emulation") "\n"
 #else
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
 #endif
@@ -2421,6 +2429,14 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mov sp, x17\n\t"
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_user_stack") ":\n\t"
                    "ret x16\n"
+
+#ifdef __APPLE__
+                   __ASM_LOCAL_LABEL("return_emulation") ":\n\t"
+                   "mov x0, sp\n\t"
+                   "bl " __ASM_NAME("syscall_dispatcher_return_emulation") "\n\t"
+                   /* turns the x18 ABI back on and reads the new flags */
+                   "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n"
+#endif
 
                    __ASM_LOCAL_LABEL("trace_syscall") ":\n\t"
                    "stp x0, x1, [sp, #-0x40]!\n\t"
