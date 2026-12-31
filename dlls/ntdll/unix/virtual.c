@@ -6162,11 +6162,12 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
  * Whether the emulator may have compiled code from the pages of a range, which has to be in one view.
  * virtual_mutex must be held by caller.
  *
- * Only pages that are executable and not writable count. Of a writable page, the emulator either traps
- * the writes, which leaves it like that, or checks the code before each run. FEX does neither once it has
- * given up its traps for Mono, and a call on such pages is missed here.
+ * Pages that are executable and not writable count. Of a writable page, the emulator either traps the
+ * writes, which leaves it like that, or checks the code before each run, so it counts only if writable is
+ * set. FEX does neither once it has given up its traps for Mono, and a call on such pages is missed here
+ * then.
  */
-static BOOL may_have_emulator_code( char *page, char *end )
+static BOOL may_have_emulator_code( char *page, char *end, BOOL writable )
 {
     SIZE_T count;
     BYTE vprot;
@@ -6176,7 +6177,8 @@ static BOOL may_have_emulator_code( char *page, char *end )
     {
         count = get_vprot_range_size( page, end - page, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE |
                                       VPROT_WRITECOPY | VPROT_EXEC, &vprot );
-        if (!(vprot & VPROT_COMMITTED) || (vprot & (VPROT_WRITE | VPROT_WRITECOPY))) continue;
+        if (!(vprot & VPROT_COMMITTED)) continue;
+        if (!writable && (vprot & (VPROT_WRITE | VPROT_WRITECOPY))) continue;
         if ((vprot & VPROT_EXEC) || ((vprot & VPROT_READ) && needs_force_exec( page ))) return TRUE;
     }
     return FALSE;
@@ -6190,12 +6192,15 @@ static BOOL may_have_emulator_code( char *page, char *end )
  * virtual_leave_foreign_call(). A native process doesn't tell the emulator of this one what it does to
  * the pages, so the emulator has to get that from here if it may have compiled code from them. Returns
  * the size of the range then, 0 if there is nothing to tell. self is set when this process has made the
- * call itself, and has told its emulator.
+ * call itself, and has told its emulator. protect is the protection the call gives the pages, 0 if it
+ * frees them.
  */
-SIZE_T virtual_enter_foreign_call( void *addr, SIZE_T size, BOOL self, sigset_t *sigset )
+SIZE_T virtual_enter_foreign_call( void *addr, SIZE_T size, ULONG protect, BOOL self, sigset_t *sigset )
 {
+    static const ULONG exec_write = PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     char *end, *base = ROUND_ADDR( addr, page_mask );
     struct file_view *view;
+    BOOL writable;
 
     server_enter_uninterrupted_section( &virtual_mutex, sigset );
 
@@ -6203,7 +6208,10 @@ SIZE_T virtual_enter_foreign_call( void *addr, SIZE_T size, BOOL self, sigset_t 
     end = (char *)view->base + view->size;
     if (size) size = ROUND_SIZE( addr, size, page_mask );
     if (size && size < end - base) end = base + size;
-    return may_have_emulator_code( base, end ) ? end - base : 0;
+    /* The emulator makes a page that it knows as writable writable again when a store faults on it, so it
+     * has to hear when the page no longer is. */
+    writable = protect && (!(protect & exec_write) || (protect & PAGE_GUARD));
+    return may_have_emulator_code( base, end, writable ) ? end - base : 0;
 }
 
 
@@ -7585,7 +7593,7 @@ static void remember_unmapped_code( struct file_view *view )
 {
     char *base = view->base;
 
-    if (!may_have_emulator_code( base, base + view->size )) return;
+    if (!may_have_emulator_code( base, base + view->size, FALSE )) return;
     queue_unmapped_code( unmapped_code, unmapped_code_size );
     unmapped_code = base;
     unmapped_code_size = view->size;

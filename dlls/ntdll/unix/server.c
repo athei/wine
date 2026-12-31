@@ -549,7 +549,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         if ((ULONG_PTR)addr == call->virtual_alloc.addr && size == call->virtual_alloc.size &&
             bits == call->virtual_alloc.zero_bits)
         {
-            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
+            code_size = virtual_enter_foreign_call( addr, size, call->virtual_alloc.prot, self, &sigset );
             result->virtual_alloc.status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, bits, &size,
                                                                     call->virtual_alloc.op_type,
                                                                     call->virtual_alloc.prot );
@@ -602,7 +602,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             ext[count].ULong64 = call->virtual_alloc_ex.attributes;
             count++;
         }
-        code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
+        code_size = virtual_enter_foreign_call( addr, size, call->virtual_alloc_ex.prot, self, &sigset );
         result->virtual_alloc_ex.status = NtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr, &size,
                                                                      call->virtual_alloc_ex.op_type,
                                                                      call->virtual_alloc_ex.prot,
@@ -620,7 +620,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         size = call->virtual_free.size;
         if ((ULONG_PTR)addr == call->virtual_free.addr && size == call->virtual_free.size)
         {
-            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
+            code_size = virtual_enter_foreign_call( addr, size, 0, self, &sigset );
             result->virtual_free.status = NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size,
                                                                call->virtual_free.op_type );
             if (result->virtual_free.status) code_size = 0;
@@ -663,7 +663,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             static const ULONG write_process_flags = PAGE_TARGETS_NO_UPDATE | PAGE_ENCLAVE_NO_CHANGE;
             ULONG prot;
 
-            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
+            code_size = virtual_enter_foreign_call( addr, size, call->virtual_protect.prot, self, &sigset );
             result->virtual_protect.status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size,
                                                                      call->virtual_protect.prot, &prot );
             if (result->virtual_protect.status ||
