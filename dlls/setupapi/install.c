@@ -23,6 +23,8 @@
 
 #define COBJMACROS
 
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winreg.h"
@@ -39,6 +41,7 @@
 #include "setupapi.h"
 #include "setupapi_private.h"
 #include "wine/debug.h"
+#include "wine/exception.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(setupapi);
 
@@ -546,6 +549,41 @@ static BOOL registry_callback( HINF hinf, PCWSTR field, void *arg )
 }
 
 
+static LONG CALLBACK registration_exception_filter( EXCEPTION_POINTERS *ptrs, void *path )
+{
+    const EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
+
+    ERR( "%s crashed in its registration, code %#lx at %p\n",
+         debugstr_w(path), rec->ExceptionCode, rec->ExceptionAddress );
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+/***********************************************************************
+ *            call_entry_point
+ *
+ * Call DllRegisterServer, DllUnregisterServer or DllInstall. Like Windows, return STATUS_UNWIND if it
+ * crashes, for any exception. The dlls after it are still registered then, and a prefix update doesn't
+ * wait for someone to close a crash dialog.
+ */
+static HRESULT call_entry_point( const WCHAR *path, void *func, INT flag, BOOL install, const WCHAR *args )
+{
+    HRESULT res;
+
+    __TRY
+    {
+        if (flag == FLG_REGSVR_DLLINSTALL)
+            res = ((HRESULT (WINAPI *)(BOOL,const WCHAR *))func)( install, args );
+        else
+            res = ((HRESULT (WINAPI *)(void))func)();
+    }
+    __EXCEPT_CTX( registration_exception_filter, (void *)path )
+    {
+        res = STATUS_UNWIND;
+    }
+    __ENDTRY
+    return res;
+}
+
 /***********************************************************************
  *            do_register_dll
  *
@@ -629,7 +667,7 @@ static BOOL do_register_dll( struct register_dll_info *info, const WCHAR *path,
     if (flags & FLG_REGSVR_DLLREGISTER)
     {
         const char *entry_point = info->unregister ? "DllUnregisterServer" : "DllRegisterServer";
-        HRESULT (WINAPI *func)(void) = (void *)GetProcAddress( module, entry_point );
+        void *func = GetProcAddress( module, entry_point );
 
         if (!func)
         {
@@ -639,7 +677,7 @@ static BOOL do_register_dll( struct register_dll_info *info, const WCHAR *path,
         }
 
         TRACE( "calling %s in %s\n", entry_point, debugstr_w(path) );
-        res = func();
+        res = call_entry_point( path, func, FLG_REGSVR_DLLREGISTER, !info->unregister, NULL );
 
         if (FAILED(res))
         {
@@ -652,7 +690,7 @@ static BOOL do_register_dll( struct register_dll_info *info, const WCHAR *path,
 
     if (flags & FLG_REGSVR_DLLINSTALL)
     {
-        HRESULT (WINAPI *func)(BOOL,LPCWSTR) = (void *)GetProcAddress( module, "DllInstall" );
+        void *func = GetProcAddress( module, "DllInstall" );
 
         if (!func)
         {
@@ -663,7 +701,7 @@ static BOOL do_register_dll( struct register_dll_info *info, const WCHAR *path,
 
         TRACE( "calling DllInstall(%d,%s) in %s\n",
                !info->unregister, debugstr_w(args), debugstr_w(path) );
-        res = func( !info->unregister, args );
+        res = call_entry_point( path, func, FLG_REGSVR_DLLINSTALL, !info->unregister, args );
 
         if (FAILED(res))
         {

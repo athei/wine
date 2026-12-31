@@ -2230,6 +2230,94 @@ static void test_start_copy(void)
     delete_file("dst/");
 }
 
+static const struct
+{
+    const char *result;
+    DWORD failure_code, error;
+}
+registrations[] =
+{
+    /* STATUS_UNWIND, whatever the exception was */
+    {"crash", SPREG_REGSVR, 0xc0000027},
+    {"crash", SPREG_DLLINSTALL, 0xc0000027},
+    {"fail", SPREG_REGSVR, 0x80041234},
+    {"fail", SPREG_DLLINSTALL, 0x80041234},
+    {"", SPREG_SUCCESS, 0},
+};
+static unsigned int registration_count;
+
+static UINT WINAPI registration_cb(void *context, UINT message, UINT_PTR param1, UINT_PTR param2)
+{
+    const SP_REGISTER_CONTROL_STATUSA *status = (const SP_REGISTER_CONTROL_STATUSA *)param1;
+
+    switch (message)
+    {
+    case SPFILENOTIFY_STARTREGISTRATION:
+        if (registration_count < ARRAY_SIZE(registrations))
+            SetEnvironmentVariableA("winetest_selfreg", registrations[registration_count].result);
+        return FILEOP_DOIT;
+
+    case SPFILENOTIFY_ENDREGISTRATION:
+        if (registration_count < ARRAY_SIZE(registrations))
+        {
+            winetest_push_context("%u", registration_count);
+            ok(status->FailureCode == registrations[registration_count].failure_code,
+                    "Got failure code %#lx.\n", status->FailureCode);
+            ok(status->Win32Error == registrations[registration_count].error,
+                    "Got error %#lx.\n", status->Win32Error);
+            winetest_pop_context();
+        }
+        ++registration_count;
+        return FILEOP_DOIT;
+    }
+
+    return SetupDefaultQueueCallbackA(context, message, param1, param2);
+}
+
+/* a dll that crashes or fails doesn't keep the next one from being registered */
+static void test_register_dlls_failure(void)
+{
+    static const char inf_data[] = "[Version]\n"
+            "Signature=\"$Chicago$\"\n"
+            "[DefaultInstall]\n"
+            "RegisterDlls=register_section\n"
+            "[register_section]\n"
+            "40000,,winetest_selfreg.dll,1\n"
+            "40000,,winetest_selfreg.dll,2\n"
+            "40000,,winetest_selfreg.dll,1\n"
+            "40000,,winetest_selfreg.dll,2\n"
+            "40000,,winetest_selfreg.dll,1\n";
+
+    void *context = SetupInitDefaultQueueCallbackEx(NULL, INVALID_HANDLE_VALUE, 0, 0, 0);
+    char path[MAX_PATH];
+    HINF hinf;
+    BOOL ret;
+
+    create_inf_file("test.inf", inf_data);
+    sprintf(path, "%s\\test.inf", CURR_DIR);
+    hinf = SetupOpenInfFileA(path, NULL, INF_STYLE_WIN4, NULL);
+    ok(hinf != INVALID_HANDLE_VALUE, "Failed to open INF file, error %#lx.\n", GetLastError());
+
+    load_resource("selfreg.dll", "winetest_selfreg.dll");
+    ret = SetupSetDirectoryIdA(hinf, 40000, CURR_DIR);
+    ok(ret, "Failed to set directory ID, error %lu.\n", GetLastError());
+
+    registration_count = 0;
+    ret = SetupInstallFromInfSectionA(NULL, hinf, "DefaultInstall",
+            SPINST_REGSVR | SPINST_REGISTERCALLBACKAWARE, NULL, "C:\\", 0, registration_cb, context, NULL, NULL);
+    ok(ret, "Failed to install, error %#lx.\n", GetLastError());
+    ok(registration_count == ARRAY_SIZE(registrations), "Got %u registrations.\n", registration_count);
+
+    SetEnvironmentVariableA("winetest_selfreg", NULL);
+    RegDeleteKeyA(HKEY_CURRENT_USER, "winetest_setupapi_selfreg");
+    SetupTermDefaultQueueCallback(context);
+    SetupCloseInfFile(hinf);
+    ret = DeleteFileA("test.inf");
+    ok(ret, "Failed to delete INF file, error %lu.\n", GetLastError());
+    ret = DeleteFileA("winetest_selfreg.dll");
+    ok(ret, "Failed to delete test DLL, error %lu.\n", GetLastError());
+}
+
 static void test_register_dlls(void)
 {
     static const char inf_data[] = "[Version]\n"
@@ -2798,6 +2886,7 @@ START_TEST(install)
     test_install_file();
     test_start_copy();
     test_register_dlls();
+    test_register_dlls_failure();
     test_rename();
     test_append_reg();
     test_include();

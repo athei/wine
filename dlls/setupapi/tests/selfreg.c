@@ -25,10 +25,29 @@
 #define COBJMACROS
 #include "msxml.h"
 
+/* crash or fail when the test asks for it */
+static HRESULT get_result(void)
+{
+    char result[10] = "";
+
+    GetEnvironmentVariableA("winetest_selfreg", result, sizeof(result));
+    if (!strcmp(result, "crash")) RaiseException(0xdeadbeef, EXCEPTION_NONCONTINUABLE, 0, NULL);
+    if (!strcmp(result, "fail")) return 0x80041234;
+    return S_OK;
+}
+
+HRESULT WINAPI DllInstall(BOOL install, const WCHAR *args)
+{
+    return get_result();
+}
+
 HRESULT WINAPI DllRegisterServer(void)
 {
     IUnknown *unk;
+    HRESULT hr;
     HKEY key;
+
+    if (FAILED(hr = get_result())) return hr;
 
     if (CoCreateInstance(&CLSID_XMLDocument, NULL, CLSCTX_INPROC_SERVER,
             &IID_IUnknown, (void **)&unk) == S_OK)
