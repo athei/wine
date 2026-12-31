@@ -25,7 +25,7 @@
 @ stub CoUninitializeEE
 @ stub CompareAssemblyIdentity
 @ stub CopyPDBs
-@ stdcall CorExitProcess(long) mscoree.CorExitProcess
+@ stdcall CorExitProcess(long)
 @ stub CorLaunchApplication
 @ stub CorMarkThreadInThreadPool
 @ stub CreateActContext
@@ -39,8 +39,8 @@
 @ stub DeleteShadowCache
 @ stub DllCanUnloadNowInternal
 @ stub DllGetClassObjectInternal
-@ stub DllRegisterServerInternal
-@ stub DllUnregisterServerInternal
+@ stdcall DllRegisterServerInternal(ptr wstr)
+@ stdcall DllUnregisterServerInternal(ptr wstr)
 @ stub EEDllRegisterServer
 @ stub EEDllUnregisterServer
 @ stub GetAppIdAuthority
