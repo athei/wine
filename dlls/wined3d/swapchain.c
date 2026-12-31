@@ -199,6 +199,15 @@ void * CDECL wined3d_swapchain_get_parent(const struct wined3d_swapchain *swapch
     return swapchain->parent;
 }
 
+static void wined3d_swapchain_acquire_dc(struct wined3d_swapchain *swapchain)
+{
+    static LONG serial;
+
+    if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE)))
+        WARN("Failed to retrieve device context, trying swapchain backup.\n");
+    swapchain->dc_serial = InterlockedIncrement(&serial);
+}
+
 void CDECL wined3d_swapchain_set_window(struct wined3d_swapchain *swapchain, HWND window)
 {
     if (!window)
@@ -215,9 +224,7 @@ void CDECL wined3d_swapchain_set_window(struct wined3d_swapchain *swapchain, HWN
         wined3d_release_dc(swapchain->win_handle, swapchain->dc);
 
     swapchain->win_handle = window;
-
-    if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE)))
-        WARN("Failed to retrieve device context, trying swapchain backup.\n");
+    wined3d_swapchain_acquire_dc(swapchain);
 }
 
 HRESULT CDECL wined3d_swapchain_present(struct wined3d_swapchain *swapchain,
@@ -1788,8 +1795,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
     else
         swapchain->max_frame_latency = device->max_frame_latency;
 
-    if (!(swapchain->dc = GetDCEx(swapchain->win_handle, 0, DCX_USESTYLE | DCX_CACHE)))
-        WARN("Failed to retrieve device context, trying swapchain backup.\n");
+    wined3d_swapchain_acquire_dc(swapchain);
 
     if (!swapchain->state.desc.windowed)
     {

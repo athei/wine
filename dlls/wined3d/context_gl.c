@@ -1177,7 +1177,11 @@ static BOOL wined3d_context_gl_set_pixel_format(struct wined3d_context_gl *conte
         return FALSE;
 
     current = gl_info->gl_ops.wgl.p_wglGetPixelFormat(dc);
-    if ((current == format) || (!current && context_gl->internal_format_set))
+    if ((!current || current == format) && context_gl->internal_format_set)
+        goto success;
+    /* When the application chose the same format, still tell win32u that this
+     * is a DC of wined3d. */
+    if (current == format && (private || !gl_info->supported[WGL_WINE_PIXEL_FORMAT_PASSTHROUGH]))
         goto success;
 
     /* By default WGL doesn't allow pixel format adjustments but we need it
@@ -1296,8 +1300,11 @@ static void wined3d_context_gl_update_window(struct wined3d_context_gl *context_
     if (!context_gl->c.swapchain)
         return;
 
+    /* A DC that was released and retrieved again lost its pixel format, but
+     * often has the same handle. */
     if (context_gl->window == context_gl->c.swapchain->win_handle &&
-        context_gl->dc == context_gl->c.swapchain->dc)
+        context_gl->dc == context_gl->c.swapchain->dc &&
+        context_gl->dc_serial == context_gl->c.swapchain->dc_serial)
         return;
 
     TRACE("Updating context %p window from %p to %p.\n",
@@ -1305,6 +1312,7 @@ static void wined3d_context_gl_update_window(struct wined3d_context_gl *context_
 
     context_gl->window = context_gl->c.swapchain->win_handle;
     context_gl->dc = context_gl->c.swapchain->dc;
+    context_gl->dc_serial = context_gl->c.swapchain->dc_serial;
     context_gl->dc_is_private = FALSE;
     context_gl->dc_has_format = FALSE;
     context_gl->needs_set = 1;
@@ -1997,6 +2005,7 @@ HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wi
 
     context_gl->tid = GetCurrentThreadId();
     context_gl->window = context->swapchain->win_handle;
+    context_gl->dc_serial = context->swapchain->dc_serial;
     if (context_gl->window == GetDesktopWindow())
     {
         TRACE("Swapchain is created on the desktop window, trying backup device context.\n");

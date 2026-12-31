@@ -648,6 +648,7 @@ struct wined3d_context_gl
     HDC restore_dc;
     HGLRC gl_ctx;
     HDC dc;
+    LONG dc_serial;
     int pixel_format;
     HWND window;
     GLint aux_buffers;
