@@ -1045,6 +1045,7 @@ static void test_RtlpNtQueryValueKey(void)
 static void test_symlinks(void)
 {
     static const WCHAR linkW[] = {'l','i','n','k',0};
+    static const WCHAR newW[] = {'n','e','w',0};
     static const WCHAR valueW[] = {'v','a','l','u','e',0};
     static const WCHAR symlinkW[] = {'S','y','m','b','o','l','i','c','L','i','n','k','V','a','l','u','e',0};
     static const WCHAR targetW[] = {'\\','t','a','r','g','e','t',0};
@@ -1056,9 +1057,12 @@ static void test_symlinks(void)
     HANDLE root, key, link;
     OBJECT_ATTRIBUTES attr;
     NTSTATUS status;
-    DWORD target_len, len, dw;
+    DWORD target_len, len, dw, dispos;
+    UNICODE_STRING new_str;
+    HANDLE subkey;
 
     pRtlInitUnicodeString( &link_str, linkW );
+    pRtlInitUnicodeString( &new_str, newW );
     pRtlInitUnicodeString( &symlink_str, symlinkW );
     pRtlInitUnicodeString( &target_str, targetW + 1 );
     pRtlInitUnicodeString( &value_str, valueW );
@@ -1196,6 +1200,65 @@ static void test_symlinks(void)
     ok( status == STATUS_SUCCESS, "NtQueryValueKey failed: 0x%08lx\n", status );
     ok( len == FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION,Data) + target_len - sizeof(WCHAR),
         "wrong len %lu\n", len );
+    pNtClose( key );
+
+    /* NtCreateKey follows the link with REG_OPTION_OPEN_LINK too */
+    attr.Attributes = 0;
+    dispos = 0xdeadbeef;
+    status = pNtCreateKey( &key, KEY_ALL_ACCESS, &attr, 0, 0, REG_OPTION_OPEN_LINK, &dispos );
+    ok( status == STATUS_SUCCESS, "NtCreateKey failed: 0x%08lx\n", status );
+    ok( dispos == REG_OPENED_EXISTING_KEY, "wrong disposition %lu\n", dispos );
+    len = sizeof(buffer);
+    status = pNtQueryValueKey( key, &value_str, KeyValuePartialInformation, info, len, &len );
+    ok( status == STATUS_SUCCESS, "NtQueryValueKey failed: 0x%08lx\n", status );
+    pNtClose( key );
+
+    status = pNtCreateKey( &key, KEY_ALL_ACCESS, &attr, 0, 0, REG_OPTION_OPEN_LINK | REG_OPTION_VOLATILE, &dispos );
+    ok( status == STATUS_SUCCESS, "NtCreateKey failed: 0x%08lx\n", status );
+    ok( dispos == REG_OPENED_EXISTING_KEY, "wrong disposition %lu\n", dispos );
+    len = sizeof(buffer);
+    status = pNtQueryValueKey( key, &value_str, KeyValuePartialInformation, info, len, &len );
+    ok( status == STATUS_SUCCESS, "NtQueryValueKey failed: 0x%08lx\n", status );
+    pNtClose( key );
+
+    attr.Attributes = OBJ_OPENLINK;
+    dispos = 0xdeadbeef;
+    status = pNtCreateKey( &key, KEY_ALL_ACCESS, &attr, 0, 0, REG_OPTION_OPEN_LINK, &dispos );
+    ok( status == STATUS_SUCCESS, "NtCreateKey failed: 0x%08lx\n", status );
+    ok( dispos == REG_OPENED_EXISTING_KEY, "wrong disposition %lu\n", dispos );
+    len = sizeof(buffer);
+    status = pNtQueryValueKey( key, &symlink_str, KeyValuePartialInformation, info, len, &len );
+    ok( status == STATUS_SUCCESS, "NtQueryValueKey failed: 0x%08lx\n", status );
+    pNtClose( key );
+
+    /* a missing key is created as a normal key */
+    attr.Attributes = 0;
+    attr.ObjectName = &new_str;
+    dispos = 0xdeadbeef;
+    status = pNtCreateKey( &key, KEY_ALL_ACCESS, &attr, 0, 0, REG_OPTION_OPEN_LINK, &dispos );
+    ok( status == STATUS_SUCCESS, "NtCreateKey failed: 0x%08lx\n", status );
+    ok( dispos == REG_CREATED_NEW_KEY, "wrong disposition %lu\n", dispos );
+    dw = 0xbeef;
+    status = pNtSetValueKey( key, &value_str, 0, REG_DWORD, &dw, sizeof(dw) );
+    ok( status == STATUS_SUCCESS, "NtSetValueKey failed: 0x%08lx\n", status );
+    status = pNtDeleteKey( key );
+    ok( status == STATUS_SUCCESS, "NtDeleteKey failed: 0x%08lx\n", status );
+    pNtClose( key );
+
+    /* and as a volatile one with REG_OPTION_VOLATILE */
+    dispos = 0xdeadbeef;
+    status = pNtCreateKey( &key, KEY_ALL_ACCESS, &attr, 0, 0, REG_OPTION_OPEN_LINK | REG_OPTION_VOLATILE, &dispos );
+    ok( status == STATUS_SUCCESS, "NtCreateKey failed: 0x%08lx\n", status );
+    ok( dispos == REG_CREATED_NEW_KEY, "wrong disposition %lu\n", dispos );
+    dw = 0xbeef;
+    status = pNtSetValueKey( key, &value_str, 0, REG_DWORD, &dw, sizeof(dw) );
+    ok( status == STATUS_SUCCESS, "NtSetValueKey failed: 0x%08lx\n", status );
+    attr.RootDirectory = key;
+    status = pNtCreateKey( &subkey, KEY_ALL_ACCESS, &attr, 0, 0, 0, 0 );
+    ok( status == STATUS_CHILD_MUST_BE_VOLATILE, "NtCreateKey wrong status 0x%08lx\n", status );
+    attr.RootDirectory = root;
+    status = pNtDeleteKey( key );
+    ok( status == STATUS_SUCCESS, "NtDeleteKey failed: 0x%08lx\n", status );
     pNtClose( key );
 
     /* delete target and create by NtCreateKey on link */
