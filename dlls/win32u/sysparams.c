@@ -4821,6 +4821,40 @@ static void display_mode_changed( BOOL broadcast )
     }
 }
 
+/* Drop the emulated mode of every display, so that one which is not attached now has the host's mode
+ * when it is back. The caller holds the display device init mutex and writes the modes of the
+ * attached ones. */
+static void delete_current_settings(void)
+{
+    static const WCHAR currentW[] = {'C','u','r','r','e','n','t',0};
+    static const WCHAR virtualW[] = {'V','i','r','t','u','a','l'};
+    char buffer[4096], path[MAX_PATH], *end;
+    KEY_NODE_INFORMATION *key = (void *)buffer;
+    struct source *source;
+    HKEY hkey, subkey;
+    unsigned int i;
+    DWORD size;
+
+    LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
+    {
+        /* the keys of the displays are beside the links of the source indices */
+        strcpy( path, source->path );
+        if (!(end = strrchr( path, '\\' ))) continue;
+        snprintf( end, sizeof(path) - (end - path), "\\Sources" );
+        if (!(hkey = reg_open_ascii_key( config_key, path ))) continue;
+
+        for (i = 0; !NtEnumerateKey( hkey, i, KeyNodeInformation, key, sizeof(buffer), &size ); i++)
+        {
+            /* the mode of a virtual desktop is its own */
+            if (key->NameLength == sizeof(virtualW) && !memcmp( key->Name, virtualW, sizeof(virtualW) )) continue;
+            if (!(subkey = reg_open_key( hkey, key->Name, key->NameLength ))) continue;
+            reg_delete_value( subkey, currentW );
+            NtClose( subkey );
+        }
+        NtClose( hkey );
+    }
+}
+
 static LONG apply_display_settings( struct source *target, const DEVMODEW *devmode,
                                     HWND hwnd, DWORD flags, void *lparam )
 {
@@ -4830,8 +4864,9 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
     WCHAR primary_name[CCHDEVICENAME];
     struct source *primary, *source;
     DEVMODEW *mode, *displays;
+    BOOL emulated = is_virtual_desktop() || emulate_modeset;
     HWND restorer_window;
-    HANDLE mutex = 0;
+    HANDLE mutex;
     LONG ret;
 
     if (!lock_display_devices( FALSE )) return DISP_CHANGE_FAILED;
@@ -4859,28 +4894,29 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
 
     place_all_displays( displays, primary_name );
 
+    /* The desktop process can see the host's new mode before it is stored below. The mutex
+     * keeps its add_modes from taking that for a change no application made. */
+    mutex = get_display_device_init_mutex();
+
     /* use the default implementation in virtual desktop mode */
-    if (is_virtual_desktop() || emulate_modeset) ret = DISP_CHANGE_SUCCESSFUL;
-    else
-    {
-        /* The desktop process can see the host's new mode before it is stored below. The mutex
-         * keeps its add_modes from taking that for a change no application made. */
-        mutex = get_display_device_init_mutex();
-        ret = user_driver->pChangeDisplaySettings( displays, primary_name, hwnd, flags, lparam );
-    }
+    if (emulated) ret = DISP_CHANGE_SUCCESSFUL;
+    else ret = user_driver->pChangeDisplaySettings( displays, primary_name, hwnd, flags, lparam );
 
     if (ret == DISP_CHANGE_SUCCESSFUL)
     {
+        /* without emulation, add_modes needs the stored mode to see that the host's changed */
+        if (!target && emulate_modeset && !is_virtual_desktop()) delete_current_settings();
+
         mode = displays;
         LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
         {
             if (!source_set_current_settings( source, mode ))
                 WARN( "Failed to write source %u current mode.\n", source->id );
-            if (mutex) source_set_requested_settings( source, mode );
+            if (!emulated) source_set_requested_settings( source, mode );
             mode = NEXT_DEVMODEW(mode);
         }
     }
-    if (mutex) release_display_device_init_mutex( mutex );
+    release_display_device_init_mutex( mutex );
     unlock_display_devices();
 
     free( displays );
