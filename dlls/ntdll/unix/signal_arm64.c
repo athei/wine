@@ -2181,7 +2181,7 @@ void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
     teb->ChpeV2CpuAreaInfo->InSimulation = 1;
     frame->sp = (ULONG_PTR)user_context;
     frame->pc = (ULONG_PTR)pKiUserEmulationDispatcher;
-    frame->restore_flags = (frame->restore_flags & ~RESTORE_FLAGS_EMULATION) | CONTEXT_CONTROL | CONTEXT_INTEGER;
+    frame->restore_flags = CONTEXT_FULL;  /* all registers, as the signal does */
     syscall_frame_fixup_for_fastpath( frame );
     allow_signals( data );
 }
