@@ -668,7 +668,7 @@ static BOOL do_register_dll( struct register_dll_info *info, const WCHAR *path,
         if (FAILED(res))
         {
             WARN( "calling DllInstall in %s returned error %lx\n", debugstr_w(path), res );
-            status.FailureCode = SPREG_REGSVR;
+            status.FailureCode = SPREG_DLLINSTALL;
             status.Win32Error = res;
             goto done;
         }
