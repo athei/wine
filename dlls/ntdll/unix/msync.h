@@ -23,7 +23,6 @@ extern int do_msync(void);
 extern void msync_init(void);
 extern void msync_close( int obj );
 extern void msync_abort_thread( struct thread_data *data );
-extern BOOL msync_defer_signal( struct thread_data *data, int signal );
 extern uint64_t msync_suspend_wait( struct thread_data *data );
 extern void msync_resume_wait( struct thread_data *data, uint64_t suspended );
 extern BOOL msync_has_duplicates( const HANDLE *handles, const int *objs, int count );

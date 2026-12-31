@@ -139,8 +139,8 @@ struct thread_data
     BOOL         fd_cache_locked;   /* the thread holds fd_cache_mutex */
     const struct msync_wait *msync_wait; /* wait the thread has registered with the msync server */
     struct msync_any_wait *msync_any_wait; /* wait in which msync events may count the thread */
-    int          msync_changing;    /* the thread changes an msync object, see defer_signals() */
-    int          msync_deferred;    /* signal that came meanwhile, see msync_defer_signal() */
+    int          defer_signals;     /* counter, see defer_signals() */
+    int          deferred_signal;   /* signal that came meanwhile, see defer_signal() */
     void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
     BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
     BOOL         crashed;           /* the unix side crashed in the thread, see crash_thread() */
@@ -544,6 +544,35 @@ static inline BOOL is_inside_syscall( struct thread_data *data, ULONG_PTR sp )
     if (!data->teb) return TRUE;
     return ((char *)sp >= (char *)get_kernel_stack( data ) &&
             (char *)sp <= (char *)get_syscall_frame( data ));
+}
+
+/* Put off SIGQUIT and SIGUSR1, which kill and suspend the thread, without a
+ * system call. Calls can nest. A fault on memory of the program would leave
+ * the signals put off, so the caller must not touch it meanwhile, or has to
+ * call allow_signals() where the fault ends. */
+static inline void defer_signals( struct thread_data *data )
+{
+    data->defer_signals++;
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+}
+
+/* Take the signals again, and the one that came meanwhile. */
+static inline void allow_signals( struct thread_data *data )
+{
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    if (--data->defer_signals) return;
+    __atomic_signal_fence( __ATOMIC_SEQ_CST );
+    if (__atomic_load_n( &data->deferred_signal, __ATOMIC_RELAXED ))
+        pthread_kill( pthread_self(), __atomic_exchange_n( &data->deferred_signal, 0, __ATOMIC_RELAXED ) );
+}
+
+/* Called by the handlers of these signals. If it returns TRUE, the thread gets
+ * the signal again from allow_signals(). A kill replaces a suspend. */
+static inline BOOL defer_signal( struct thread_data *data, int signal )
+{
+    if (!data->defer_signals) return FALSE;
+    if (data->deferred_signal != SIGQUIT) data->deferred_signal = signal;
+    return TRUE;
 }
 
 static inline CLIENT_ID make_client_id( ULONG pid, ULONG tid )

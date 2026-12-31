@@ -496,6 +496,9 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     NTSTATUS ret = STATUS_SUCCESS;
     BOOL self = (handle == GetCurrentThread());
     DWORD flags = context->ContextFlags & ~CONTEXT_ARM64;
+    const DWORD fpu_flags = (CONTEXT_FLOATING_POINT | CONTEXT_ARM64_FLOATING_POINT_LOW |
+                             CONTEXT_ARM64_FLOATING_POINT_HIGH) & ~CONTEXT_ARM64;
+    CONTEXT copy;
 
     if (self && !frame) return STATUS_ACCESS_DENIED;
     if (self && (flags & CONTEXT_DEBUG_REGISTERS)) self = FALSE;
@@ -506,6 +509,12 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         if (ret || !self) return ret;
     }
 
+    /* usr1_handler() reads and writes the frame when the thread is suspended.
+     * A fault would leave the signals put off, so read the parts of the
+     * caller's context that are needed before. */
+    memcpy( &copy, context, (flags & fpu_flags) ? offsetof( CONTEXT, Bcr ) : offsetof( CONTEXT, V ));
+    context = &copy;
+    defer_signals( data );
     if (flags & CONTEXT_INTEGER)
     {
         memcpy( frame->x, context->X, sizeof(context->X[0]) * 18 );
@@ -536,6 +545,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     }
     if (flags & CONTEXT_DEBUG_REGISTERS) FIXME( "debug registers not supported\n" );
     frame->restore_flags |= flags & ~CONTEXT_INTEGER;
+    allow_signals( data );
     return STATUS_SUCCESS;
 }
 
@@ -622,14 +632,30 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
 
     if (!(frame = get_cpu_area( data, machine ))) return STATUS_INVALID_PARAMETER;
 
+    /* as in NtSetContextThread(), read the caller's context and then put the signals off */
     switch (machine)
     {
     case IMAGE_FILE_MACHINE_I386:
     {
-        I386_CONTEXT *wow_frame = frame;
+        I386_CONTEXT *wow_frame = frame, copy;
         const I386_CONTEXT *context = ctx;
         DWORD flags = context->ContextFlags & ~CONTEXT_i386;
+        XSTATE xstate;
 
+        memcpy( &copy, ctx, (flags & CONTEXT_I386_EXTENDED_REGISTERS) ? sizeof(copy)
+                                                                      : offsetof( I386_CONTEXT, ExtendedRegisters ));
+        context = &copy;
+        xstate.Mask = 0;
+        if (flags & CONTEXT_I386_XSTATE)
+        {
+            const CONTEXT_EX *xctx = (const CONTEXT_EX *)((const I386_CONTEXT *)ctx + 1);
+            const XSTATE *xs = (const XSTATE *)((const char *)xctx + xctx->XState.Offset);
+
+            xstate.Mask = xs->Mask & XSTATE_MASK_AVX;
+            if (xstate.Mask) xstate.YmmContext = xs->YmmContext;
+        }
+
+        defer_signals( data );
         if (flags & CONTEXT_I386_INTEGER)
         {
             wow_frame->Eax = context->Eax;
@@ -677,27 +703,23 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
         }
         if (flags & CONTEXT_I386_XSTATE)
         {
-            CONTEXT_EX *xctx = (CONTEXT_EX *)(context + 1);
             CONTEXT_EX *wow_xctx = (CONTEXT_EX *)(wow_frame + 1);
-            XSTATE *xs = (XSTATE *)((char *)xctx + xctx->XState.Offset);
             XSTATE *wow_xs = (XSTATE *)((char *)wow_xctx + wow_xctx->XState.Offset);
 
-            if (xs->Mask & XSTATE_MASK_AVX)
-            {
-                wow_xs->Mask = XSTATE_MASK_AVX;
-                wow_xs->YmmContext = xs->YmmContext;
-            }
-            else wow_xs->Mask = 0;
+            wow_xs->Mask = xstate.Mask;
+            if (xstate.Mask) wow_xs->YmmContext = xstate.YmmContext;
         }
+        allow_signals( data );
         break;
     }
 
     case IMAGE_FILE_MACHINE_ARMNT:
     {
-        ARM_CONTEXT *wow_frame = frame;
-        const ARM_CONTEXT *context = ctx;
+        ARM_CONTEXT *wow_frame = frame, copy = *(const ARM_CONTEXT *)ctx;
+        const ARM_CONTEXT *context = &copy;
         DWORD flags = context->ContextFlags & ~CONTEXT_ARM;
 
+        defer_signals( data );
         if (flags & CONTEXT_INTEGER)
         {
             wow_frame->R0  = context->R0;
@@ -727,6 +749,7 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
             wow_frame->Fpscr = context->Fpscr;
             memcpy( wow_frame->D, context->D, sizeof(context->D) );
         }
+        allow_signals( data );
         break;
     }
 
@@ -1684,7 +1707,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         return;
     }
     /* already killed, it ends when its unix call returns, or the signal comes again */
-    if (data->aborted || msync_defer_signal( data, signal ))
+    if (data->aborted || defer_signal( data, signal ))
     {
         leave_handler( data, sigcontext );
         return;
@@ -1753,7 +1776,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     extern const ULONG_PTR call_user_mode_callback_user_stack_ptr;
 
     /* a killed thread is not suspended, it ends when its unix call returns */
-    if (data && (data->aborted || msync_defer_signal( data, signal )))
+    if (data && (data->aborted || defer_signal( data, signal )))
     {
         leave_handler( data, sigcontext );
         return;

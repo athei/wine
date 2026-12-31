@@ -491,6 +491,82 @@ static void test_exit_in_call(void)
     CloseHandle( mapping );
 }
 
+#ifndef __x86_64__
+struct bad_context
+{
+    CONTEXT *context;
+    LONG done;
+    BOOL ret;
+    DWORD error;
+};
+
+static DWORD WINAPI bad_context_proc( void *arg )
+{
+    struct bad_context *bad = arg;
+
+    SetLastError( 0xdeadbeef );
+    bad->ret = SetThreadContext( GetCurrentThread(), bad->context );
+    bad->error = GetLastError();
+    InterlockedIncrement( &bad->done );
+    while (InterlockedCompareExchange( &bad->done, 0, 0 ) == 1) {}
+    return 0;
+}
+
+static DWORD WINAPI suspend_proc( void *thread )
+{
+    CONTEXT context = { .ContextFlags = CONTEXT_CONTROL };
+    BOOL ret;
+
+    if (SuspendThread( thread ) == ~0u) return 0;
+    ret = GetThreadContext( thread, &context );
+    ResumeThread( thread );
+    return ret;
+}
+
+/* a thread that set its context from a bad pointer can still be suspended */
+static void test_bad_context(void)
+{
+#ifdef __i386__
+    static const DWORD flags = CONTEXT_EXTENDED_REGISTERS, offset = offsetof( CONTEXT, ExtendedRegisters[256] );
+#else
+    static const DWORD flags = CONTEXT_FLOATING_POINT, offset = offsetof( CONTEXT, Fpcr );
+#endif
+    struct bad_context bad = { 0 };
+    HANDLE thread, suspend;
+    DWORD ret, old;
+    char *mem;
+
+    mem = VirtualAlloc( NULL, 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
+    ok( mem != NULL, "VirtualAlloc failed, error %lu\n", GetLastError() );
+    ret = VirtualProtect( mem + 0x10000, 0x10000, PAGE_NOACCESS, &old );
+    ok( ret, "VirtualProtect failed, error %lu\n", GetLastError() );
+    bad.context = (CONTEXT *)(mem + 0x10000 - offset);
+    bad.context->ContextFlags = flags;
+
+    thread = CreateThread( NULL, 0, bad_context_proc, &bad, 0, NULL );
+    ok( thread != NULL, "CreateThread failed, error %lu\n", GetLastError() );
+    while (!InterlockedCompareExchange( &bad.done, 0, 0 )) Sleep( 1 );
+    ok( !bad.ret, "SetThreadContext succeeded\n" );
+    ok( bad.error == ERROR_NOACCESS, "got error %lu\n", bad.error );
+
+    suspend = CreateThread( NULL, 0, suspend_proc, thread, 0, NULL );
+    ok( suspend != NULL, "CreateThread failed, error %lu\n", GetLastError() );
+    ret = WaitForSingleObject( suspend, 5000 );
+    ok( !ret, "the thread was not suspended, ret %#lx\n", ret );
+    if (!ret)
+    {
+        GetExitCodeThread( suspend, &ret );
+        ok( ret, "GetThreadContext failed\n" );
+    }
+    InterlockedIncrement( &bad.done );
+    ret = WaitForSingleObject( thread, 5000 );
+    ok( !ret, "the thread did not end, ret %#lx\n", ret );
+    CloseHandle( suspend );
+    CloseHandle( thread );
+    VirtualFree( mem, 0, MEM_RELEASE );
+}
+#endif  /* __x86_64__ */
+
 static void CALLBACK test_thread_bypass_process_freeze_proc(void *param)
 {
     pNtSuspendProcess(NtCurrentProcess());
@@ -1010,6 +1086,9 @@ START_TEST(thread)
     test_NtCreateUserProcess();
     test_NtTerminateProcess();
     test_exit_in_call();
+#ifndef __x86_64__
+    test_bad_context();
+#endif
     test_thread_bypass_process_freeze();
     test_NtQueueApcThreadEx();
     test_skip_thread_attach();

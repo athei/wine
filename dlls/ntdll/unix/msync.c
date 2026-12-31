@@ -499,33 +499,8 @@ static inline uint64_t take_auto_event( void *obj_shm, uint64_t flags )
     return state;
 }
 
-/* Put off the signals that kill or suspend the thread. A thread that ends or
- * stops between the change of an object and the wake of its waiters would
- * leave them asleep. Calls can nest. The caller must not touch memory of the
- * program meanwhile, since a fault there would leave the signals put off. */
-static inline void defer_signals( struct thread_data *data )
-{
-    data->msync_changing++;
-    __atomic_signal_fence( __ATOMIC_SEQ_CST );
-}
-
-static inline void allow_signals( struct thread_data *data )
-{
-    __atomic_signal_fence( __ATOMIC_SEQ_CST );
-    if (--data->msync_changing) return;
-    __atomic_signal_fence( __ATOMIC_SEQ_CST );
-    if (__atomic_load_n( &data->msync_deferred, __ATOMIC_RELAXED ))
-        pthread_kill( pthread_self(), __atomic_exchange_n( &data->msync_deferred, 0, __ATOMIC_RELAXED ) );
-}
-
-/* Called by the handler of a signal that may end the thread. If it returns
- * TRUE, the thread gets the signal again once it may end. */
-BOOL msync_defer_signal( struct thread_data *data, int signal )
-{
-    if (!data->msync_changing) return FALSE;
-    if (data->msync_deferred != SIGQUIT) data->msync_deferred = signal;
-    return TRUE;
-}
+/* A thread that ends or stops between the change of an object and the wake of
+ * its waiters would leave them asleep. It calls defer_signals() before. */
 
 static inline uint64_t count_changing( const struct msync_any_wait *any, int i )
 {
@@ -804,7 +779,7 @@ static inline int wait_for_event_change( void *obj_shm, struct msync_any_wait *a
     {
         __builtin_prefetch( obj_shm, 1 );
         __builtin_prefetch( counts, 1 );
-        __builtin_prefetch( &data->msync_changing, 1 );
+        __builtin_prefetch( &data->defer_signals, 1 );
         __builtin_prefetch( &data->msync_any_wait, 1 );
         __builtin_prefetch( any, 1 );
         __builtin_prefetch( any->seen, 1 );
@@ -1731,7 +1706,7 @@ tryagain:
 
             /* If the thread was killed meanwhile, the server has abandoned
              * its mutexes already. Keep none that it took since. */
-            if (__atomic_load_n( &data->msync_deferred, __ATOMIC_RELAXED ) == SIGQUIT) goto tooslow;
+            if (__atomic_load_n( &data->deferred_signal, __ATOMIC_RELAXED ) == SIGQUIT) goto tooslow;
 
             /* If we got here, we successfully waited on every object.
              * Count the mutexes that we owned before once more. */
@@ -1840,11 +1815,6 @@ void msync_close( int obj )
 
 void msync_abort_thread( struct thread_data *data )
 {
-}
-
-BOOL msync_defer_signal( struct thread_data *data, int signal )
-{
-    return FALSE;
 }
 
 uint64_t msync_suspend_wait( struct thread_data *data )
