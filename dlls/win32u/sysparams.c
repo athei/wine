@@ -905,13 +905,16 @@ static void clear_display_devices(void)
     }
 }
 
-static void prepare_devices(void)
+/* returns the number of sources of the last update */
+static UINT prepare_devices(void)
 {
     char buffer[4096];
+    KEY_FULL_INFORMATION *info = (void *)buffer;
     KEY_NODE_INFORMATION *key = (void *)buffer;
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
     WCHAR *value_str = (WCHAR *)value->Data;
     unsigned i = 0;
+    UINT source_count = 0;
     DWORD size;
     HKEY hkey, subkey, device_key, prop_key;
 
@@ -931,6 +934,7 @@ static void prepare_devices(void)
     NtClose( hkey );
 
     /* delete sources */
+    if (!NtQueryKey( video_key, KeyFullInformation, info, sizeof(buffer), &size )) source_count = info->Values;
     reg_empty_key( video_key, NULL, FALSE );
 
     /* clean GPUs */
@@ -980,6 +984,7 @@ static void prepare_devices(void)
     }
 
     NtClose( hkey );
+    return source_count;
 }
 
 static void cleanup_devices(void)
@@ -1086,6 +1091,8 @@ struct device_manager_ctx
     UINT gpu_count;
     UINT source_count;
     UINT monitor_count;
+    UINT old_source_count;  /* number of sources of the last update */
+    BOOL host_moved;        /* a source has another place or size on the host than in the last update */
     HANDLE mutex;
     struct list vulkan_gpus;
     struct list opengl_gpus;
@@ -1806,7 +1813,7 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
     if (!ctx->mutex)
     {
         ctx->mutex = get_display_device_init_mutex();
-        prepare_devices();
+        ctx->old_source_count = prepare_devices();
     }
 
     if (!(gpu = calloc( 1, sizeof(*gpu) ))) return;
@@ -2267,6 +2274,19 @@ static BOOL host_mode_changed( HKEY key, UINT index, const DEVMODEW *host )
     return TRUE;
 }
 
+/* Whether the host has the source at another place, or with another size, than at the last update.
+ * The physical mode is missing when the current mode was the host's then. */
+static BOOL host_rect_changed( HKEY key, const DEVMODEW *host )
+{
+    DEVMODEW stored = {.dmSize = sizeof(DEVMODEW)};
+
+    if (!read_source_mode( key, WINE_ENUM_PHYSICAL_SETTINGS, &stored ) &&
+        !read_source_mode( key, ENUM_CURRENT_SETTINGS, &stored ))
+        return TRUE;
+    return stored.dmPosition.x != host->dmPosition.x || stored.dmPosition.y != host->dmPosition.y ||
+           stored.dmPelsWidth != host->dmPelsWidth || stored.dmPelsHeight != host->dmPelsHeight;
+}
+
 /* from_host is FALSE for the modes of a source win32u makes up, whose current mode is the one
  * stored and changes only through apply_display_settings. */
 static void add_source_modes( const DEVMODEW *current, UINT host_modes_count, const DEVMODEW *host_modes,
@@ -2315,7 +2335,11 @@ static void add_source_modes( const DEVMODEW *current, UINT host_modes_count, co
     else
     {
         /* The physical mode is the host's, and the current one is emulated. */
-        if (from_host) host_changed = host_mode_changed( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &physical );
+        if (from_host)
+        {
+            host_changed = host_mode_changed( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &physical );
+            if (host_rect_changed( source->key, &physical )) ctx->host_moved = TRUE;
+        }
 
         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ))
             virtual = physical;
@@ -3055,6 +3079,59 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
     return STATUS_SUCCESS;
 }
 
+static DEVMODEW *get_display_settings( struct source *target, const DEVMODEW *devmode );
+static void place_all_displays( DEVMODEW *displays, const WCHAR *primary_name );
+
+/* The positions of the emulated modes and of the registry modes, which ChangeDisplaySettings with
+ * no mode returns to, belong to the layout the host had when they were set. Take the positions of
+ * the host's new layout, and close the gaps that emulated sizes leave in it. */
+static void follow_host_layout(void)
+{
+    WCHAR primary_name[CCHDEVICENAME] = {0};
+    struct source *source;
+    DEVMODEW stored = {.dmSize = sizeof(stored)}, *displays, *mode;
+    char buffer[CCHDEVICENAME];
+    BOOL resized = FALSE;
+
+    LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
+    {
+        if (source->state_flags & DISPLAY_DEVICE_PRIMARY_DEVICE)
+        {
+            snprintf( buffer, sizeof(buffer), "\\\\.\\DISPLAY%d", source->id + 1 );
+            asciiz_to_unicode( primary_name, buffer );
+        }
+        if (is_detached_mode( &source->current )) continue;
+        source->current.dmPosition = source->physical.dmPosition;
+        if (source->current.dmPelsWidth != source->physical.dmPelsWidth ||
+            source->current.dmPelsHeight != source->physical.dmPelsHeight)
+            resized = TRUE;
+    }
+
+    source = LIST_ENTRY( list_head( &sources ), struct source, entry );
+    if (resized && (displays = get_display_settings( source, NULL )))
+    {
+        place_all_displays( displays, primary_name );
+        mode = displays;
+        LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
+        {
+            source->current.dmPosition = mode->dmPosition;
+            mode = NEXT_DEVMODEW(mode);
+        }
+        free( displays );
+    }
+
+    LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
+    {
+        /* without a physical mode, the current mode is the host's */
+        if (!read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &stored )) continue;
+        TRACE( "source %u now %s\n", source->id, debugstr_devmodew( &source->current ) );
+        write_source_mode( source->key, ENUM_CURRENT_SETTINGS, &source->current );
+        if (!read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &stored )) continue;
+        stored.dmPosition = source->physical.dmPosition;
+        write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &stored );
+    }
+}
+
 static UINT update_display_devices( struct device_manager_ctx *ctx )
 {
     UINT status;
@@ -3062,6 +3139,7 @@ static UINT update_display_devices( struct device_manager_ctx *ctx )
     if (!(status = user_driver->pUpdateDisplayDevices( &device_manager, ctx )))
     {
         if (ctx->source_count && is_virtual_desktop()) return add_virtual_source( ctx );
+        if (ctx->host_moved || ctx->source_count != ctx->old_source_count) follow_host_layout();
         return status;
     }
 
