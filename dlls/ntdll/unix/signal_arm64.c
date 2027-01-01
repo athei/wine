@@ -2214,10 +2214,11 @@ void syscall_dispatcher_return_slowpath(void)
  * the restore flags again after this function, so a kill that waits for them
  * is seen.
  *
- * A guard page below StackLimit makes the stack grow. Other pages of the stack
- * can still be inaccessible. A fault on them leaves this function through
- * handle_syscall_fault(), and the dispatcher calls it again. Windows on ARM64
- * ends the process then.
+ * A fault on the stack leaves this function through handle_syscall_fault(), and
+ * the dispatcher calls it again. That call uses the signal path too, where
+ * virtual_setup_exception() makes the stack grow if the context reaches below a
+ * guard page. If it can't be written, the process ends, or only the thread when
+ * it reaches the last page of the stack.
  */
 void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
 {
@@ -2230,9 +2231,9 @@ void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
     teb = data->teb;
     if (data->emulation_return)
     {
-        ERR( "can't write the context for emulated code below %p\n", (void *)frame->sp );
+        data->emulation_return = FALSE;
         allow_signals( data );
-        NtTerminateProcess( GetCurrentProcess(), STATUS_ACCESS_VIOLATION );
+        return_with_signal( data );
     }
     defer_signals( data );
     user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
