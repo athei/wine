@@ -41,6 +41,9 @@
      */
     - (BOOL) setCursorPosition:(CGPoint)pos;
 
+    /* If provided, is called after windows were ordered in or out. */
+    - (void) updateConfinement;
+
 @end
 
 
@@ -61,9 +64,10 @@
 {
     BOOL clippingCursor;
     CGRect cursorClipRect;
-    /* The number of the window that "owns" the clipping (i.e., the one with a
-     * mouseConfinementRect set). Using this rather than a WineWindow* to avoid
-     * tricky retain situations. */
+    /* The windows with a mouseConfinementRect: one of our own, and the number of
+     * the program's.  Using that rather than a WineWindow* to avoid tricky
+     * retain situations. */
+    NSWindow* confinementWindow;
     NSInteger clippingWindowNumber;
 }
 

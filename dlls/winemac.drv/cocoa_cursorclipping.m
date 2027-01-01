@@ -398,12 +398,8 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
  * perfect for our needs. It has two main drawbacks compared to the CGEventTap
  * approach:
  * 1. It requires macOS 10.13+
- * 2. A mouse confinement rect is tied to a region of a particular window. If
- *    an app calls ClipCursor with a rect that is outside the bounds of a
- *    window, the best we can do is intersect that rect with the window's bounds
- *    and clip to the result. If no windows are visible in the app, we can't do
- *    any clipping. Switching between windows in the same app while clipping is
- *    active is likewise impossible.
+ * 2. A mouse confinement rect is tied to a region of a particular window, and
+ *    it goes wrong when that window grows. So we also use a window of our own.
  *
  * But it has two major benefits:
  * 1. The code is far simpler.
@@ -428,6 +424,12 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
 @end
 
 
+/* The window server ignores the rect of a window at 0.0008 and takes it at
+ * 0.001.  At 0.003 black changes white pixels behind it by a step.  Measured
+ * on macOS 27.3 with an SDR picture. */
+static const CGFloat confinement_window_opacity = 0.0015;
+
+
 @implementation WineConfinementClipCursorHandler
 
 @synthesize clippingCursor, cursorClipRect;
@@ -437,63 +439,174 @@ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
         return [NSWindow instancesRespondToSelector:@selector(setMouseConfinementRect:)];
     }
 
-    /* Returns the region of the given rect that intersects with the given
-     * window. The rect should be in screen coordinates. The result will be in
-     * window-relative coordinates.
-     *
-     * Returns NSZeroRect if the rect lies entirely outside the window.
-     */
-    + (NSRect) rectForScreenRect:(CGRect)rect inWindow:(NSWindow*)window
+    - (id) init
     {
-        NSRect flippedRect = NSRectFromCGRect(rect);
-        [[WineApplicationController sharedController] flipRect:&flippedRect];
+        self = [super init];
+        if (self)
+        {
+            NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
 
-        NSRect intersection = NSIntersectionRect([window frame], flippedRect);
+            for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification,
+                                              NSApplicationDidChangeScreenParametersNotification, NSWindowDidMiniaturizeNotification])
+                [center addObserver:self selector:@selector(updateConfinement) name:name object:nil];
+            for (NSNotificationName name in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification])
+                [center addObserver:self selector:@selector(windowChangedFrame:) name:name object:nil];
+            [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+                                                                   selector:@selector(updateConfinement)
+                                                                       name:NSWorkspaceActiveSpaceDidChangeNotification
+                                                                     object:nil];
+        }
+        return self;
+    }
 
-        if (NSIsEmptyRect(intersection))
-            return NSZeroRect;
+    - (void) dealloc
+    {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self];
+        [[NSNotificationCenter defaultCenter] removeObserver:self];
+        [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+        [confinementWindow close];
+        [confinementWindow release];
+        [super dealloc];
+    }
 
-        return [window convertRectFromScreen:intersection];
+    /* The window server cuts a confinement rect to the shape its window had
+     * when the server last drew it, and does not cut it anew when it draws the
+     * window in another size.  A rect on a window of the program holds the
+     * pointer near the old size after that window has grown.  So set the rect
+     * on a window that never changes its size as well: the pointer can go
+     * wherever one of the rects lets it.
+     *
+     * Below the normal level it is behind all of the program's windows,
+     * whatever their order is.  The server takes no rect from a window that
+     * shows nothing, so give it a color, too faint to change a pixel. */
+    - (void) createConfinementWindowWithFrame:(NSRect)frame
+    {
+        [confinementWindow close];
+        [confinementWindow release];
+        confinementWindow = [[NSWindow alloc] initWithContentRect:frame
+                                                        styleMask:NSWindowStyleMaskBorderless
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+        [confinementWindow setReleasedWhenClosed:NO];
+        [confinementWindow setAnimationBehavior:NSWindowAnimationBehaviorNone];
+        [confinementWindow setExcludedFromWindowsMenu:YES];
+        [confinementWindow setIgnoresMouseEvents:YES];
+        [confinementWindow setHasShadow:NO];
+        [confinementWindow setOpaque:NO];
+        [confinementWindow setBackgroundColor:[NSColor colorWithWhite:0 alpha:confinement_window_opacity]];
+        [confinementWindow setLevel:NSNormalWindowLevel - 1];
+        /* Before it is ordered in: Mission Control leaves it out. */
+        [confinementWindow setCollectionBehavior:NSWindowCollectionBehaviorTransient |
+                                                 NSWindowCollectionBehaviorIgnoresCycle |
+                                                 NSWindowCollectionBehaviorFullScreenAuxiliary];
+    }
+
+    /* Returns the region of the clip rect that intersects with the given
+     * window, in window-relative coordinates, or NSZeroRect. */
+    - (NSRect) clipRectInWindow:(NSWindow*)window
+    {
+        NSRect rect = NSRectFromCGRect(cursorClipRect);
+
+        [[WineApplicationController sharedController] flipRect:&rect];
+        rect = NSIntersectionRect([window frame], rect);
+        return NSIsEmptyRect(rect) ? NSZeroRect : [window convertRectFromScreen:rect];
+    }
+
+    /* The screens that the clip rect is on, or NSZeroRect. */
+    - (NSRect) confinementFrame
+    {
+        NSRect rect = NSRectFromCGRect(cursorClipRect), frame = NSZeroRect;
+
+        [[WineApplicationController sharedController] flipRect:&rect];
+        for (NSScreen* screen in [NSScreen screens])
+        {
+            if (NSIntersectsRect([screen frame], rect))
+                frame = NSUnionRect(frame, [screen frame]);
+        }
+        return frame;
+    }
+
+    /* The rect is relative to the window, and must not leave the clip rect
+     * with it.  AppKit can move our window too, when the Dock and the menu bar
+     * are hidden for example.  Put that one back later: not while AppKit is
+     * moving it. */
+    - (void) windowChangedFrame:(NSNotification*)notification
+    {
+        NSWindow* window = [notification object];
+
+        if (!clippingCursor || (window != confinementWindow && [window windowNumber] != clippingWindowNumber)) return;
+        [window setMouseConfinementRect:[self clipRectInWindow:window]];
+        if (window == confinementWindow && !NSEqualRects([window frame], [self confinementFrame]))
+            OnMainThreadAsync(^{ [self updateConfinement]; });
+    }
+
+    /* A rect on the program's window ends when that window leaves the screen
+     * and comes back with it.  Windows does not always tell us to end the clip
+     * then, so let our window go the same way. */
+    - (void) updateConfinement
+    {
+        NSWindow* window = clippingCursor ? [NSApp windowWithWindowNumber:clippingWindowNumber] : nil;
+        NSRect frame = [self confinementFrame], rect;
+
+        if (![NSApp isActive] || ![window isVisible] || ![window isOnActiveSpace] || NSIsEmptyRect(frame))
+        {
+            [confinementWindow orderOut:nil];
+            return;
+        }
+
+        /* Moving it is fine, only another size needs another window. */
+        if (!confinementWindow || !NSEqualSizes([confinementWindow frame].size, frame.size))
+            [self createConfinementWindowWithFrame:frame];
+        else if (!NSEqualPoints([confinementWindow frame].origin, frame.origin))
+            [confinementWindow setFrameOrigin:frame.origin];
+        /* A window that is ordered in comes to the active Space, such as that
+         * of a window in native full screen. */
+        if ([confinementWindow isVisible] && ![confinementWindow isOnActiveSpace])
+            [confinementWindow orderOut:nil];
+        if (![confinementWindow isVisible])
+            [confinementWindow orderFront:nil];
+        rect = [self clipRectInWindow:confinementWindow];
+        if (!NSEqualRects([confinementWindow mouseConfinementRect], rect))
+            [confinementWindow setMouseConfinementRect:rect];
     }
 
     - (BOOL) startClippingCursor:(CGRect)rect
     {
-        if (clippingCursor && ![self stopClippingCursor])
-            return FALSE;
+        WineWindow* window = [[WineApplicationController sharedController] frontWineWindow];
 
-        WineWindow *ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
-        if (!ownerWindow)
-        {
-            /* There's nothing we can do here in this case, since confinement
-             * rects must be tied to a window. */
-            return FALSE;
-        }
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateConfinement) object:nil];
 
-        NSRect clipRectInWindowCoords = [WineConfinementClipCursorHandler rectForScreenRect:rect
-                                                                                   inWindow:ownerWindow];
-
-        if (NSIsEmptyRect(clipRectInWindowCoords))
-        {
-            /* If the clip region is entirely outside of the bounds of the
-             * window, there's again nothing we can do. */
-            return FALSE;
-        }
-
-        [ownerWindow setMouseConfinementRect:clipRectInWindowCoords];
-
-        clippingWindowNumber = ownerWindow.windowNumber;
         cursorClipRect = rect;
+        if (!window || NSIsEmptyRect([self confinementFrame]))
+        {
+            [self stopClippingCursor];
+            return FALSE;
+        }
+
+        if ([window windowNumber] != clippingWindowNumber)
+            [[NSApp windowWithWindowNumber:clippingWindowNumber] setMouseConfinementRect:NSZeroRect];
+        clippingWindowNumber = [window windowNumber];
         clippingCursor = TRUE;
+
+        /* If the server should not count our window, the program's still
+         * confines the pointer as long as it does not grow. */
+        [window setMouseConfinementRect:[self clipRectInWindow:window]];
+        [self updateConfinement];
 
         return TRUE;
     }
 
     - (BOOL) stopClippingCursor
     {
-        NSWindow *ownerWindow = [NSApp windowWithWindowNumber:clippingWindowNumber];
-        [ownerWindow setMouseConfinementRect:NSZeroRect];
-
+        [confinementWindow setMouseConfinementRect:NSZeroRect];
+        [[NSApp windowWithWindowNumber:clippingWindowNumber] setMouseConfinementRect:NSZeroRect];
+        clippingWindowNumber = 0;
         clippingCursor = FALSE;
+
+        /* A program may drop its clip and set it again for every frame, so do
+         * not order the window out and in each time. */
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(updateConfinement) object:nil];
+        [self performSelector:@selector(updateConfinement) withObject:nil afterDelay:1];
 
         return TRUE;
     }

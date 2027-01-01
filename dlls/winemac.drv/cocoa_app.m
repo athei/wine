@@ -776,6 +776,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [self adjustWindowLevels:[NSApp isActive]];
         /* Runs after windows were ordered in or out. */
         [self reassertCursorSoon];
+        if ([clipCursorHandler respondsToSelector:@selector(updateConfinement)])
+            [clipCursorHandler updateConfinement];
     }
 
     - (void) updateFullscreenWindows
