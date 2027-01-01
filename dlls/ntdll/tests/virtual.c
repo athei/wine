@@ -1736,6 +1736,7 @@ static void test_NtMapViewOfSection(void)
     size = 0;
     offset.QuadPart = 0;
     zero_bits = get_zero_bits(((UINT_PTR)ptr2) >> 1);
+    if (!zero_bits) zero_bits = 0xffffffff; /* below 4 GB, which only a bitmask can ask for */
     status = NtMapViewOfSection(mapping, process, &ptr2, zero_bits, 0, &offset, &size, 1, 0, PAGE_READWRITE);
     ok(status == STATUS_INVALID_PARAMETER_4 || status == STATUS_INVALID_PARAMETER,
        "NtMapViewOfSection returned %08lx\n", status);
