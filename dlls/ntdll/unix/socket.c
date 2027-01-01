@@ -1061,6 +1061,7 @@ static BOOL is_icmp_over_dgram( int fd )
 static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io,
                            int fd, struct async_recv_ioctl *async, int force_async )
 {
+    sigset_t sigset;
     HANDLE wait_handle;
     BOOL nonblocking;
     unsigned int i, status;
@@ -1075,18 +1076,21 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
         }
     }
 
+    /* once signals are on again, an APC can complete the async and free it */
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
     SERVER_START_REQ( recv_socket )
     {
         req->force_async = force_async;
         req->async  = server_async( handle, &async->io, event, apc, apc_user, iosb_client_ptr(io) );
         req->oob    = !!(async->unix_flags & MSG_OOB);
-        status = wine_server_call( req );
+        status = server_call_unlocked( req );
         wait_handle = wine_server_ptr_handle( reply->wait );
         options     = reply->options;
         nonblocking = reply->nonblocking;
         async->ctrlrecv_options = reply->ctrlrecv_options;
     }
     SERVER_END_REQ;
+    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
 
     /* the server currently will never succeed immediately */
     assert(status == STATUS_ALERTED || status == STATUS_PENDING || NT_ERROR(status));
