@@ -5315,6 +5315,15 @@ static void test_memory_map( HDC hdc)
     ext.glUnmapBuffer( GL_ARRAY_BUFFER );
     check_gl_error( GL_INVALID_OPERATION );
 
+    if (!ext.glCopyBufferSubData)
+    {
+        skip( "glCopyBufferSubData not available\n" );
+        ext.glDeleteBuffers( 1, &src );
+        ext.glDeleteBuffers( 1, &dst );
+        wglMakeCurrent( hdc, old_rc );
+        return;
+    }
+
     ext.glBindBuffer( GL_ARRAY_BUFFER, dst );
     ext.glBufferData( GL_ARRAY_BUFFER, sizeof(data), NULL, GL_STATIC_DRAW );
 
