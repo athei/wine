@@ -1948,7 +1948,9 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 
     if (is_emulated_code( frame->pc ))
     {
-        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
+        EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)frame->pc };
+        CONTEXT *user_context = virtual_setup_exception( data, (void *)(frame->sp & ~15),
+                                                         sizeof(CONTEXT) + 16, &rec );
 
         data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
         user_context->ContextFlags = CONTEXT_FULL;
