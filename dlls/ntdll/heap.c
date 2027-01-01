@@ -940,14 +940,15 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
 
     if (block == first_block( subheap ) && !next && subheap != &heap->subheap)
     {
-        /* free the subheap if it's empty and not the main one, but keep one empty subheap, decommitted below:
-         * a program that frees and allocates again a block the other subheaps have no room for would
-         * otherwise map and unmap a subheap each time */
-        if (heap->spare && heap->spare != subheap && subheap_is_empty( heap->spare ))
+        if (subheap_size( subheap ) > HEAP_INITIAL_GROW_SIZE ||
+            (heap->spare && heap->spare != subheap && subheap_is_empty( heap->spare )))
         {
             void *addr = subheap_base( subheap );
             SIZE_T size = 0;
 
+            /* After a burst, allow the next growth to fit the spare budget. */
+            if (subheap_size( subheap ) > HEAP_INITIAL_GROW_SIZE)
+                heap->grow_size = HEAP_INITIAL_GROW_SIZE;
             list_remove( &subheap->entry );
             NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
             return STATUS_SUCCESS;
