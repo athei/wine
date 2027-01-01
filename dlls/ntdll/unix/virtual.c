@@ -24,6 +24,9 @@
 
 #include "config.h"
 
+#if defined(__aarch64__)
+# include <arm_neon.h>
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1095,6 +1098,29 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
             if (*vprot & mask) return (curr_idx - start_idx) << page_shift;
             curr_idx += pages_vprot_mask + 1;
             continue;
+        }
+#endif
+#if defined(__aarch64__) && defined(_WIN64)
+        /* Never cross a protection table boundary. On mismatch let the word
+         * scan below locate the first differing masked byte. */
+        if (end_idx - curr_idx >= 64)
+        {
+            SIZE_T left = min( end_idx - curr_idx, pages_vprot_mask + 1 - (curr_idx & pages_vprot_mask) );
+            uint8x16_t expected = vdupq_n_u8( *vprot );
+
+            while (left >= 64)
+            {
+                uint8x16_t diff = veorq_u8( vld1q_u8( vprot_ptr ), expected );
+                diff = vorrq_u8( diff, veorq_u8( vld1q_u8( vprot_ptr + 16 ), expected ) );
+                diff = vorrq_u8( diff, veorq_u8( vld1q_u8( vprot_ptr + 32 ), expected ) );
+                diff = vorrq_u8( diff, veorq_u8( vld1q_u8( vprot_ptr + 48 ), expected ) );
+
+                if (vmaxvq_u8( vandq_u8( diff, vdupq_n_u8( mask ) ) )) break;
+                curr_idx += 64;
+                vprot_ptr += 64;
+                left -= 64;
+            }
+            if (!left) continue;
         }
 #endif
         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
