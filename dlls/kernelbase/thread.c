@@ -634,7 +634,17 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetThreadStackGuarantee( ULONG *size )
         SetLastError( ERROR_INVALID_PARAMETER );
         return FALSE;
     }
-    if (new_size > prev_size) NtCurrentTeb()->GuaranteedStackBytes = (new_size + 4095) & ~4095;
+    if (new_size > prev_size)
+    {
+        /* ntdll raises the overflow for a guard page in the guaranteed part or in the page below it.
+         * A stack is committed down to a guard page that leaves only the default guarantee. */
+        char *guard = (char *)NtCurrentTeb()->DeallocationStack + new_size;
+        DWORD old_prot;
+
+        NtCurrentTeb()->GuaranteedStackBytes = new_size;
+        if (guard >= (char *)NtCurrentTeb()->Tib.StackLimit && guard + 4096 <= (char *)&old_prot)
+            VirtualProtect( guard, 4096, PAGE_READWRITE | PAGE_GUARD, &old_prot );
+    }
     return TRUE;
 }
 
