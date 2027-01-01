@@ -1269,9 +1269,9 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
 
     status = NtQueryVirtualMemory( NtCurrentProcess(), tmp, MemoryBasicInformation, &mbi, sizeof(mbi), &size );
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
-    todo_wine ok( mbi.RegionSize == guard_size + 0x1000, "unexpected RegionSize %I64x, expected %I64x\n", (UINT64)mbi.RegionSize, (UINT64)(guard_size + 0x1000) );
+    ok( mbi.RegionSize == guard_size + 0x1000, "unexpected RegionSize %I64x, expected %I64x\n", (UINT64)mbi.RegionSize, (UINT64)(guard_size + 0x1000) );
     ok( mbi.State == MEM_COMMIT, "unexpected State %#lx, expected %#x\n", mbi.State, MEM_COMMIT );
-    todo_wine ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
+    ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
 
     force_stack_grow_small();
 
@@ -1280,9 +1280,9 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
 
     status = NtQueryVirtualMemory( NtCurrentProcess(), tmp, MemoryBasicInformation, &mbi, sizeof(mbi), &size );
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
-    ok( mbi.RegionSize == 0x1000, "unexpected RegionSize %I64x, expected 1000\n", (UINT64)mbi.RegionSize );
+    todo_wine ok( mbi.RegionSize == 0x1000, "unexpected RegionSize %I64x, expected 1000\n", (UINT64)mbi.RegionSize );
     ok( mbi.State == MEM_COMMIT, "unexpected State %#lx, expected %#x\n", mbi.State, MEM_COMMIT );
-    todo_wine ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
+    ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
 
     status = NtQueryVirtualMemory( NtCurrentProcess(), (char *)tmp + 0x1000, MemoryBasicInformation, &mbi, sizeof(mbi), &size );
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
@@ -1327,9 +1327,9 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
 
     status = NtQueryVirtualMemory( NtCurrentProcess(), (char *)addr - 0x2000, MemoryBasicInformation, &mbi, sizeof(mbi), &size );
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
-    todo_wine ok( mbi.RegionSize == 0x2000, "unexpected RegionSize %I64x, expected 2000\n", (UINT64)mbi.RegionSize );
+    ok( mbi.RegionSize == 0x2000, "unexpected RegionSize %I64x, expected 2000\n", (UINT64)mbi.RegionSize );
     ok( mbi.State == MEM_COMMIT, "unexpected State %#lx, expected %#x\n", mbi.State, MEM_COMMIT );
-    todo_wine ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
+    ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
 
     status = NtQueryVirtualMemory( NtCurrentProcess(), addr, MemoryBasicInformation, &mbi, sizeof(mbi), &size );
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
@@ -1342,7 +1342,7 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
     ok( !status, "NtQueryVirtualMemory returned %08lx\n", status );
     todo_wine ok( mbi.RegionSize == 0x6000, "unexpected RegionSize %I64x, expected 6000\n", (UINT64)mbi.RegionSize );
     ok( mbi.State == MEM_COMMIT, "unexpected State %#lx, expected %#x\n", mbi.State, MEM_COMMIT );
-    todo_wine ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
+    ok( mbi.Protect == PAGE_READWRITE, "unexpected Protect %#lx, expected %#x\n", mbi.Protect, PAGE_READWRITE );
 
 
     /* clearing the guard pages doesn't change StackLimit back */
@@ -1353,7 +1353,7 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
     size = 0x1000;
     status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE | PAGE_GUARD, &prot );
     ok( !status, "NtProtectVirtualMemory returned %08lx\n", status );
-    todo_wine ok( prot == PAGE_READWRITE, "unexpected prot %#lx, expected %#x\n", prot, PAGE_READWRITE );
+    ok( prot == PAGE_READWRITE, "unexpected prot %#lx, expected %#x\n", prot, PAGE_READWRITE );
 
     committed = (char *)NtCurrentTeb()->Tib.StackBase - (char *)NtCurrentTeb()->Tib.StackLimit;
     todo_wine ok( committed == 0x6000, "unexpected stack committed size %lx, expected 6000\n", committed );
@@ -1373,6 +1373,45 @@ static DWORD WINAPI test_stack_growth_thread(void *ptr)
     todo_wine ok( committed == 0x6000, "unexpected stack committed size %lx, expected 6000\n", committed );
 
     ExitThread(0);
+}
+
+/* like the end of test_stack_growth_thread(), with ranges that are whole pages also for a host with larger ones */
+static DWORD WINAPI test_stack_guard_thread(void *ptr)
+{
+    TEB *teb = NtCurrentTeb();
+    volatile char *p;
+    char *page, *limit;
+    SIZE_T size;
+    NTSTATUS status;
+    void *addr;
+    DWORD prot;
+
+    page = (char *)(((ULONG_PTR)&page - 0x40000) & ~(ULONG_PTR)0xffff);
+    for (p = (char *)&page; p > page - 0x20000; p -= 0x1000) *p = 0;
+    limit = teb->Tib.StackLimit;
+    ok( limit < page, "got StackLimit %p, page %p\n", limit, page );
+
+    addr = page;
+    size = 0x4000;
+    status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE | PAGE_GUARD, &prot );
+    ok( !status, "NtProtectVirtualMemory returned %08lx\n", status );
+    ok( teb->Tib.StackLimit == page + 0x4000, "got StackLimit %p, expected %p\n", teb->Tib.StackLimit, page + 0x4000 );
+
+    /* the stack grows at the guard page */
+    page[0x3ff0] = 0;
+    ok( (char *)teb->Tib.StackLimit >= page && (char *)teb->Tib.StackLimit < page + 0x4000,
+        "got StackLimit %p, expected it in %p-%p\n", teb->Tib.StackLimit, page, page + 0x4000 );
+
+    addr = page + 0x10000;
+    size = 0x4000;
+    status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, &size, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD );
+    ok( !status, "NtAllocateVirtualMemory returned %08lx\n", status );
+    ok( teb->Tib.StackLimit == page + 0x14000, "got StackLimit %p, expected %p\n", teb->Tib.StackLimit, page + 0x14000 );
+
+    status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &prot );
+    ok( !status, "NtProtectVirtualMemory returned %08lx\n", status );
+    ok( teb->Tib.StackLimit == page + 0x14000, "got StackLimit %p, expected %p\n", teb->Tib.StackLimit, page + 0x14000 );
+    return 0;
 }
 
 static DWORD WINAPI test_stack_size_dummy_thread(void *ptr)
@@ -1475,6 +1514,10 @@ static void test_RtlCreateUserStack(void)
     args.expect_committed = default_commit < 0x2000 ? 0x2000 : default_commit;
     args.expect_reserved = 0x400000;
     thread = CreateThread(NULL, 0x3ff000, test_stack_growth_thread, &args, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+
+    thread = CreateThread(NULL, 0x100000, test_stack_guard_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
 

@@ -5285,6 +5285,36 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct 
 
 
 /***********************************************************************
+ *           set_stack_limit
+ */
+static void set_stack_limit( struct thread_data *data, struct thread_stack_info *stack_info, char *limit )
+{
+    if (stack_info->is_wow)
+    {
+        WOW_TEB *wow_teb = get_wow_teb( data->teb );
+        wow_teb->Tib.StackLimit = PtrToUlong( limit );
+    }
+    else data->teb->Tib.StackLimit = limit;
+}
+
+
+/***********************************************************************
+ *           update_guarded_stack
+ *
+ * A guard page that a program sets in the used part of its stack is where the stack grows from then on.
+ */
+static void update_guarded_stack( char *base, size_t size )
+{
+    struct thread_data *data = get_thread_data();
+    struct thread_stack_info stack_info;
+
+    if (!is_inside_thread_stack( data, base, &stack_info )) return;
+    if (base + size > stack_info.limit && base + size < stack_info.end)
+        set_stack_limit( data, &stack_info, base + size );
+}
+
+
+/***********************************************************************
  *           grow_thread_stack
  */
 static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct thread_stack_info *stack_info )
@@ -5306,12 +5336,7 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
         mprotect_range( page, stack_info->guaranteed, 0, 0 );
         ret = STATUS_STACK_OVERFLOW;
     }
-    if (stack_info->is_wow)
-    {
-        WOW_TEB *wow_teb = get_wow_teb( data->teb );
-        wow_teb->Tib.StackLimit = PtrToUlong( page );
-    }
-    else data->teb->Tib.StackLimit = page;
+    set_stack_limit( data, stack_info, page );
     return ret;
 }
 
@@ -6208,6 +6233,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             }
             SERVER_END_REQ;
         }
+        if (!status && (protect & PAGE_GUARD)) update_guarded_stack( base, size );
     }
 
     if (!status && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
@@ -6658,6 +6684,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
             old = get_win32_prot( vprot | get_page_trap( base ), view->protect );
             status = set_protection( view, base, size, new_prot,
                                      (new_prot & PAGE_WINE_TRAP_WRITES) && get_cross_process_work_list() );
+            if (!status && (new_prot & PAGE_GUARD)) update_guarded_stack( base, size );
         }
         else status = STATUS_NOT_COMMITTED;
     }

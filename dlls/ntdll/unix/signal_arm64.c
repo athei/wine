@@ -2144,9 +2144,10 @@ void syscall_dispatcher_return_slowpath(void)
  * the restore flags again after this function, so a kill that waits for them
  * is seen.
  *
- * Pages between the stack limits can still be inaccessible. A fault on them
- * leaves this function through handle_syscall_fault(), and the dispatcher
- * calls it again. Windows on ARM64 ends the process then.
+ * A guard page below StackLimit makes the stack grow. Other pages of the stack
+ * can still be inaccessible. A fault on them leaves this function through
+ * handle_syscall_fault(), and the dispatcher calls it again. Windows on ARM64
+ * ends the process then.
  */
 void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
 {
@@ -2166,7 +2167,7 @@ void syscall_dispatcher_return_emulation( struct syscall_frame *frame )
     defer_signals( data );
     user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
     if (data->aborted || !is_emulated_code( frame->pc ) ||
-        frame->sp < sizeof(CONTEXT) + 16 || (void *)user_context < teb->Tib.StackLimit ||
+        frame->sp < sizeof(CONTEXT) + 16 || (void *)user_context < teb->DeallocationStack ||
         (void *)frame->sp > teb->Tib.StackBase)
     {
         allow_signals( data );
