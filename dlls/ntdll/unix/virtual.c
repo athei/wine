@@ -5046,10 +5046,11 @@ static BOOL sleep_before( const LARGE_INTEGER *end )
  * waiters of the object. The signal that ends it was put off until then, so it
  * starts no other change. A thread that is stuck keeps the process for a second.
  *
- * The counter also covers a thread that changes its own context, which takes no
- * time and no lock, and one that returns to emulated code. That one can fault on
- * the stack of the program and then waits for virtual_mutex, which is held here.
- * It changes no msync object, so don't wait for it.
+ * The counter also covers a thread that changes its own context or forks, which
+ * takes little time and none of ntdll's locks, and one that returns to emulated
+ * code. That one can fault on the stack of the program and then waits for
+ * virtual_mutex, which is held here. It changes no msync object, so don't wait
+ * for it.
  */
 void virtual_finish_msync_changes(void)
 {

@@ -398,6 +398,24 @@ static BOOL is_unix_console_handle( HANDLE handle )
 
 
 /***********************************************************************
+ *           fork_process
+ *
+ * fork() holds the locks of libmalloc on macOS, and a system APC in the handler
+ * of SIGUSR1 can need them. The child keeps the signals put off until it execs,
+ * the server sends it none.
+ */
+static pid_t fork_process(void)
+{
+    struct thread_data *data = get_thread_data();
+    pid_t pid;
+
+    defer_signals( data );
+    if ((pid = fork())) allow_signals( data );
+    return pid;
+}
+
+
+/***********************************************************************
  *           spawn_process
  */
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
@@ -416,7 +434,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
 
-    if (!(pid = fork()))  /* child */
+    if (!(pid = fork_process()))  /* child */
     {
         if (!(pid = fork()))  /* grandchild */
         {
@@ -482,7 +500,7 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
         fcntl( fd[1], F_SETFD, FD_CLOEXEC );
     }
 
-    if (!(pid = fork()))
+    if (!(pid = fork_process()))
     {
         /* in child */
         close( fd[0] );
@@ -586,7 +604,7 @@ static NTSTATUS fork_and_exec( OBJECT_ATTRIBUTES *attr, const char *unix_name, i
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
 
-    if (!(pid = fork()))  /* child */
+    if (!(pid = fork_process()))  /* child */
     {
         if (!(pid = fork()))  /* grandchild */
         {
