@@ -1650,7 +1650,6 @@ static void install_root_pnp_devices(void)
     {
         {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf", L"winebth"},
         {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf", L"winebus"},
-        {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf", L"wineusb"},
     };
     SP_DEVINFO_DATA device = {sizeof(device)};
     unsigned int i;
