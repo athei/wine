@@ -6520,12 +6520,8 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
 }
 
 
-/***********************************************************************
- *             NtProtectVirtualMemory   (NTDLL.@)
- *             ZwProtectVirtualMemory   (NTDLL.@)
- */
-NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
-                                        ULONG new_prot, ULONG *old_prot )
+static NTSTATUS protect_memory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
+                                ULONG new_prot, ULONG *old_prot, BOOL data_only )
 {
     struct file_view *view;
     sigset_t sigset;
@@ -6577,6 +6573,17 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         /* Make sure all the pages are committed */
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
+            /* The emulator holds its thread creation lock. Only change private
+             * data here. Return before any mutation if JIT coordination is needed. */
+            if (data_only)
+            {
+                SIZE_T offset;
+                if (view->protect & (SEC_FILE | SEC_IMAGE | SEC_RESERVE | SEC_COMMIT | VPROT_SYSTEM))
+                    goto retry;
+                for (offset = 0; offset < size; offset += page_size)
+                    if ((get_page_vprot( base + offset ) & VPROT_EXEC) || get_page_trap( base + offset ))
+                        goto retry;
+            }
             /* Another process may give the pages this protection back, so it has to be the one the program
              * gave them, not that of a trap. The emulator lifts its traps before the program's own calls. */
             old = get_win32_prot( vprot | get_page_trap( base ), view->protect );
@@ -6599,6 +6606,21 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
     }
     else *old_prot = PAGE_NOACCESS;
     return status;
+
+retry:
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return STATUS_RETRY;
+}
+
+
+/***********************************************************************
+ *             NtProtectVirtualMemory   (NTDLL.@)
+ *             ZwProtectVirtualMemory   (NTDLL.@)
+ */
+NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
+                                        ULONG new_prot, ULONG *old_prot )
+{
+    return protect_memory( process, addr_ptr, size_ptr, new_prot, old_prot, FALSE );
 }
 
 
@@ -8260,6 +8282,24 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
 
     switch (info_class)
     {
+#ifdef __aarch64__
+    case VmWineProtectData:
+    {
+        MEMORY_RANGE_ENTRY range;
+        ULONG prot;
+
+        if (process != NtCurrentProcess() || count != 1 || size != sizeof(prot) || !addresses || !ptr)
+            return STATUS_INVALID_PARAMETER;
+        range = *addresses;
+        prot = *(ULONG *)ptr;
+        if ((prot != PAGE_READONLY && prot != PAGE_READWRITE) || !range.NumberOfBytes ||
+            range.NumberOfBytes > 1024 * 1024 || (((UINT_PTR)range.VirtualAddress | range.NumberOfBytes) & page_mask) ||
+            is_beyond_limit( range.VirtualAddress, range.NumberOfBytes, working_set_limit ))
+            return STATUS_RETRY;
+        return protect_memory( process, &range.VirtualAddress, &range.NumberOfBytes, prot, ptr, TRUE );
+    }
+#endif
+
     case VmPrefetchInformation:
         if (!ptr) return STATUS_INVALID_PARAMETER_5;
         if (size != sizeof(ULONG)) return STATUS_INVALID_PARAMETER_6;

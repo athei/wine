@@ -2554,6 +2554,9 @@ typedef enum
     VmPhysicalContiguityInformation,
     VmVirtualMachinePrepopulateInformation,
     VmRemoveFromWorkingSetInformation,
+#ifdef __WINESRC__
+    VmWineProtectData = 1102,
+#endif
 } VIRTUAL_MEMORY_INFORMATION_CLASS, *PVIRTUAL_MEMORY_INFORMATION_CLASS;
 
 typedef struct _MEMORY_RANGE_ENTRY
