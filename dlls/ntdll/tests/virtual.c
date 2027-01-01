@@ -3795,27 +3795,28 @@ static DWORD WINAPI terminate_process_thread(void *arg)
 
 /* Map into a process while it does something else, until it ends or for a time in ms. A call that gets
  * no answer blocks for good, the time limit of the test runner has to end the test then. */
-static NTSTATUS map_into_process(HANDLE mapping, HANDLE process, DWORD time, unsigned int *done)
+static NTSTATUS map_into_process(HANDLE mapping, HANDLE process, ULONG protect, DWORD time, unsigned int *done)
 {
     NTSTATUS status = STATUS_SUCCESS;
     DWORD start = GetTickCount();
 
-    for (*done = 0; !status && GetTickCount() - start < time; ++*done)
+    for (*done = 0; NT_SUCCESS(status) && GetTickCount() - start < time; ++*done)
     {
         LARGE_INTEGER offset = {{0}};
         SIZE_T size = 0;
         void *ptr = NULL;
 
-        status = NtMapViewOfSection(mapping, process, &ptr, 0, 0, &offset, &size, 1, 0, PAGE_READWRITE);
-        if (!status) status = NtUnmapViewOfSection(process, ptr);
+        status = NtMapViewOfSection(mapping, process, &ptr, 0, 0, &offset, &size, 1, 0, protect);
+        if (NT_SUCCESS(status)) status = NtUnmapViewOfSection(process, ptr);
     }
     return status;
 }
 
 static void test_map_into_busy_process(void)
 {
-    HANDLE mapping, process, thread;
+    HANDLE mapping, process, thread, file;
     unsigned int i, done;
+    char path[MAX_PATH];
     NTSTATUS status;
     DWORD ret;
 
@@ -3824,7 +3825,7 @@ static void test_map_into_busy_process(void)
 
     /* the process maps views itself, for much longer */
     process = create_target_process("map");
-    status = map_into_process(mapping, process, 3000, &done);
+    status = map_into_process(mapping, process, PAGE_READWRITE, 3000, &done);
     ok(!status, "got %#lx after %u calls\n", status, done);
     ret = WaitForSingleObject(process, 0);
     ok(ret == WAIT_TIMEOUT, "process has ended\n");
@@ -3837,13 +3838,34 @@ static void test_map_into_busy_process(void)
     {
         process = create_target_process("sleep");
         thread = CreateThread(NULL, 0, terminate_process_thread, process, 0, NULL);
-        status = map_into_process(mapping, process, 10000, &done);
+        status = map_into_process(mapping, process, PAGE_READWRITE, 10000, &done);
         ok(status == STATUS_PROCESS_IS_TERMINATING, "%u: got %#lx after %u calls\n", i, status, done);
         WaitForSingleObject(thread, INFINITE);
         CloseHandle(thread);
         CloseHandle(process);
     }
+    CloseHandle(mapping);
 
+    /* an image, into processes that start and then open files, for which Wine allocates memory */
+    GetSystemDirectoryA(path, sizeof(path));
+    strcat(path, "\\ntdll.dll");
+    file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0);
+    ok(file != INVALID_HANDLE_VALUE, "failed to open %s\n", path);
+    mapping = CreateFileMappingA(file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL);
+    ok(mapping != 0, "CreateFileMapping failed\n");
+    CloseHandle(file);
+
+    for (i = 0; i < 10; i++)
+    {
+        process = create_target_process("open");
+        status = map_into_process(mapping, process, PAGE_READONLY, 200, &done);
+        ok(NT_SUCCESS(status), "%u: got %#lx after %u calls\n", i, status, done);
+        ret = WaitForSingleObject(process, 0);
+        ok(ret == WAIT_TIMEOUT, "%u: process has ended\n", i);
+        TerminateProcess(process, 0);
+        WaitForSingleObject(process, 5000);
+        CloseHandle(process);
+    }
     CloseHandle(mapping);
 }
 
@@ -3867,7 +3889,18 @@ START_TEST(virtual)
             HANDLE mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
             unsigned int done;
 
-            map_into_process(mapping, GetCurrentProcess(), 60000, &done);
+            map_into_process(mapping, GetCurrentProcess(), PAGE_READWRITE, 60000, &done);
+            return;
+        }
+        if (!strcmp(argv[2], "open"))
+        {
+            DWORD start = GetTickCount();
+            char path[MAX_PATH];
+
+            GetSystemDirectoryA(path, sizeof(path));
+            strcat(path, "\\ntdll.dll");
+            while (GetTickCount() - start < 60000)
+                CloseHandle(CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0));
             return;
         }
         return;

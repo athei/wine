@@ -744,6 +744,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
                                                           call->map_view.alloc_type, call->map_view.prot );
             result->map_view.addr = wine_server_client_ptr( addr );
             result->map_view.size = size;
+            if (result->map_view.status == STATUS_RETRY) result->type = APC_NONE;
         }
         else result->map_view.status = STATUS_INVALID_PARAMETER;
         if (!self) NtClose( wine_server_ptr_handle(call->map_view.handle) );
@@ -792,6 +793,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
                                                            call->map_view_ex.prot, ext, count );
         result->map_view_ex.addr = wine_server_client_ptr( addr );
         result->map_view_ex.size = size;
+        if (result->map_view_ex.status == STATUS_RETRY) result->type = APC_NONE;
         if (!self) NtClose( wine_server_ptr_handle(call->map_view_ex.handle) );
         break;
     }
@@ -803,6 +805,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
                                                                call->unmap_view.flags, !self );
         else
             result->unmap_view.status = STATUS_INVALID_PARAMETER;
+        if (result->unmap_view.status == STATUS_RETRY) result->type = APC_NONE;
         break;
     case APC_CREATE_THREAD:
     {
@@ -1044,6 +1047,8 @@ NTSTATUS WINAPI NtTestAlert(void)
  */
 unsigned int server_queue_process_apc( HANDLE process, const union apc_call *call, union apc_result *result )
 {
+    unsigned int attempts = 0;
+
     for (;;)
     {
         unsigned int ret;
@@ -1087,7 +1092,12 @@ unsigned int server_queue_process_apc( HANDLE process, const union apc_call *cal
 
             server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
 
-            if (!ret && result->type == APC_NONE) continue;  /* APC didn't run, try again */
+            if (!ret && result->type == APC_NONE)  /* APC didn't run, try again */
+            {
+                if (++attempts == 1000) return STATUS_RETRY;
+                usleep( 1000 );
+                continue;
+            }
         }
         return ret;
     }

@@ -148,6 +148,8 @@ struct thread_data
     enum killed_in killed_in;
     BOOL         async_io;          /* the thread has started asynchronous I/O */
     BOOL         emulation_return;  /* the thread writes the context for KiUserEmulationDispatcher() */
+    void        *usr1_context;      /* context that usr1_handler() interrupted, while it runs system APCs */
+    ULONG        usr1_deferred;     /* tick count when it first put off a system APC, or 0 */
     void        *stack;             /* stacks from NtCreateThreadEx(), the TEB can name others later */
     void        *wow_stack;
     struct list  killed_entry;      /* entry in killed_threads */
@@ -575,6 +577,12 @@ static inline BOOL defer_signal( struct thread_data *data, int signal )
     if (data->deferred_signal != SIGQUIT) data->deferred_signal = signal;
     return TRUE;
 }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+extern BOOL defer_system_apc(void);
+#else
+static inline BOOL defer_system_apc(void) { return FALSE; }
+#endif
 
 static inline CLIENT_ID make_client_id( ULONG pid, ULONG tid )
 {

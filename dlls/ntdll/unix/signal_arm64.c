@@ -52,7 +52,9 @@
 # include <sys/ucontext.h>
 #endif
 #ifdef __APPLE__
+# include <dlfcn.h>
 # include <os/arch/arm64.h>
+# include <mach-o/getsect.h>
 #endif
 
 #include "ntstatus.h"
@@ -1757,6 +1759,59 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
 }
 
 
+#ifdef __APPLE__
+
+static ULONG_PTR malloc_code_start, malloc_code_end;
+
+static inline BOOL is_malloc_code( ULONG_PTR addr )
+{
+    addr &= ((ULONG_PTR)1 << 47) - 1;  /* system libraries sign their return addresses */
+    return addr >= malloc_code_start && addr < malloc_code_end;
+}
+
+
+static BOOL is_malloc_interrupted( struct thread_data *data, const ucontext_t *sigcontext )
+{
+    ULONG_PTR *frame, sp = SP_sig(sigcontext), top;
+
+    if (!is_inside_syscall( data, sp )) return FALSE;
+    if (is_malloc_code( PC_sig(sigcontext) ) || is_malloc_code( LR_sig(sigcontext) )) return TRUE;
+
+    /* libmalloc calls other libraries too */
+    if (data->teb) top = (ULONG_PTR)get_syscall_frame( data );
+    else top = (ULONG_PTR)pthread_get_stackaddr_np( pthread_self() );
+    for (frame = (ULONG_PTR *)FP_sig(sigcontext);
+         (ULONG_PTR)frame >= sp && (ULONG_PTR)frame < top - 2 * sizeof(*frame) && !((ULONG_PTR)frame & 7);
+         frame = (ULONG_PTR *)frame[0])
+    {
+        if (is_malloc_code( frame[1] )) return TRUE;
+        sp = (ULONG_PTR)(frame + 2);
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *           defer_system_apc
+ *
+ * Check whether a system APC that needs malloc() has to wait, because it runs in
+ * usr1_handler() and the signal interrupted libmalloc. The thread can hold one of
+ * its locks then, and macOS kills a process that takes an os_unfair_lock twice.
+ * A suspended thread stays in the handler. It rarely holds a lock, so the APC
+ * runs after a short time there.
+ */
+BOOL defer_system_apc(void)
+{
+    struct thread_data *data = get_thread_data();
+
+    if (!data->usr1_context || !is_malloc_interrupted( data, data->usr1_context )) return FALSE;
+    if (!data->usr1_deferred) data->usr1_deferred = max( NtGetTickCount(), 1 );
+    return NtGetTickCount() - data->usr1_deferred < 100;
+}
+
+#endif  /* __APPLE__ */
+
+
 /**********************************************************************
  *		usr1_handler
  *
@@ -1809,6 +1864,8 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         PC_sig(sigcontext) = REGn_sig(3, sigcontext);
     }
 
+    data->usr1_context = sigcontext;
+    data->usr1_deferred = 0;
     if (!data->teb)
     {
         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
@@ -1837,6 +1894,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             /* a thread killed while it is suspended here */
             if (_setjmp( jmp ))
             {
+                data->usr1_context = NULL;
                 end_at_unix_call_return( data, saved_errno );
                 leave_handler( data, sigcontext );
                 return;
@@ -1853,10 +1911,12 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
         set_killed_in_user_mode( data );  /* if it is killed in the wait */
         wait_suspend( &context );
+        data->usr1_context = NULL;
         data->killed_in = KILLED_IN_CALL;
         restore_context( data, &context, sigcontext );
         return;
     }
+    data->usr1_context = NULL;
     leave_handler( data, sigcontext );
 }
 
@@ -2061,6 +2121,14 @@ void signal_free_thread( TEB *teb )
 void signal_init_process( TEB *teb )
 {
     struct sigaction sig_act;
+#ifdef __APPLE__
+    unsigned long size;
+    Dl_info info;
+
+    if (dladdr( malloc, &info ) &&
+        (malloc_code_start = (ULONG_PTR)getsegmentdata( info.dli_fbase, "__TEXT", &size )))
+        malloc_code_end = malloc_code_start + size;
+#endif
 
     alloc_syscall_frame( sizeof(struct syscall_frame) );
     signal_alloc_thread( teb );

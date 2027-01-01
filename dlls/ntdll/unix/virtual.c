@@ -3755,6 +3755,7 @@ static void free_pe_mapping_info( struct pe_mapping_info *info )
  *
  * Only a mapping of an image has a pe_mapping_info. The others must not use malloc():
  * a system APC maps them in a signal handler, which may have interrupted malloc().
+ * An image then gets STATUS_RETRY, and the caller of the APC tries again.
  */
 static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigned int *sec_flags,
                                       mem_size_t *full_size, struct pe_mapping_info **info_ret )
@@ -3785,6 +3786,7 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
             info->nt_name.Length = info->nt_name.MaximumLength = reply->name_len;
         }
         SERVER_END_REQ;
+        if (!status && total && defer_system_apc()) status = STATUS_RETRY;
         if (!status && total <= size) break;
         if (info->shared_file) NtClose( info->shared_file );
         if (info != &buffer.info) free( info );
@@ -7765,6 +7767,12 @@ NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags, BOOL fo
             server_leave_uninterrupted_section( &virtual_mutex, &sigset );
             return STATUS_SUCCESS;
         }
+    }
+
+    if (view->protect & SEC_IMAGE && get_builtin_module( view->base ) && defer_system_apc())
+    {
+        status = STATUS_RETRY;  /* the entry in builtin_modules can't be freed now */
+        goto done;
     }
 
     /* Once the server has dropped the last view that can write a section, it tells other processes
