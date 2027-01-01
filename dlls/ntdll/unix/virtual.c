@@ -2311,9 +2311,16 @@ static CROSS_PROCESS_WORK_LIST *get_cross_process_work_list(void)
  *
  * Queue work for the emulator of this process, as another process does. Only changes the shared list,
  * without a lock, so it can be called from a signal handler.
+ *
+ * A thread looks at the list when it enters emulated code. In a system APC that a signal runs inside of
+ * emulated code, it has to leave that code for it. The doorbell does that before the next call, jump
+ * back or return of the program, which can get to code that is out of date. A jump forward inside of
+ * the same compiled code does not check it.
  */
 static void queue_emulator_work( UINT id, void *addr, size_t size, ULONG arg0, ULONG arg1 )
 {
+    struct thread_data *data = get_thread_data();
+    CHPE_V2_CPU_AREA_INFO *cpu_area;
     CROSS_PROCESS_WORK_LIST *list = get_cross_process_work_list();
     CROSS_PROCESS_WORK_ENTRY *entry;
     CROSS_PROCESS_WORK_HDR prev, new;
@@ -2349,6 +2356,9 @@ static void queue_emulator_work( UINT id, void *addr, size_t size, ULONG arg0, U
         else new.first = prev.first | CROSS_PROCESS_LIST_FLUSH;  /* no free entry, drop all code */
         new.counter = prev.counter + 1;
     } while (InterlockedCompareExchange64( &list->work_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+
+    cpu_area = data && data->teb ? data->teb->ChpeV2CpuAreaInfo : NULL;
+    if (cpu_area && cpu_area->InSimulation && cpu_area->SuspendDoorbell) *cpu_area->SuspendDoorbell = -1;
 }
 
 

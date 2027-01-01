@@ -448,7 +448,13 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
         status = NtSetContextThread( GetCurrentThread(), context );
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     }
-    else status = NtSetContextThread( GetCurrentThread(), context );
+    else
+    {
+        /* not for a suspend, but for queued work, see queue_emulator_work() */
+        if (cpu_area && cpu_area->SuspendDoorbell && !cpu_area->InSyscallCallback && !cpu_area->InSimulation)
+            *cpu_area->SuspendDoorbell = 0;
+        status = NtSetContextThread( GetCurrentThread(), context );
+    }
 
     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
         frame->restore_flags |= CONTEXT_INTEGER;
