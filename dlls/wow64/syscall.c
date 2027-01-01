@@ -29,6 +29,7 @@
 #include "rtlsupportapi.h"
 #include "wine/unixlib.h"
 #include "wine/asm.h"
+#include "wine/exception.h"
 #include "wow64_private.h"
 #include "wine/debug.h"
 
@@ -195,10 +196,9 @@ static NTSTATUS get_context_return_value( void *wow_context )
 
 
 /**********************************************************************
- *           call_user_exception_dispatcher
+ *           setup_user_exception_dispatcher
  */
-static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECORD32 *rec, void *ctx32_ptr,
-                                                                  void *ctx64_ptr )
+static void setup_user_exception_dispatcher( EXCEPTION_RECORD32 *rec, void *ctx32_ptr, void *ctx64_ptr )
 {
     switch (current_machine)
     {
@@ -252,6 +252,8 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
 
             esp = LOWORD(ctx.SegSs) != ss32_sel ? NtCurrentTeb32()->SystemReserved1[0] : ctx.Esp;
             stack = (struct exc_stack_layout32 *)ULongToPtr( (esp - offsetof(struct exc_stack_layout32, context) - context_length) & ~3 );
+            /* from the top, the stack can have its guard page there and a reserved one below */
+            (void)((volatile char *)ULongToPtr( esp ))[-1];
             stack->rec_ptr     = PtrToUlong( &stack->rec );
             stack->context_ptr = PtrToUlong( &stack->context );
             stack->rec         = *rec;
@@ -304,6 +306,45 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
         }
         break;
     }
+}
+
+
+/**********************************************************************
+ *           frame_fault_filter
+ *
+ * Whether a fault at the write of an exception frame ends the process. It
+ * doesn't on the last page of the stack, after an overflow: Windows leaves more
+ * room for the handler of that, and only the thread is lost.
+ */
+static LONG CALLBACK frame_fault_filter( EXCEPTION_POINTERS *ptrs )
+{
+    EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
+
+    if (rec->ExceptionCode != STATUS_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    if (rec->ExceptionInformation[1] - NtCurrentTeb32()->DeallocationStack < 0x1000) return EXCEPTION_CONTINUE_SEARCH;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+
+/**********************************************************************
+ *           call_user_exception_dispatcher
+ *
+ * A fault at the write of the frame would be passed to the guest too, with
+ * another frame on the same stack.
+ */
+static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECORD32 *rec, void *ctx32_ptr,
+                                                                  void *ctx64_ptr )
+{
+    __TRY
+    {
+        setup_user_exception_dispatcher( rec, ctx32_ptr, ctx64_ptr );
+    }
+    __EXCEPT( frame_fault_filter )
+    {
+        ERR( "can't write the exception frame, code %lx addr %08lx\n", rec->ExceptionCode, rec->ExceptionAddress );
+        NtTerminateProcess( GetCurrentProcess(), STATUS_ACCESS_VIOLATION );
+    }
+    __ENDTRY
 }
 
 
