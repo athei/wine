@@ -61,6 +61,11 @@
     BOOL resizingFromLeft, resizingFromTop;
     BOOL adjustingToScreen;
     BOOL liveResizeForScreen;
+    /* The frame Cocoa moved the window to for a changed screen, empty when
+       there is none, and the frame and content rect it had before. */
+    NSRect screenChangeFrame;
+    NSRect screenChangeOldFrame;
+    NSRect screenChangeContentRect;
 
     void* ime_update;
     BOOL commandDone;

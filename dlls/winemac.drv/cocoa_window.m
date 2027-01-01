@@ -2032,6 +2032,8 @@ static inline BOOL stage_manager_enabled(void)
         }
 
         pendingOrderOut = FALSE;
+        /* Wine does not put a hidden window back. */
+        screenChangeFrame = NSZeroRect;
         miniaturizing = FALSE;
         restoreWhenMiniaturized = FALSE;
         if (keyLostToUndoneMinimize == self)
@@ -2102,14 +2104,30 @@ static inline BOOL stage_manager_enabled(void)
     - (BOOL) coversMenuBarScreen
     {
         NSScreen* screen = [[NSScreen screens] firstObject];
-        NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+        NSRect contentRect = [self contentRectForCovering];
 
         return screen && fullscreen && ![self isShaped] && screen_covered_by_rect(contentRect, @[screen]);
     }
 
+    /* The content rect that decides whether the window covers a screen.
+
+       Showing or hiding the menu bar changes the screens for Cocoa, which can
+       then move the window, inside -setPresentationOptions: already.  Wine
+       puts it back once the window's thread has handled the event of
+       -_displayChanged.  Judged by the frame it has until then, a window that
+       covers the screen would show the Dock and menu bar, and hide them when
+       it is back, which moves it again, without end.  So the rect it had
+       before the move counts as long as it is where Cocoa put it. */
+    - (NSRect) contentRectForCovering
+    {
+        if (adjustingToScreen || NSEqualRects(self.frame, screenChangeFrame))
+            return screenChangeContentRect;
+        return [self contentRectForFrameRect:self.wine_fractionalFrame];
+    }
+
     - (void) updateFullscreen
     {
-        NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+        NSRect contentRect = [self contentRectForCovering];
         BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
 
         if (nowFullscreen != fullscreen)
@@ -2170,6 +2188,9 @@ static inline BOOL stage_manager_enabled(void)
         if (!NSIsEmptyRect(contentRect))
         {
             NSRect frame, oldFrame;
+            BOOL movedForScreen = !NSIsEmptyRect(screenChangeFrame);
+
+            screenChangeFrame = NSZeroRect;
 
             oldFrame = self.wine_fractionalFrame;
             frame = [self frameRectForContentRect:contentRect];
@@ -2228,6 +2249,8 @@ static inline BOOL stage_manager_enabled(void)
                     [self windowDidResize:nil skipSizeMove:TRUE];
                 }
             }
+            else if (movedForScreen)
+                [self updateFullscreen];
         }
     }
 
@@ -2667,21 +2690,64 @@ static inline BOOL stage_manager_enabled(void)
     // see windowWillStartLiveResize:.
     - (id) _displayChanged
     {
+        NSArray* windows = [self windowsMovingAlong];
+
         TRACE("win %p/%p\n", self.hwnd, self);
-        macdrv_event* event = macdrv_create_event(REASSERT_WINDOW_POSITION, self);
 
-        [queue postEvent:event];
-        macdrv_release_event(event);
-
-        adjustingToScreen = TRUE;
+        for (WineWindow* window in windows)
+            [window willAdjustToScreen];
         @try
         {
             return [super _displayChanged];
         }
         @finally
         {
-            adjustingToScreen = FALSE;
+            for (WineWindow* window in windows)
+                [window didAdjustToScreen];
         }
+    }
+
+    /* Cocoa moves the child windows along with a window it adjusts, and
+       their children with them: this window and all of those. */
+    - (NSArray*) windowsMovingAlong
+    {
+        NSMutableArray* windows = [NSMutableArray arrayWithObject:self];
+        NSUInteger i;
+
+        for (i = 0; i < [windows count]; i++)
+        {
+            for (WineWindow* child in [windows[i] childWineWindows])
+            {
+                if (![windows containsObject:child])
+                    [windows addObject:child];
+            }
+        }
+        return windows;
+    }
+
+    /* Each window gets its REASSERT_WINDOW_POSITION here, also a child whose
+       own -_displayChanged comes after the move of its parent: it has to be
+       in the queue before the WINDOW_FRAME_CHANGED of that move. */
+    - (void) willAdjustToScreen
+    {
+        macdrv_event* event = macdrv_create_event(REASSERT_WINDOW_POSITION, self);
+
+        [queue postEvent:event];
+        macdrv_release_event(event);
+
+        screenChangeContentRect = [self contentRectForCovering];
+        screenChangeOldFrame = self.frame;
+        adjustingToScreen = TRUE;
+    }
+
+    - (void) didAdjustToScreen
+    {
+        adjustingToScreen = FALSE;
+        /* Wine puts back only a window that is on the screen. */
+        if (![self isVisible] || [self isMiniaturized])
+            screenChangeFrame = NSZeroRect;
+        else if (!NSEqualRects(self.frame, screenChangeOldFrame))
+            screenChangeFrame = self.frame;
     }
 
     - (BOOL) isExcludedFromWindowsMenu
@@ -2829,6 +2895,8 @@ static inline BOOL stage_manager_enabled(void)
         [self endWindowDragging];
         [controller windowWillOrderOut:self];
         orderedOutForMinimize = TRUE;
+        /* Wine does not put a minimized window back. */
+        screenChangeFrame = NSZeroRect;
         miniaturizing = FALSE;
         restoreWhenMiniaturized = FALSE;
         if (keyLostToUndoneMinimize == self)
@@ -3323,6 +3391,8 @@ static inline BOOL stage_manager_enabled(void)
 
         /* A miniaturized window is never also ordered out for a minimize. */
         orderedOutForMinimize = FALSE;
+        /* Wine does not put a minimized window back. */
+        screenChangeFrame = NSZeroRect;
         if (fullscreen && [self isOnActiveSpace])
             [controller updateFullscreenWindows];
 
