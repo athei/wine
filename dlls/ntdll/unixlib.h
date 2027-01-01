@@ -25,6 +25,10 @@
 
 struct _DISPATCHER_CONTEXT;
 
+/* What a thread has left of its stack to handle an overflow, unless it asked for more.
+ * The lowest guard page is the top page of it, the page below it is never used. */
+#define MIN_STACK_GUARANTEE 0x3000
+
 struct wine_dbg_write_params
 {
     const char  *str;

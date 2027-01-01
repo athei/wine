@@ -332,10 +332,10 @@ NTSTATUS WINAPI RtlCreateUserStack( SIZE_T commit, SIZE_T reserve, ULONG zero_bi
         void *addr;
         SIZE_T size = page_size;
 
-        addr = (char *)alloc.StackBase + page_size;
+        addr = (char *)alloc.StackBase + MIN_STACK_GUARANTEE;
         NtAllocateVirtualMemory( GetCurrentProcess(), &addr, 0, &size, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD );
-        addr = (char *)alloc.StackBase + 2 * page_size;
-        size = reserve - 2 * page_size;
+        addr = (char *)alloc.StackBase + MIN_STACK_GUARANTEE + page_size;
+        size = reserve - MIN_STACK_GUARANTEE - page_size;
         NtAllocateVirtualMemory( GetCurrentProcess(), &addr, 0, &size, MEM_COMMIT, PAGE_READWRITE );
 
         /* note: limit is lower than base since the stack grows down */
@@ -343,7 +343,7 @@ NTSTATUS WINAPI RtlCreateUserStack( SIZE_T commit, SIZE_T reserve, ULONG zero_bi
         stack->OldStackLimit = 0;
         stack->DeallocationStack = alloc.StackBase;
         stack->StackBase = (char *)alloc.StackBase + reserve;
-        stack->StackLimit = (char *)alloc.StackBase + 2 * page_size;
+        stack->StackLimit = (char *)alloc.StackBase + MIN_STACK_GUARANTEE + page_size;
     }
     return status;
 }

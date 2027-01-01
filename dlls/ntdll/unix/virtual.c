@@ -5128,7 +5128,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     struct file_view *view;
     NTSTATUS status;
     sigset_t sigset;
-    SIZE_T size;
+    SIZE_T size, guard = max( MIN_STACK_GUARANTEE, host_page_size );
 
     if (!reserve_size) reserve_size = main_image_info.MaximumStackSize;
     if (!commit_size) commit_size = main_image_info.CommittedStackSize;
@@ -5150,10 +5150,10 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     /* setup no access guard page */
     if (guard_page)
     {
-        reset_page_vprot( view->base, host_page_size );
-        set_page_vprot( (char *)view->base + host_page_size, host_page_size,
+        reset_page_vprot( view->base, guard );
+        set_page_vprot( (char *)view->base + guard, host_page_size,
                         VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
-        mprotect_range( view->base, 2 * host_page_size , 0, 0 );
+        mprotect_range( view->base, guard + host_page_size, 0, 0 );
     }
     VIRTUAL_DEBUG_DUMP_VIEW( view );
 
@@ -5162,7 +5162,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     stack->OldStackLimit = 0;
     stack->DeallocationStack = view->base;
     stack->StackBase = (char *)view->base + view->size;
-    stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : 0);
+    stack->StackLimit = (char *)view->base + (guard_page ? guard + host_page_size : 0);
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;
@@ -5267,7 +5267,7 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct 
 {
     TEB *teb;
     WOW_TEB *wow_teb;
-    size_t min_guaranteed = max( page_size * (is_win64 ? 2 : 1), host_page_size );
+    size_t min_guaranteed = max( MIN_STACK_GUARANTEE, host_page_size );
 
     if (!data || !(teb = data->teb)) return FALSE;
     stack->start = teb->DeallocationStack;
@@ -5324,9 +5324,10 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
 {
     NTSTATUS ret = 0;
     BYTE vprot = VPROT_READ | VPROT_WRITE | VPROT_COMMITTED;
+    char *guaranteed_end = stack_info->start + host_page_size + stack_info->guaranteed;
 
     alloc_pages_vprot( stack_info->start, page - stack_info->start );
-    if (page >= stack_info->start + host_page_size + stack_info->guaranteed)
+    if (page >= guaranteed_end)
     {
         set_page_vprot( page, host_page_size, vprot );
         set_page_vprot( page - host_page_size, host_page_size, vprot | VPROT_GUARD );
@@ -5334,9 +5335,14 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
     }
     else  /* inside guaranteed space -> overflow exception */
     {
+        char *end = min( guaranteed_end, stack_info->end );  /* a program's own stack can be smaller */
+
         page = stack_info->start + host_page_size;
-        set_page_vprot( page, stack_info->guaranteed, vprot );
-        mprotect_range( page, stack_info->guaranteed, 0, 0 );
+        if (page < end)
+        {
+            set_page_vprot( page, end - page, vprot );
+            mprotect_range( page, end - page, 0, 0 );
+        }
         ret = STATUS_STACK_OVERFLOW;
     }
     set_stack_limit( data, stack_info, page );
