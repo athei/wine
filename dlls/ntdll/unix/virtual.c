@@ -5471,6 +5471,69 @@ done:
 }
 
 
+static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_watch );
+
+/***********************************************************************
+ *           is_stack_writable
+ *
+ * Whether an exception frame can be written without a fault. Doesn't take virtual_mutex.
+ */
+static BOOL is_stack_writable( const char *stack, size_t size )
+{
+    const char *page = ROUND_ADDR( stack, host_page_mask );
+
+    if ((ULONG_PTR)stack + size < size) return FALSE;  /* the stack pointer was below the size */
+    for ( ; page < stack + size; page += host_page_size)
+        if (!(get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)) return FALSE;
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           make_stack_writable
+ *
+ * Do what the faults of the writes to an exception frame would do. The signal handler that writes it
+ * can't take them: the signal can be blocked, and the thread would then fault forever. Ends the process
+ * if the program can't write there either, as Windows does.
+ */
+static void make_stack_writable( struct thread_data *data, char *stack, size_t size,
+                                 struct thread_stack_info *stack_info, EXCEPTION_RECORD *rec )
+{
+    char *page, *start = ROUND_ADDR( stack, host_page_mask );
+    char *end = start + ROUND_SIZE( stack, size, host_page_mask );
+    BOOL has_write_watch = FALSE, writable = TRUE;
+    BYTE trap;
+
+    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    /* from the top, a stack that grows gets its next guard page below */
+    for (page = end; page > start; )
+    {
+        page -= host_page_size;
+        if (stack_info && (get_host_page_vprot( page ) & VPROT_GUARD) && grow_thread_stack( data, page, stack_info ))
+        {
+            rec->ExceptionCode = STATUS_STACK_OVERFLOW;
+            rec->NumberParameters = 0;
+        }
+        if ((trap = get_host_page_trap( page ))) release_page_trap( page, trap );
+    }
+    if ((ULONG_PTR)stack + size < size) writable = FALSE;
+    else if (find_view( start, 0 ))
+    {
+        writable = !check_write_access( stack, size, &has_write_watch );
+        if (writable && has_write_watch) update_write_watches( stack, size, size );
+    }
+#ifdef WX_EXCLUSIVE_HOST
+    else writable = (get_host_page_prot( start ) & VM_PROT_WRITE) != 0;
+#endif
+    mutex_unlock( &virtual_mutex );
+    if (writable) return;
+
+    ERR( "can't write the exception frame, code %x addr %p stack %p\n",
+         rec->ExceptionCode, rec->ExceptionAddress, stack );
+    NtTerminateProcess( GetCurrentProcess(), STATUS_ACCESS_VIOLATION );
+}
+
+
 /***********************************************************************
  *           virtual_setup_exception
  */
@@ -5489,7 +5552,9 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
               rec->ExceptionAddress, stack, data->teb->DeallocationStack,
               data->teb->Tib.StackLimit, data->teb->Tib.StackBase );
-        return stack - size;
+        stack -= size;
+        if (!is_stack_writable( stack, size )) make_stack_writable( data, stack, size, NULL, rec );
+        return stack;
     }
 
     stack -= size;
@@ -5502,17 +5567,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
              diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
         crash_thread();
     }
-    else if (stack < stack_info.limit)
-    {
-        char *page = ROUND_ADDR( stack, host_page_mask );
-        mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
-        if ((get_host_page_vprot( page ) & VPROT_GUARD) && grow_thread_stack( data, page, &stack_info ))
-        {
-            rec->ExceptionCode = STATUS_STACK_OVERFLOW;
-            rec->NumberParameters = 0;
-        }
-        mutex_unlock( &virtual_mutex );
-    }
+    if (!is_stack_writable( stack, size )) make_stack_writable( data, stack, size, &stack_info, rec );
 #if defined(VALGRIND_MAKE_MEM_UNDEFINED)
     VALGRIND_MAKE_MEM_UNDEFINED( stack, size );
 #elif defined(VALGRIND_MAKE_WRITABLE)
