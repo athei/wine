@@ -5593,7 +5593,8 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
 
     stack -= size;
 
-    if (stack < stack_info.start + host_page_size)
+    if (stack < stack_info.start ||
+        (stack < stack_info.start + host_page_size && !is_stack_writable( stack, size )))
     {
         /* stack overflow on last page, unrecoverable */
         UINT diff = stack_info.start + host_page_size - stack;
