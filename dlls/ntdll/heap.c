@@ -294,6 +294,7 @@ struct heap
     struct list      large_list;    /* Large blocks list */
     SIZE_T           grow_size;     /* Size of next subheap for growing heap */
     SIZE_T           min_size;      /* Minimum committed size */
+    SUBHEAP         *spare;         /* Sub-heap kept when it became empty */
     DWORD            magic;         /* Magic number */
     DWORD            pending_pos;   /* Position in pending free requests ring */
     struct block   **pending_free;  /* Ring buffer for pending free requests */
@@ -906,6 +907,12 @@ static struct block *heap_delay_free( struct heap *heap, ULONG flags, struct blo
 }
 
 
+static BOOL subheap_is_empty( const SUBHEAP *subheap )
+{
+    struct block *block = first_block( subheap );
+    return (block_get_flags( block ) & BLOCK_FLAG_FREE) && !next_block( subheap, block );
+}
+
 static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *block )
 {
     SUBHEAP *subheap = block_get_subheap( heap, block );
@@ -933,13 +940,20 @@ static NTSTATUS heap_free_block( struct heap *heap, ULONG flags, struct block *b
 
     if (block == first_block( subheap ) && !next && subheap != &heap->subheap)
     {
-        /* free the subheap if it's empty and not the main one */
-        void *addr = subheap_base( subheap );
-        SIZE_T size = 0;
+        if (subheap_size( subheap ) > HEAP_INITIAL_GROW_SIZE ||
+            (heap->spare && heap->spare != subheap && subheap_is_empty( heap->spare )))
+        {
+            void *addr = subheap_base( subheap );
+            SIZE_T size = 0;
 
-        list_remove( &subheap->entry );
-        NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
-        return STATUS_SUCCESS;
+            /* After a burst, allow the next growth to fit the spare budget. */
+            if (subheap_size( subheap ) > HEAP_INITIAL_GROW_SIZE)
+                heap->grow_size = HEAP_INITIAL_GROW_SIZE;
+            list_remove( &subheap->entry );
+            NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
+            return STATUS_SUCCESS;
+        }
+        heap->spare = subheap;
     }
 
     block_init_free( block, flags, subheap, block_size );
@@ -1529,6 +1543,7 @@ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T 
     heap->magic         = HEAP_MAGIC;
     heap->grow_size     = HEAP_INITIAL_GROW_SIZE;
     heap->min_size      = commit_size;
+    heap->spare         = NULL;
     list_init( &heap->subheap_list );
     list_init( &heap->large_list );
 
